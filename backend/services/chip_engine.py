@@ -823,3 +823,221 @@ def list_strategy_presets(db: Session) -> list[StrategyPresetDTO]:
             )
         )
     return result
+
+
+_DEMO_BROKER_POOL = [
+    ("9268", "凱基-台北"),
+    ("8440", "摩根大通"),
+    ("1470", "摩根士丹利"),
+    ("1440", "美林"),
+    ("1590", "花旗環球"),
+    ("1650", "新加坡商瑞銀"),
+    ("1560", "港商野村"),
+    ("1480", "美商高盛"),
+    ("9800", "元大總公司"),
+    ("981B", "元大-淡水"),
+    ("9862", "元大-台中中港"),
+    ("9600", "富邦-建國"),
+    ("9632", "富邦-內湖"),
+    ("9667", "富邦-新莊"),
+    ("8880", "國泰-桃園"),
+    ("7790", "國票-長城"),
+    ("9200", "凱基-竹科"),
+    ("5850", "統一-桃園"),
+    ("8840", "玉山-桃園"),
+    ("9100", "群益金鼎"),
+]
+
+
+def compute_broker_daily_report(db: Session, stock_id: str, days: int = 1) -> dict:
+    """分點日報（支援 1/3/5/10/20/60/120 日，左右對稱買超 Top10 vs 賣超 Top10）"""
+    import hashlib
+    import random
+    from models.entities import TrackedBroker
+
+    tracked_codes = {tb.broker_code for tb in db.query(TrackedBroker).all()}
+    latest_p = (
+        db.query(DailyPrice)
+        .filter_by(stock_id=stock_id)
+        .order_by(DailyPrice.trade_date.desc())
+        .first()
+    )
+    base_vol = max(300, int(latest_p.volume if latest_p else 1500))
+    ref_date = latest_p.trade_date.isoformat() if latest_p else ""
+
+    # 依個股代碼與天數產生穩定一致的分點進出（預留未來串接 FinMind/Fugle 真實分點）
+    seed_int = int(hashlib.md5(f"{stock_id}:{days}".encode()).hexdigest()[:8], 16)
+    rng = random.Random(seed_int)
+    pool = list(_DEMO_BROKER_POOL)
+    rng.shuffle(pool)
+
+    scale = (days ** 0.72) * max(0.25, min(6.0, base_vol / 2500.0))
+    buy_top10 = []
+    sell_top10 = []
+
+    for idx in range(10):
+        b_code, b_name = pool[idx]
+        net = max(5, int(round(rng.uniform(18, 220) * scale * (1.25 - idx * 0.08))))
+        buy_top10.append(
+            {
+                "broker_code": b_code,
+                "broker_name": b_name,
+                "net_lots": net,
+                "is_tracked": b_code in tracked_codes,
+            }
+        )
+    for idx in range(10):
+        s_code, s_name = pool[10 + idx]
+        net = max(5, int(round(rng.uniform(16, 210) * scale * (1.25 - idx * 0.08))))
+        sell_top10.append(
+            {
+                "broker_code": s_code,
+                "broker_name": s_name,
+                "net_lots": net,
+                "is_tracked": s_code in tracked_codes,
+            }
+        )
+
+    buy_top10.sort(key=lambda x: x["net_lots"], reverse=True)
+    sell_top10.sort(key=lambda x: x["net_lots"], reverse=True)
+
+    return {
+        "stock_id": stock_id,
+        "days": days,
+        "data_date": ref_date,
+        "data_mode": "demo_broker_model",
+        "note": "分點明細預留 FinMind／富果 API 金鑰串接，目前以示範模型呈現天數切換與 Top10 結構",
+        "buy_top10": buy_top10,
+        "sell_top10": sell_top10,
+        "total_buy_top10": sum(x["net_lots"] for x in buy_top10),
+        "total_sell_top10": sum(x["net_lots"] for x in sell_top10),
+    }
+
+
+def compute_broker_main_force_series(
+    db: Session,
+    stock_id: str,
+    bars: list[dict],
+    top_n: int = 3,
+) -> dict:
+    """
+    分點主力聯動序列（支援 Top3 / Top5 / Top10 / Top15 / Top20）：
+    對齊日 K 線計算每日 TopN 主力買賣超、1日/20日籌碼集中度與分點買賣家數差。
+    """
+    import hashlib
+    import random
+
+    top_n = top_n if top_n in (3, 5, 10, 15, 20) else 3
+    seed_int = int(hashlib.md5(f"mf:{stock_id}:{top_n}".encode()).hexdigest()[:8], 16)
+    rng = random.Random(seed_int)
+
+    top_scale = {3: 0.45, 5: 0.62, 10: 0.80, 15: 0.92, 20: 1.0}[top_n]
+    cum_net = 0
+    cum_diff = 0
+    recent_nets: list[int] = []
+    recent_vols: list[int] = []
+    points: list[dict] = []
+
+    for b in bars:
+        vol = max(10, int(b.get("volume", 100)))
+        chg_pct = float(b.get("change_pct", 0.0))
+        bias = (chg_pct / 100.0) * 1.4
+        mf_net = int(round((bias + rng.gauss(0.0, 0.07)) * vol * top_scale))
+        conc_1d = round((mf_net / vol) * 100.0, 2)
+
+        recent_nets.append(mf_net)
+        recent_vols.append(vol)
+        if len(recent_nets) > 20:
+            recent_nets.pop(0)
+            recent_vols.pop(0)
+        tot_20_vol = max(1, sum(recent_vols))
+        conc_20d = round((sum(recent_nets) / tot_20_vol) * 100.0, 2)
+
+        # 家數差：負值代表少數大戶買、多數散戶賣（籌碼集中）
+        branch_diff = int(round((-mf_net / max(10.0, vol * 0.008)) + rng.gauss(0, 18)))
+        cum_net += mf_net
+        cum_diff += branch_diff
+
+        points.append(
+            {
+                **b,
+                "mf_net": mf_net,
+                "mf_cum": cum_net,
+                "conc_1d": conc_1d,
+                "conc_20d": conc_20d,
+                "branch_diff": branch_diff,
+                "branch_diff_cum": cum_diff,
+            }
+        )
+
+    return {
+        "stock_id": stock_id,
+        "top_n": top_n,
+        "data_mode": "demo_broker_model",
+        "cumulative_net": cum_net,
+        "cumulative_branch_diff": cum_diff,
+        "points": points,
+    }
+
+
+def compute_inst_and_margin_series(db: Session, stock_id: str, bars: list[dict]) -> dict:
+    """將真實 K 線與每日三大法人、融資融券與券資比對齊，供聯動十字標線副圖渲染"""
+    inst_rows = (
+        db.query(DailyInstitutional)
+        .filter_by(stock_id=stock_id)
+        .order_by(DailyInstitutional.trade_date.asc())
+        .all()
+    )
+    inst_map = {r.trade_date.isoformat(): r for r in inst_rows}
+
+    cum_f = 0
+    cum_t = 0
+    cum_d = 0
+    last_m_bal = 0
+    last_s_bal = 0
+    points: list[dict] = []
+
+    for b in bars:
+        d_key = str(b["time"])[:10]
+        r = inst_map.get(d_key)
+        f_net = r.foreign_net if r else 0
+        t_net = r.trust_net if r else 0
+        d_net = r.dealer_net if r else 0
+        m_chg = r.margin_change if r else 0
+        s_chg = r.short_change if r else 0
+        if r and r.margin_balance > 0:
+            last_m_bal = r.margin_balance
+        if r and r.short_balance > 0:
+            last_s_bal = r.short_balance
+
+        cum_f += f_net
+        cum_t += t_net
+        cum_d += d_net
+        ratio_sm = round((last_s_bal / last_m_bal) * 100.0, 2) if last_m_bal > 0 else 0.0
+
+        points.append(
+            {
+                **b,
+                "foreign_net": f_net,
+                "trust_net": t_net,
+                "dealer_net": d_net,
+                "foreign_cum": cum_f,
+                "trust_cum": cum_t,
+                "dealer_cum": cum_d,
+                "margin_balance": last_m_bal,
+                "margin_change": m_chg,
+                "short_balance": last_s_bal,
+                "short_change": s_chg,
+                "short_margin_ratio": ratio_sm,
+            }
+        )
+
+    return {
+        "stock_id": stock_id,
+        "cumulative_foreign": cum_f,
+        "cumulative_trust": cum_t,
+        "cumulative_dealer": cum_d,
+        "latest_margin_balance": last_m_bal,
+        "latest_short_balance": last_s_bal,
+        "points": points,
+    }

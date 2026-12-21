@@ -6,8 +6,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    app_name: str = "籌碼大股東 API"
-    app_version: str = "1.0.0"
+    app_name: str = "籌碼追追追 API"
+    app_version: str = "2.0.0"
     api_prefix: str = "/api/v1"
 
     # 預設使用本機 SQLite，生產環境可設定為 postgresql+psycopg://user:pass@host:5432/chip_db

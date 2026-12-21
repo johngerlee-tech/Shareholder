@@ -23,7 +23,7 @@ targets:
     info:
       path: ChipShareholderApp/Resources/Info.plist
       properties:
-        CFBundleDisplayName: 籌碼大股東
+        CFBundleDisplayName: 籌碼追追追
         CFBundleShortVersionString: "1.0.0"
         CFBundleVersion: "1"
         UILaunchScreen:

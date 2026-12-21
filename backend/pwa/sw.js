@@ -1,8 +1,9 @@
-const CACHE_NAME = "chip-shareholder-pwa-v1";
+const CACHE_NAME = "chip-chaser-pwa-v2";
 const SHELL_ASSETS = [
   "/app",
-  "/app/styles.css",
-  "/app/app.js",
+  "/app/styles.css?v=2",
+  "/app/charts.js?v=2",
+  "/app/app.js?v=2",
   "/app/manifest.webmanifest",
   "/app/icons/apple-touch-icon.png",
   "/app/icons/icon-192.png"
@@ -24,12 +25,12 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
-  // API 請求一律網路優先（確保即時台股籌碼資料）
   if (url.pathname.startsWith("/api/")) {
     event.respondWith(fetch(event.request));
     return;
   }
+  // Network-first for shell so updates appear immediately on iPhone
   event.respondWith(
-    caches.match(event.request).then((cached) => cached || fetch(event.request))
+    fetch(event.request).catch(() => caches.match(event.request))
   );
 });

@@ -212,15 +212,20 @@ def test_iphone_pwa_endpoints(client: TestClient):
     assert browser_root.status_code in (302, 307)
     assert browser_root.headers["location"] == "/app"
 
-    # PWA 主頁、Manifest、Service Worker 與 Apple PNG 圖示
+    # PWA 主頁、Manifest、charts.js 與 Apple PNG 圖示
     page = client.get("/app")
     assert page.status_code == 200
     assert "apple-mobile-web-app-capable" in page.text
-    assert "籌碼大股東" in page.text
+    assert "籌碼追追追" in page.text
+
+    charts_js = client.get("/app/charts.js")
+    assert charts_js.status_code == 200
+    assert "mountLinkedKLineChart" in charts_js.text
 
     manifest = client.get("/app/manifest.webmanifest")
     assert manifest.status_code == 200
     assert manifest.json()["display"] == "standalone"
+    assert manifest.json()["name"] == "籌碼追追追"
 
     icon = client.get("/app/icons/apple-touch-icon.png")
     assert icon.status_code == 200
@@ -298,4 +303,63 @@ def test_twse_rwd_mi_index_and_market_overview_parser():
         assert p is not None and p.close == 2195.0 and p.change == 70.0
     finally:
         db.close()
+
+
+def test_phase1_indicators_rss_brokers_and_6x6_thresholds(client: TestClient):
+    from services.indicators import enrich_kline_bars, resample_ohlcv
+    from services.realtime_and_news import parse_google_news_rss
+
+    # 1. 技術指標 (MA/KD/MACD) 與週線重採樣
+    bars = [
+        {"time": f"2026-10-{d:02d}", "open": 100 + d, "high": 102 + d, "low": 99 + d, "close": 101 + d, "volume": 1000 + d * 10}
+        for d in range(1, 31)
+    ]
+    enriched = enrich_kline_bars(bars)
+    assert len(enriched) == 30
+    assert enriched[-1]["ma5"] is not None
+    assert enriched[-1]["ma20"] is not None
+    assert enriched[-1]["k"] is not None and 0 <= enriched[-1]["k"] <= 100
+    assert enriched[-1]["d"] is not None
+    weekly = resample_ohlcv(bars, "1wk")
+    assert 4 <= len(weekly) <= 6
+
+    # 2. Google News 台灣財經 RSS 解析
+    sample_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>台積電11月營收創高 - 鉅亨網</title>
+        <link>https://news.cnyes.com/news/id/12345</link>
+        <pubDate>Mon, 21 Dec 2026 03:23:02 GMT</pubDate>
+        <source>鉅亨網</source>
+      </item>
+    </channel></rss>""".encode("utf-8")
+    parsed_news = parse_google_news_rss(sample_xml, limit=5)
+    assert len(parsed_news) == 1
+    assert parsed_news[0]["source"] == "鉅亨網"
+    assert parsed_news[0]["category"] == "營收"
+    assert parsed_news[0]["published_at"].startswith("2026/12/21")
+
+    # 3. 6x6 大/小股東張數彈性門檻（100~1000 / 10~100）
+    c100 = client.get("/api/v1/stocks/2330/chips?major_threshold_lots=100&minor_threshold_lots=50").json()
+    c1000 = client.get("/api/v1/stocks/2330/chips?major_threshold_lots=1000&minor_threshold_lots=10").json()
+    assert c100["summary"]["major_ratio_pct"] > c1000["summary"]["major_ratio_pct"]
+    assert c100["summary"]["minor_ratio_pct"] > c1000["summary"]["minor_ratio_pct"]
+
+    # 4. 分點日報（天數切換）＋ 分點主力（TopN 切換）
+    rep = client.get("/api/v1/stocks/2330/brokers/report?days=20")
+    assert rep.status_code == 200
+    assert len(rep.json()["buy_top10"]) == 10
+    assert len(rep.json()["sell_top10"]) == 10
+
+    mf = client.get("/api/v1/stocks/2330/brokers/main-force?top_n=5&days=30")
+    assert mf.status_code == 200
+    assert mf.json()["top_n"] == 5
+    assert len(mf.json()["points"]) > 0
+    assert "conc_20d" in mf.json()["points"][-1]
+
+    # 5. 三大法人＋資券聯動序列
+    cs = client.get("/api/v1/stocks/2330/chips-series?days=30")
+    assert cs.status_code == 200
+    assert len(cs.json()["points"]) > 0
+    assert "short_margin_ratio" in cs.json()["points"][-1]
 

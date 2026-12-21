@@ -1,7 +1,7 @@
 {
-  "name": "籌碼大股東",
-  "short_name": "籌碼大股東",
-  "description": "台股集保大股東持股追蹤、三層籌碼排行、複合策略選股與雙軸趨勢圖",
+  "name": "籌碼追追追",
+  "short_name": "籌碼追追追",
+  "description": "台股籌碼追蹤、即時分時五檔、多週期十字線K線、大股東週報與分點主力分析",
   "start_url": "/app",
   "scope": "/",
   "display": "standalone",

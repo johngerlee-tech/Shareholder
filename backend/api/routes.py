@@ -49,11 +49,19 @@ from services.cache import cache_service
 from services.chip_engine import (
     build_stock_summary,
     compute_aligned_chart,
+    compute_broker_daily_report,
+    compute_broker_main_force_series,
     compute_chip_detail,
+    compute_inst_and_margin_series,
     compute_rankings,
     get_latest_dates,
     list_strategy_presets,
     run_strategy_screen,
+)
+from services.realtime_and_news import (
+    fetch_intraday_data,
+    fetch_media_news,
+    fetch_multi_interval_kline,
 )
 
 router = APIRouter()
@@ -357,6 +365,61 @@ def get_stock_brokers(stock_id: str, db: Session = Depends(get_db)):
         )
         for b in rows
     ]
+
+
+@router.get("/stocks/{stock_id}/intraday", tags=["Charts"])
+def get_stock_intraday(stock_id: str, db: Session = Depends(get_db)):
+    return fetch_intraday_data(db, stock_id)
+
+
+@router.get("/stocks/{stock_id}/kline", tags=["Charts"])
+def get_stock_kline(
+    stock_id: str,
+    interval: str = Query("1d", pattern="^(1d|1wk|1mo|60m|30m|15m|5m|1m)$"),
+    adjusted: bool = Query(False),
+    limit: int = Query(120, ge=20, le=300),
+    db: Session = Depends(get_db),
+):
+    return fetch_multi_interval_kline(db, stock_id, interval=interval, adjusted=adjusted, limit=limit)
+
+
+@router.get("/stocks/{stock_id}/brokers/report", tags=["Chips"])
+def get_broker_daily_report(
+    stock_id: str,
+    days: int = Query(1, ge=1, le=240),
+    db: Session = Depends(get_db),
+):
+    return compute_broker_daily_report(db, stock_id, days=days)
+
+
+@router.get("/stocks/{stock_id}/brokers/main-force", tags=["Chips"])
+def get_broker_main_force(
+    stock_id: str,
+    top_n: int = Query(3, ge=3, le=20),
+    days: int = Query(80, ge=20, le=180),
+    db: Session = Depends(get_db),
+):
+    kline = fetch_multi_interval_kline(db, stock_id, interval="1d", adjusted=False, limit=days)
+    return compute_broker_main_force_series(db, stock_id, kline["bars"], top_n=top_n)
+
+
+@router.get("/stocks/{stock_id}/chips-series", tags=["Chips"])
+def get_stock_inst_and_margin_series(
+    stock_id: str,
+    days: int = Query(80, ge=20, le=180),
+    db: Session = Depends(get_db),
+):
+    kline = fetch_multi_interval_kline(db, stock_id, interval="1d", adjusted=False, limit=days)
+    return compute_inst_and_margin_series(db, stock_id, kline["bars"])
+
+
+@router.get("/stocks/{stock_id}/news", tags=["News"])
+def get_stock_media_news(
+    stock_id: str,
+    limit: int = Query(15, ge=1, le=30),
+    db: Session = Depends(get_db),
+):
+    return fetch_media_news(db, stock_id, limit=limit)
 
 
 @router.get("/strategies/presets", response_model=list[StrategyPresetDTO], tags=["Strategies"])
