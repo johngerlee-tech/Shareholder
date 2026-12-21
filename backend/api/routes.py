@@ -36,6 +36,13 @@ from models.schemas import (
     TrackedBrokerCreate,
     TrackedBrokerDTO,
 )
+from scrapers.phase2_scraper import (
+    sync_twse_day_trading,
+    sync_twse_foreign_holdings,
+    sync_twse_margin_trading,
+    sync_twse_sbl,
+    sync_warnings_and_dispositions,
+)
 from scrapers.tdcc_scraper import sync_tdcc_weekly_data
 from scrapers.twse_tpex_scraper import (
     sync_market_overview,
@@ -124,7 +131,10 @@ def get_market_overview(db: Session = Depends(get_db)):
 @router.get("/rankings", response_model=RankingResponseDTO, tags=["Rankings"])
 def get_rankings(
     market: str = Query("ALL", pattern="^(ALL|TWSE|TPEx|EMERGING)$"),
-    dimension: str = Query("tdcc_major", pattern="^(tdcc_major|institutional|momentum|alert_special)$"),
+    dimension: str = Query(
+        "tdcc_major",
+        pattern="^(tdcc_major|institutional|foreign_net|trust_net|foreign_streak|trust_streak|foreign_ratio|trust_ratio|foreign_holding|margin_change|short_change|day_trade|volume_surge|disposition|attention|momentum|alert_special)$",
+    ),
     period_days: int = Query(5, ge=1, le=60),
     sort_order: str = Query("desc", pattern="^(asc|desc)$"),
     exclude_low_volume: bool = Query(True),
@@ -555,7 +565,10 @@ def remove_tracked_broker(broker_id: int, db: Session = Depends(get_db)):
 
 @router.post("/etl/run", tags=["ETL"])
 def trigger_etl(
-    source: str = Query("seed", pattern="^(seed|tdcc|twse|tpex|twse_inst|market)$"),
+    source: str = Query(
+        "seed",
+        pattern="^(seed|tdcc|twse|tpex|twse_inst|market|margin|day_trade|sbl|qfiis|warnings|all_phase2)$",
+    ),
     x_etl_token: str | None = Header(default=None, alias="X-ETL-Token"),
     db: Session = Depends(get_db),
 ):
@@ -574,4 +587,24 @@ def trigger_etl(
         return {"source": "twse", "updated": sync_twse_daily_prices(db)}
     if source == "tpex":
         return {"source": "tpex", "updated": sync_tpex_daily_prices(db)}
-    return {"source": "twse_inst", "updated": sync_twse_institutional(db)}
+    if source == "twse_inst":
+        return {"source": "twse_inst", "updated": sync_twse_institutional(db)}
+    if source == "margin":
+        return {"source": "margin", "updated": sync_twse_margin_trading(db)}
+    if source == "day_trade":
+        return {"source": "day_trade", "updated": sync_twse_day_trading(db)}
+    if source == "sbl":
+        return {"source": "sbl", "updated": sync_twse_sbl(db)}
+    if source == "qfiis":
+        return {"source": "qfiis", "updated": sync_twse_foreign_holdings(db)}
+    if source == "warnings":
+        return {"source": "warnings", "stats": sync_warnings_and_dispositions(db)}
+    # all_phase2: 一次執行全部官方進階籌碼（融資融券、當沖、借券、外資持股、注意/處置）
+    return {
+        "source": "all_phase2",
+        "margin": sync_twse_margin_trading(db),
+        "day_trade": sync_twse_day_trading(db),
+        "sbl": sync_twse_sbl(db),
+        "qfiis": sync_twse_foreign_holdings(db),
+        "warnings": sync_warnings_and_dispositions(db),
+    }

@@ -15,8 +15,29 @@
     ["broker_mf", "分點主力"],
     ["inst", "三大法人"],
     ["margin", "資券"],
+    ["day_trade", "當沖"],
+    ["sbl", "借券"],
+    ["dist", "籌碼分布"],
     ["news", "近況"],
     ["fundamental", "基本"]
+  ];
+
+  const RANKING_DIMS = [
+    ["tdcc_major", "大股東持股", "週更", false],
+    ["foreign_net", "外資買賣超", "日更", true],
+    ["trust_net", "投信買賣超", "日更", true],
+    ["institutional", "三大法人", "日更", true],
+    ["foreign_ratio", "外本比", "日更", true],
+    ["trust_ratio", "投本比", "日更", true],
+    ["foreign_streak", "外資連續", "日更", false],
+    ["trust_streak", "投信連續", "日更", false],
+    ["foreign_holding", "外資持股比", "日更", false],
+    ["margin_change", "融資變動", "日更", false],
+    ["short_change", "融券變動", "日更", false],
+    ["day_trade", "現股當沖率", "日更", false],
+    ["volume_surge", "成交爆大量", "日更", false],
+    ["disposition", "處置股", "日更", false],
+    ["attention", "注意股", "日更", false]
   ];
 
   const loadJSON = (k, fallback) => {
@@ -392,12 +413,8 @@
     const totInst = o.foreign_net_billion + o.trust_net_billion + o.dealer_net_billion;
 
     const markets = [["ALL", "全部"], ["TWSE", "上市"], ["TPEx", "上櫃"], ["EMERGING", "興櫃"]];
-    const dims = [
-      ["tdcc_major", "大股東持股", "週更"],
-      ["institutional", "三大法人", "日更"],
-      ["momentum", "成交熱度", "日更"],
-      ["alert_special", "注意／處置", "日更"]
-    ];
+    const activeDimMeta = RANKING_DIMS.find((d) => d[0] === r.dimension) || RANKING_DIMS[0];
+    const supportsPeriod = activeDimMeta[3];
     const stockOrder = (r.data.items || []).map((x) => x.stock_id);
 
     const listHtml = (r.data.items || []).map((item) => {
@@ -467,15 +484,22 @@
         <div class="seg-bar" style="margin-bottom:8px">
           ${markets.map(([val, lbl]) => `<button class="seg-btn ${r.market === val ? "active" : ""}" data-mkt="${val}">${lbl}</button>`).join("")}
         </div>
-        <div class="h-scroll" style="margin-bottom:8px">
-          ${dims.map(([val, lbl, tag]) => `<button class="pill ${r.dimension === val ? "active" : ""}" data-dim="${val}">${lbl} <span style="font-size:9px;opacity:.85">[${tag}]</span></button>`).join("")}
+        <div style="display:flex;align-items:center;gap:6px;margin-bottom:8px">
+          <div class="h-scroll" style="flex:1">
+            ${RANKING_DIMS.map(([val, lbl, tag]) => `<button class="pill ${r.dimension === val ? "active" : ""}" data-dim="${val}">${lbl} <span style="font-size:9px;opacity:.8">[${tag}]</span></button>`).join("")}
+          </div>
+          <button id="btn-all-dims" class="icon-btn" style="width:30px;height:30px;flex-shrink:0" title="展開全部排行維度">☰</button>
         </div>
+        ${supportsPeriod ? `
+          <div class="thr-row" style="margin-bottom:8px">
+            <span class="sub" style="width:36px;flex-shrink:0">區間</span>
+            ${[1, 3, 5, 10, 20].map((d) => `<button class="thr-chip ${r.periodDays === d ? "active" : ""}" data-rank-days="${d}">${d}日</button>`).join("")}
+          </div>` : ""}
         <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px">
           <span class="mono" style="color:${r.dimension === "tdcc_major" ? "var(--orange)" : "var(--blue)"}">${esc(r.data.date_label)}</span>
           <div style="display:flex;gap:5px;align-items:center">
-            ${r.dimension === "institutional" ? `<button class="btn-ghost" style="padding:3px 7px;font-size:11px" id="btn-cycle-period">${r.periodDays}日 ▾</button>` : ""}
             <button class="btn-ghost" style="padding:3px 7px;font-size:11px;${r.excludeLowVolume ? "color:var(--down)" : ""}" id="btn-toggle-vol">${r.excludeLowVolume ? "已濾低量" : "含低量"}</button>
-            <button class="btn-ghost" style="padding:3px 7px;font-size:11px" id="btn-toggle-sort">${r.sortOrder === "desc" ? "↓ 降冪" : "↑ 升冪"}</button>
+            <button class="btn-ghost" style="padding:3px 7px;font-size:11px" id="btn-toggle-sort">${r.sortOrder === "desc" ? "↓ 買超/降冪" : "↑ 賣超/升冪"}</button>
           </div>
         </div>
         <div class="rank-header" style="padding-left:0;padding-right:0">
@@ -489,8 +513,21 @@
     $("#market-overview-card").onclick = showMarketDetailModal;
     main.querySelectorAll("[data-mkt]").forEach((b) => { b.onclick = () => { r.market = b.dataset.mkt; renderRanking(); }; });
     main.querySelectorAll("[data-dim]").forEach((b) => { b.onclick = () => { r.dimension = b.dataset.dim; renderRanking(); }; });
-    const perBtn = $("#btn-cycle-period");
-    if (perBtn) perBtn.onclick = () => { const ord = [1, 3, 5, 10, 20]; r.periodDays = ord[(ord.indexOf(r.periodDays) + 1) % ord.length]; renderRanking(); };
+    main.querySelectorAll("[data-rank-days]").forEach((b) => { b.onclick = () => { r.periodDays = Number(b.dataset.rankDays); renderRanking(); }; });
+    $("#btn-all-dims").onclick = () => {
+      openModal("挖寶區・全部分類排行", `
+        <div class="grid-3">
+          ${RANKING_DIMS.map(([val, lbl, tag]) => `
+            <button class="btn-ghost" style="padding:10px 4px;font-size:12px;font-weight:700;${r.dimension === val ? "border-color:var(--gold);color:var(--gold)" : ""}" data-pick-dim="${val}">
+              <div>${lbl}</div><div class="sub" style="font-size:9px;margin-top:2px">${tag}</div>
+            </button>
+          `).join("")}
+        </div>
+      `);
+      $("#modal-body").querySelectorAll("[data-pick-dim]").forEach((b) => {
+        b.onclick = () => { r.dimension = b.dataset.pickDim; closeModal(); renderRanking(); };
+      });
+    };
     $("#btn-toggle-vol").onclick = () => { r.excludeLowVolume = !r.excludeLowVolume; renderRanking(); };
     $("#btn-toggle-sort").onclick = () => { r.sortOrder = r.sortOrder === "desc" ? "asc" : "desc"; renderRanking(); };
     main.querySelectorAll("[data-quick-star]").forEach((btn) => {
@@ -716,6 +753,12 @@
         await renderSubInstitutional(body, sid);
       } else if (sec === "margin") {
         await renderSubMargin(body, sid);
+      } else if (sec === "day_trade") {
+        await renderSubDayTrade(body, sid);
+      } else if (sec === "sbl") {
+        await renderSubSBL(body, sid);
+      } else if (sec === "dist") {
+        await renderSubDistribution(body, sid);
       } else if (sec === "news") {
         await renderSubNews(body, sid);
       } else {
@@ -1112,6 +1155,115 @@
       }
     ];
     ChipCharts.mountLinkedKLineChart($("#margin-canvas"), res.points, subPanels, $("#margin-header"));
+  }
+
+  // ---- 4-7b. 當沖（張數／當沖率／當沖損益聯動十字標線） ----
+  async function renderSubDayTrade(body, sid) {
+    const res = await apiFetch(`/stocks/${sid}/chips-series?days=80`);
+    body.innerHTML = `
+      <div class="card">
+        <div id="dt-header" style="margin-bottom:8px;min-height:32px"></div>
+        <div id="dt-canvas"></div>
+      </div>
+    `;
+    const subPanels = [
+      {
+        type: "bar",
+        key: "day_trade_volume",
+        title: "現股當沖",
+        formatValue: (b) => `當沖張數: ${(b.day_trade_volume || 0).toLocaleString()} 張`,
+        valueColor: () => "#e5b869"
+      },
+      {
+        type: "line",
+        key: "day_trade_ratio",
+        color: "#e5b869",
+        title: "現股當沖率",
+        formatValue: (b) => `當沖率: ${(b.day_trade_ratio || 0).toFixed(1)}%`,
+        valueColor: () => "#e5b869"
+      },
+      {
+        type: "bar",
+        key: "day_trade_pnl_10k",
+        title: "當沖損益",
+        formatValue: (b) => `當沖損益: ${fmtSigned(b.day_trade_pnl_10k || 0, 1, " 萬")}`,
+        valueColor: (b) => ((b.day_trade_pnl_10k || 0) >= 0 ? "#ef4444" : "#22c55e")
+      }
+    ];
+    ChipCharts.mountLinkedKLineChart($("#dt-canvas"), res.points, subPanels, $("#dt-header"));
+  }
+
+  // ---- 4-7c. 借券（借券變動／借券賣出餘額聯動十字標線） ----
+  async function renderSubSBL(body, sid) {
+    const res = await apiFetch(`/stocks/${sid}/chips-series?days=80`);
+    body.innerHTML = `
+      <div class="card">
+        <div id="sbl-header" style="margin-bottom:8px;min-height:32px"></div>
+        <div id="sbl-canvas"></div>
+      </div>
+    `;
+    const subPanels = [
+      {
+        type: "bar",
+        key: "sbl_change",
+        title: "借券",
+        formatValue: (b) => `借券變動: ${(b.sbl_change || 0) >= 0 ? "+" : ""}${(b.sbl_change || 0).toLocaleString()} 張`,
+        valueColor: (b) => ((b.sbl_change || 0) >= 0 ? "#ef4444" : "#22c55e")
+      },
+      {
+        type: "line",
+        key: "sbl_balance",
+        color: "#e5b869",
+        title: "借券賣出餘額",
+        formatValue: (b) => `餘額: ${(b.sbl_balance || 0).toLocaleString()} 張`,
+        valueColor: () => "#e5b869"
+      }
+    ];
+    ChipCharts.mountLinkedKLineChart($("#sbl-canvas"), res.points, subPanels, $("#sbl-header"));
+  }
+
+  // ---- 4-7d. 籌碼分布（Donut 環形圖＋持股身份明細表） ----
+  async function renderSubDistribution(body, sid) {
+    const res = await apiFetch(`/stocks/${sid}/chips-series?days=30`);
+    const dist = res.distribution || { total_lots: 0, slices: [] };
+    const slices = dist.slices || [];
+    const r = 64, cx = 90, cy = 90, circ = 2 * Math.PI * r;
+    let offset = 0;
+
+    const arcs = slices.filter((sl) => sl.pct > 0).map((sl) => {
+      const len = (sl.pct / 100) * circ;
+      const seg = `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${sl.color}" stroke-width="26" stroke-dasharray="${len.toFixed(2)} ${(circ - len).toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" transform="rotate(-90 ${cx} ${cy})" />`;
+      offset += len;
+      return seg;
+    }).join("");
+
+    body.innerHTML = `
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+          <strong>籌碼持股分布</strong>
+          <span class="sub mono" style="font-size:11px">總張數：${(dist.total_lots || 0).toLocaleString()} 張</span>
+        </div>
+        <div style="display:flex;justify-content:center;margin:10px 0 14px">
+          <svg width="180" height="180" viewBox="0 0 180 180">
+            <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="var(--bg-elevated)" stroke-width="26" />
+            ${arcs}
+            <text x="${cx}" y="${cy - 4}" text-anchor="middle" fill="var(--text-sub)" font-size="10">基準日</text>
+            <text x="${cx}" y="${cy + 14}" text-anchor="middle" fill="var(--text)" font-size="12" font-weight="700">${esc(dist.trade_date || "-")}</text>
+          </svg>
+        </div>
+        <div style="display:grid;grid-template-columns:1.3fr 0.8fr 0.9fr 0.7fr;font-size:11px;padding-bottom:6px;border-bottom:1px solid var(--border)" class="sub">
+          <span>持股身份</span><span style="text-align:right">當日變動</span><span style="text-align:right">持股張數</span><span style="text-align:right">比例</span>
+        </div>
+        ${slices.map((sl) => `
+          <div style="display:grid;grid-template-columns:1.3fr 0.8fr 0.9fr 0.7fr;align-items:center;padding:8px 0;border-bottom:1px solid var(--border);font-size:12px" class="mono">
+            <span style="display:flex;align-items:center;gap:6px"><span style="width:9px;height:9px;border-radius:50%;background:${sl.color};display:inline-block"></span>${esc(sl.label)}</span>
+            <span class="${colorCls(sl.change_lots)}" style="text-align:right">${sl.change_lots === 0 ? "-" : `${sl.change_lots > 0 ? "+" : ""}${sl.change_lots.toLocaleString()}`}</span>
+            <span style="text-align:right">${sl.lots > 0 ? sl.lots.toLocaleString() : "-"}</span>
+            <span style="text-align:right;font-weight:700">${sl.pct.toFixed(1)}%</span>
+          </div>
+        `).join("")}
+      </div>
+    `;
   }
 
   // ---- 4-8. 近況（各大電子財經媒體即時新聞連結） ----

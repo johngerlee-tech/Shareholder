@@ -193,6 +193,8 @@ def seed_sample_database(db: Session, force: bool = False) -> dict[str, int]:
                 capital_billion=capital_b,
                 is_attention=is_att,
                 is_disposition=is_disp,
+                disposition_period="115/12/18~115/12/25" if is_disp else "",
+                foreign_holding_pct=round(max(1.0, min(82.0, base_major_pct * 0.65)), 2),
             )
         )
         # 先 flush 主表 stocks，確保 PostgreSQL 嚴格檢查外鍵時子表插入順序完全正確
@@ -212,6 +214,7 @@ def seed_sample_database(db: Session, force: bool = False) -> dict[str, int]:
 
         margin_bal = rng.randint(6000, 48000)
         short_bal = rng.randint(400, 4500)
+        sbl_bal = rng.randint(800, 12000)
         base_vol = int(max(450, min(65000, capital_b * rng.uniform(18, 85))))
         if market == "EMERGING":
             base_vol = 120  # 測試低流動性篩選（確保低於預設 300 張門檻）
@@ -227,6 +230,8 @@ def seed_sample_database(db: Session, force: bool = False) -> dict[str, int]:
             vol = max(80, int(base_vol * rng.uniform(0.65, 1.75)))
             turnover = round((vol * 1000 * close_p) / 10000.0, 2)
             day_trade_ratio = round(rng.uniform(18.0, 58.0) if market != "EMERGING" else 0.0, 1)
+            dt_vol = int(round(vol * (day_trade_ratio / 100.0)))
+            dt_pnl = round(rng.gauss(trend_bias * 45, 160), 1)
 
             db.add(
                 DailyPrice(
@@ -241,6 +246,8 @@ def seed_sample_database(db: Session, force: bool = False) -> dict[str, int]:
                     volume=vol,
                     turnover=turnover,
                     day_trade_ratio=day_trade_ratio,
+                    day_trade_volume=dt_vol,
+                    day_trade_pnl_10k=dt_pnl,
                 )
             )
             total_prices += 1
@@ -259,8 +266,10 @@ def seed_sample_database(db: Session, force: bool = False) -> dict[str, int]:
             d_net = int(rng.gauss(0.004 * trend_bias, 0.02) * vol)
             m_chg = int(rng.gauss(trend_bias * 60, 180))
             s_chg = int(rng.gauss(10, 45))
+            sbl_chg = int(rng.gauss(-trend_bias * 25, 110))
             margin_bal = max(500, margin_bal + m_chg)
             short_bal = max(50, short_bal + s_chg)
+            sbl_bal = max(100, sbl_bal + sbl_chg)
 
             db.add(
                 DailyInstitutional(
@@ -274,6 +283,9 @@ def seed_sample_database(db: Session, force: bool = False) -> dict[str, int]:
                     margin_change=m_chg,
                     short_balance=short_bal,
                     short_change=s_chg,
+                    sbl_balance=sbl_bal,
+                    sbl_change=sbl_chg,
+                    foreign_holding_pct=round(max(1.0, min(82.0, base_major_pct * 0.65)), 2),
                 )
             )
 

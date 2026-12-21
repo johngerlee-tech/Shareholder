@@ -491,13 +491,57 @@ def compute_rankings(
         if dimension == "tdcc_major"
         else {}
     )
+    inst_dims = {
+        "institutional", "foreign_net", "trust_net",
+        "foreign_streak", "trust_streak",
+        "foreign_ratio", "trust_ratio",
+        "margin_change", "short_change",
+    }
+    fetch_days = 20 if dimension in ("foreign_streak", "trust_streak") else (1 if dimension in ("margin_change", "short_change") else period_days)
     inst_map = (
-        _batch_institutional_recent(db, eligible_ids, period_days=period_days)
-        if dimension == "institutional"
+        _batch_institutional_recent(db, eligible_ids, period_days=fetch_days)
+        if dimension in inst_dims
         else {}
     )
 
+    # 成交爆大量：批次取近 6 日成交量算 5 日均量倍數
+    vol_avg_map: dict[str, float] = {}
+    if dimension == "volume_surge" and eligible_ids:
+        recent_p_dates = [
+            r[0]
+            for r in db.query(DailyPrice.trade_date)
+            .distinct()
+            .order_by(DailyPrice.trade_date.desc())
+            .limit(6)
+            .all()
+        ]
+        if recent_p_dates:
+            p_rows = (
+                db.query(DailyPrice.stock_id, DailyPrice.trade_date, DailyPrice.volume)
+                .filter(DailyPrice.stock_id.in_(eligible_ids), DailyPrice.trade_date.in_(recent_p_dates))
+                .order_by(DailyPrice.trade_date.desc())
+                .all()
+            )
+            by_sid_v: dict[str, list[int]] = defaultdict(list)
+            for sid, _td, vol in p_rows:
+                by_sid_v[sid].append(vol)
+            for sid, vols in by_sid_v.items():
+                prev_vols = vols[1:6] if len(vols) > 1 else vols
+                vol_avg_map[sid] = sum(prev_vols) / max(1, len(prev_vols))
+
     candidates: list[dict] = []
+
+    def _calc_streak(rows: list[DailyInstitutional], attr: str, want_buy: bool) -> int:
+        days_cnt = 0
+        for r in rows:
+            v = getattr(r, attr)
+            if (want_buy and v > 0) or (not want_buy and v < 0):
+                days_cnt += 1
+            else:
+                break
+        return days_cnt
+
+    want_buy = sort_order.lower() != "asc"
 
     for s in eligible_stocks:
         latest_price = latest_prices[s.stock_id]
@@ -522,23 +566,184 @@ def compute_rankings(
                     "target_tab": "chips",
                 }
             )
-        elif dimension == "institutional":
+        elif dimension in ("institutional", "foreign_net", "trust_net"):
             inst_rows = inst_map.get(s.stock_id) or []
             if not inst_rows:
                 continue
-            tot_net = sum(r.total_inst_net for r in inst_rows)
             f_net = sum(r.foreign_net for r in inst_rows)
+            t_net = sum(r.trust_net for r in inst_rows)
+            tot_net = sum(r.total_inst_net for r in inst_rows)
+            if dimension == "foreign_net":
+                val, lbl, sec_lbl, sec_v = f_net, f"外資{period_days}日", "投信", t_net
+            elif dimension == "trust_net":
+                val, lbl, sec_lbl, sec_v = t_net, f"投信{period_days}日", "外資", f_net
+            else:
+                val, lbl, sec_lbl, sec_v = tot_net, f"法人{period_days}日", "外資", f_net
             candidates.append(
                 {
                     "stock": s,
                     "price": latest_price,
-                    "sort_key": float(tot_net),
-                    "primary_label": f"法人{period_days}日",
-                    "primary_value": float(tot_net),
-                    "primary_display": f"{tot_net:+,d}張",
-                    "secondary_label": "外資淨買賣",
-                    "secondary_value": float(f_net),
-                    "secondary_display": f"{f_net:+,d}張",
+                    "sort_key": float(val),
+                    "primary_label": lbl,
+                    "primary_value": float(val),
+                    "primary_display": f"{val:+,d}張",
+                    "secondary_label": sec_lbl,
+                    "secondary_value": float(sec_v),
+                    "secondary_display": f"{sec_v:+,d}張",
+                    "target_tab": "chips",
+                }
+            )
+        elif dimension in ("foreign_streak", "trust_streak"):
+            inst_rows = inst_map.get(s.stock_id) or []
+            if not inst_rows:
+                continue
+            attr = "foreign_net" if dimension == "foreign_streak" else "trust_net"
+            streak = _calc_streak(inst_rows, attr, want_buy=want_buy)
+            if streak <= 0:
+                continue
+            cum_net = sum(getattr(r, attr) for r in inst_rows[:streak])
+            candidates.append(
+                {
+                    "stock": s,
+                    "price": latest_price,
+                    "sort_key": float(streak) + abs(cum_net) * 1e-7,
+                    "primary_label": "連買天數" if want_buy else "連賣天數",
+                    "primary_value": float(streak if want_buy else -streak),
+                    "primary_display": f"{streak}天",
+                    "secondary_label": "累計",
+                    "secondary_value": float(cum_net),
+                    "secondary_display": f"{cum_net:+,d}張",
+                    "target_tab": "chips",
+                }
+            )
+        elif dimension in ("foreign_ratio", "trust_ratio"):
+            inst_rows = inst_map.get(s.stock_id) or []
+            if not inst_rows or s.issued_shares <= 0:
+                continue
+            attr = "foreign_net" if dimension == "foreign_ratio" else "trust_net"
+            net = sum(getattr(r, attr) for r in inst_rows)
+            ratio = round((net / s.issued_shares) * 100.0, 2)
+            lbl = "外本比" if dimension == "foreign_ratio" else "投本比"
+            candidates.append(
+                {
+                    "stock": s,
+                    "price": latest_price,
+                    "sort_key": ratio,
+                    "primary_label": f"{lbl}({period_days}日)",
+                    "primary_value": ratio,
+                    "primary_display": f"{ratio:+.2f}%",
+                    "secondary_label": "淨買賣",
+                    "secondary_value": float(net),
+                    "secondary_display": f"{net:+,d}張",
+                    "target_tab": "chips",
+                }
+            )
+        elif dimension == "foreign_holding":
+            if s.foreign_holding_pct <= 0:
+                continue
+            candidates.append(
+                {
+                    "stock": s,
+                    "price": latest_price,
+                    "sort_key": s.foreign_holding_pct,
+                    "primary_label": "外資持股比",
+                    "primary_value": s.foreign_holding_pct,
+                    "primary_display": f"{s.foreign_holding_pct:.2f}%",
+                    "secondary_label": "股本",
+                    "secondary_value": s.capital_billion,
+                    "secondary_display": f"{s.capital_billion:.1f}億",
+                    "target_tab": "chips",
+                }
+            )
+        elif dimension in ("margin_change", "short_change"):
+            inst_rows = inst_map.get(s.stock_id) or []
+            if not inst_rows:
+                continue
+            r0 = inst_rows[0]
+            chg = r0.margin_change if dimension == "margin_change" else r0.short_change
+            bal = r0.margin_balance if dimension == "margin_change" else r0.short_balance
+            lbl = "融資增減" if dimension == "margin_change" else "融券增減"
+            candidates.append(
+                {
+                    "stock": s,
+                    "price": latest_price,
+                    "sort_key": float(chg),
+                    "primary_label": lbl,
+                    "primary_value": float(chg),
+                    "primary_display": f"{chg:+,d}張",
+                    "secondary_label": "餘額",
+                    "secondary_value": float(bal),
+                    "secondary_display": f"{bal:,d}張",
+                    "target_tab": "chips",
+                }
+            )
+        elif dimension == "day_trade":
+            if latest_price.day_trade_ratio <= 0:
+                continue
+            candidates.append(
+                {
+                    "stock": s,
+                    "price": latest_price,
+                    "sort_key": latest_price.day_trade_ratio,
+                    "primary_label": "現股當沖率",
+                    "primary_value": latest_price.day_trade_ratio,
+                    "primary_display": f"{latest_price.day_trade_ratio:.1f}%",
+                    "secondary_label": "當沖量",
+                    "secondary_value": float(latest_price.day_trade_volume),
+                    "secondary_display": f"{latest_price.day_trade_volume:,d}張",
+                    "target_tab": "technical",
+                }
+            )
+        elif dimension == "volume_surge":
+            avg5 = vol_avg_map.get(s.stock_id, 0.0)
+            if avg5 <= 0:
+                continue
+            mult = round(latest_price.volume / avg5, 2)
+            candidates.append(
+                {
+                    "stock": s,
+                    "price": latest_price,
+                    "sort_key": mult,
+                    "primary_label": "5日均量倍數",
+                    "primary_value": mult,
+                    "primary_display": f"{mult:.1f}倍",
+                    "secondary_label": "今量",
+                    "secondary_value": float(latest_price.volume),
+                    "secondary_display": f"{latest_price.volume:,d}張",
+                    "target_tab": "technical",
+                }
+            )
+        elif dimension == "disposition":
+            if not s.is_disposition:
+                continue
+            candidates.append(
+                {
+                    "stock": s,
+                    "price": latest_price,
+                    "sort_key": latest_price.turnover,
+                    "primary_label": "處置股",
+                    "primary_value": 100.0,
+                    "primary_display": s.disposition_period or "處置中",
+                    "secondary_label": "成交量",
+                    "secondary_value": float(latest_price.volume),
+                    "secondary_display": f"{latest_price.volume:,d}張",
+                    "target_tab": "chips",
+                }
+            )
+        elif dimension == "attention":
+            if not s.is_attention:
+                continue
+            candidates.append(
+                {
+                    "stock": s,
+                    "price": latest_price,
+                    "sort_key": latest_price.day_trade_ratio or latest_price.change_pct,
+                    "primary_label": "注意股",
+                    "primary_value": latest_price.day_trade_ratio,
+                    "primary_display": f"當沖 {latest_price.day_trade_ratio:.1f}%" if latest_price.day_trade_ratio > 0 else "注意交易",
+                    "secondary_label": "量",
+                    "secondary_value": float(latest_price.volume),
+                    "secondary_display": f"{latest_price.volume:,d}張",
                     "target_tab": "chips",
                 }
             )
@@ -575,7 +780,7 @@ def compute_rankings(
                 }
             )
 
-    reverse = sort_order.lower() != "asc"
+    reverse = True if dimension in ("foreign_streak", "trust_streak") else (sort_order.lower() != "asc")
     candidates.sort(key=lambda x: x["sort_key"], reverse=reverse)
     sliced = candidates[:limit]
 
@@ -981,7 +1186,14 @@ def compute_broker_main_force_series(
 
 
 def compute_inst_and_margin_series(db: Session, stock_id: str, bars: list[dict]) -> dict:
-    """將真實 K 線與每日三大法人、融資融券與券資比對齊，供聯動十字標線副圖渲染"""
+    """將真實 K 線與每日三大法人、融資融券、當沖、借券與籌碼分布對齊，供聯動十字標線副圖渲染"""
+    stock = db.query(Stock).filter_by(stock_id=stock_id).first()
+    fund = (
+        db.query(Fundamental)
+        .filter_by(stock_id=stock_id)
+        .order_by(Fundamental.period.desc())
+        .first()
+    )
     inst_rows = (
         db.query(DailyInstitutional)
         .filter_by(stock_id=stock_id)
@@ -990,25 +1202,38 @@ def compute_inst_and_margin_series(db: Session, stock_id: str, bars: list[dict])
     )
     inst_map = {r.trade_date.isoformat(): r for r in inst_rows}
 
+    price_rows = (
+        db.query(DailyPrice)
+        .filter_by(stock_id=stock_id)
+        .order_by(DailyPrice.trade_date.asc())
+        .all()
+    )
+    price_map = {r.trade_date.isoformat(): r for r in price_rows}
+
     cum_f = 0
     cum_t = 0
     cum_d = 0
     last_m_bal = 0
     last_s_bal = 0
+    last_sbl_bal = 0
     points: list[dict] = []
 
     for b in bars:
         d_key = str(b["time"])[:10]
         r = inst_map.get(d_key)
+        pr = price_map.get(d_key)
         f_net = r.foreign_net if r else 0
         t_net = r.trust_net if r else 0
         d_net = r.dealer_net if r else 0
         m_chg = r.margin_change if r else 0
         s_chg = r.short_change if r else 0
+        sbl_chg = r.sbl_change if r else 0
         if r and r.margin_balance > 0:
             last_m_bal = r.margin_balance
         if r and r.short_balance > 0:
             last_s_bal = r.short_balance
+        if r and r.sbl_balance > 0:
+            last_sbl_bal = r.sbl_balance
 
         cum_f += f_net
         cum_t += t_net
@@ -1029,8 +1254,35 @@ def compute_inst_and_margin_series(db: Session, stock_id: str, bars: list[dict])
                 "short_balance": last_s_bal,
                 "short_change": s_chg,
                 "short_margin_ratio": ratio_sm,
+                "day_trade_volume": pr.day_trade_volume if pr else 0,
+                "day_trade_ratio": pr.day_trade_ratio if pr else 0.0,
+                "day_trade_pnl_10k": pr.day_trade_pnl_10k if pr else 0.0,
+                "sbl_balance": last_sbl_bal,
+                "sbl_change": sbl_chg,
             }
         )
+
+    # 籌碼分布環形圖統計（對標 IMG_0182）
+    total_lots = max(1, stock.issued_shares if stock and stock.issued_shares > 0 else 100000)
+    insider_pct = round(fund.insider_holding_pct, 2) if fund else 0.0
+    foreign_pct = round(stock.foreign_holding_pct, 2) if stock else 0.0
+    margin_pct = round(min(100.0, (last_m_bal / total_lots) * 100.0), 2)
+    last_pt = points[-1] if points else {}
+    used_pct = min(100.0, insider_pct + foreign_pct + margin_pct)
+    other_pct = round(max(0.0, 100.0 - used_pct), 2)
+
+    distribution = {
+        "total_lots": total_lots,
+        "trade_date": str(last_pt.get("time", "")),
+        "slices": [
+            {"label": "董監／內部人", "color": "#3b82f6", "pct": insider_pct, "lots": int(total_lots * insider_pct / 100.0), "change_lots": 0},
+            {"label": "外資", "color": "#a855f7", "pct": foreign_pct, "lots": int(total_lots * foreign_pct / 100.0), "change_lots": int(last_pt.get("foreign_net", 0))},
+            {"label": "投信（當日動向）", "color": "#ec4899", "pct": 0.0, "lots": 0, "change_lots": int(last_pt.get("trust_net", 0))},
+            {"label": "自營商（當日動向）", "color": "#fb923c", "pct": 0.0, "lots": 0, "change_lots": int(last_pt.get("dealer_net", 0))},
+            {"label": "融資", "color": "#facc15", "pct": margin_pct, "lots": last_m_bal, "change_lots": int(last_pt.get("margin_change", 0))},
+            {"label": "其他流通籌碼", "color": "#475569", "pct": other_pct, "lots": max(0, int(total_lots * other_pct / 100.0)), "change_lots": 0},
+        ],
+    }
 
     return {
         "stock_id": stock_id,
@@ -1039,5 +1291,7 @@ def compute_inst_and_margin_series(db: Session, stock_id: str, bars: list[dict])
         "cumulative_dealer": cum_d,
         "latest_margin_balance": last_m_bal,
         "latest_short_balance": last_s_bal,
+        "latest_sbl_balance": last_sbl_bal,
+        "distribution": distribution,
         "points": points,
     }

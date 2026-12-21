@@ -362,4 +362,118 @@ def test_phase1_indicators_rss_brokers_and_6x6_thresholds(client: TestClient):
     assert cs.status_code == 200
     assert len(cs.json()["points"]) > 0
     assert "short_margin_ratio" in cs.json()["points"][-1]
+    assert "day_trade_ratio" in cs.json()["points"][-1]
+    assert "sbl_balance" in cs.json()["points"][-1]
+    assert len(cs.json()["distribution"]["slices"]) >= 5
+
+
+def test_phase2_scrapers_and_new_ranking_dimensions(client: TestClient):
+    from database import SessionLocal
+    from models.entities import DailyInstitutional, DailyPrice, Stock
+    from scrapers.phase2_scraper import (
+        sync_twse_day_trading,
+        sync_twse_foreign_holdings,
+        sync_twse_margin_trading,
+        sync_twse_sbl,
+        sync_warnings_and_dispositions,
+    )
+
+    db = SessionLocal()
+    try:
+        # 驗證 MI_MARGN 解析（融資融券＋大盤信用統計）
+        m_cnt = sync_twse_margin_trading(
+            db,
+            payload_override={
+                "stat": "OK",
+                "date": "20261221",
+                "tables": [
+                    {
+                        "data": [
+                            ["融資(交易單位)", "0", "0", "0", "8,474,049", "8,464,746"],
+                            ["融券(交易單位)", "0", "0", "0", "187,983", "192,975"],
+                            ["融資金額(仟元)", "0", "0", "0", "421,972,224", "424,005,710"],
+                        ]
+                    },
+                    {
+                        "data": [
+                            ["2330", "台積電", "100", "50", "0", "25,000", "25,400", "999999", "0", "0", "0", "1,200", "1,260"]
+                        ]
+                    },
+                ],
+            },
+        )
+        assert m_cnt == 1
+
+        # 驗證 TWTB4U 現股當沖張數／比率／損益
+        dt_cnt = sync_twse_day_trading(
+            db,
+            payload_override={
+                "stat": "OK",
+                "date": "20261221",
+                "tables": [
+                    {"data": []},
+                    {"data": [["2330", "台積電", "", "5,000,000", "10,900,000,000", "10,950,000,000"]]},
+                ],
+            },
+        )
+        assert dt_cnt == 1
+        p = db.query(DailyPrice).filter_by(stock_id="2330").order_by(DailyPrice.trade_date.desc()).first()
+        assert p is not None and p.day_trade_volume == 5000 and p.day_trade_pnl_10k == 5000.0
+
+        # 驗證 TWT93U 借券賣出餘額
+        sbl_cnt = sync_twse_sbl(
+            db,
+            payload_override={
+                "stat": "OK",
+                "date": "20261221",
+                "data": [["2330", "台積電", "0", "0", "0", "0", "0", "0", "10,000,000", "500,000", "0", "0", "10,500,000"]],
+            },
+        )
+        assert sbl_cnt == 1
+        inst = db.query(DailyInstitutional).filter_by(stock_id="2330").order_by(DailyInstitutional.trade_date.desc()).first()
+        assert inst is not None and inst.sbl_balance == 10500 and inst.sbl_change == 500
+
+        # 驗證 MI_QFIIS 外資持股比與發行股本
+        q_cnt = sync_twse_foreign_holdings(
+            db,
+            payload_override={
+                "stat": "OK",
+                "date": "20261221",
+                "data": [["2330", "台積電", "TW0002330008", "25,932,000,000", "0", "0", 25.0, 74.12]],
+            },
+        )
+        assert q_cnt == 1
+        st = db.query(Stock).filter_by(stock_id="2330").first()
+        assert st is not None and st.foreign_holding_pct == 74.12
+
+        # 驗證注意／處置公告解析
+        w_res = sync_warnings_and_dispositions(
+            db,
+            twse_notice_override=[{"Code": "3017"}],
+            twse_punish_override=[],
+            tpex_warning_override=[],
+            tpex_disposal_override=[{"SecuritiesCompanyCode": "3529", "DispositionPeriod": "1151222~1151229"}],
+        )
+        assert w_res["attention_count"] == 1 and w_res["disposition_count"] == 1
+    finally:
+        db.close()
+
+    # 驗證全部 Phase 2 新挖寶區排行維度 API 回傳 200
+    for dim in (
+        "foreign_net",
+        "trust_net",
+        "foreign_streak",
+        "trust_streak",
+        "foreign_ratio",
+        "trust_ratio",
+        "foreign_holding",
+        "margin_change",
+        "short_change",
+        "day_trade",
+        "volume_surge",
+        "disposition",
+        "attention",
+    ):
+        resp = client.get(f"/api/v1/rankings?dimension={dim}&period_days=5")
+        assert resp.status_code == 200, f"Dimension {dim} failed"
 

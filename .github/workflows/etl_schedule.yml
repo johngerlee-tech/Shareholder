@@ -2,14 +2,16 @@ name: Daily & Weekly Taiwan Stock ETL
 
 on:
   schedule:
-    # 台北時間 週一～週五 15:45（UTC 07:45）抓取上市櫃日行情與三大法人
+    # 台北時間 週一～週五 15:45（UTC 07:45）抓取上市櫃日行情、大盤總覽與三大法人
     - cron: "45 7 * * 1-5"
+    # 台北時間 週一～週五 21:20（UTC 13:20）抓取融資融券、現股當沖、借券、外資持股與注意/處置股
+    - cron: "20 13 * * 1-5"
     # 台北時間 週五 21:45（UTC 13:45）抓取 TDCC 集保戶股權分散表
     - cron: "45 13 * * 5"
   workflow_dispatch:
     inputs:
       source:
-        description: "手動觸發資料來源 (all_daily / market / tdcc / twse / tpex / twse_inst / seed)"
+        description: "手動觸發資料來源 (all_daily / all_phase2 / tdcc / twse / tpex / twse_inst / margin / day_trade / sbl / qfiis / warnings / seed)"
         required: true
         default: "all_daily"
 
@@ -63,11 +65,14 @@ jobs:
               call_etl "twse"
               call_etl "tpex"
               call_etl "twse_inst"
+              call_etl "all_phase2"
             else
               call_etl "$MANUAL_SOURCE"
             fi
           elif [ "$EVENT_SCHEDULE" = "45 13 * * 5" ]; then
             call_etl "tdcc"
+          elif [ "$EVENT_SCHEDULE" = "20 13 * * 1-5" ]; then
+            call_etl "all_phase2"
           else
             call_etl "twse"
             call_etl "tpex"

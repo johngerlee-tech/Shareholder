@@ -36,6 +36,8 @@ class Stock(Base):
     capital_billion: Mapped[float] = mapped_column(Float, default=0.0)  # 股本（億元）
     is_attention: Mapped[bool] = mapped_column(Boolean, default=False)  # 注意股
     is_disposition: Mapped[bool] = mapped_column(Boolean, default=False)  # 處置股
+    disposition_period: Mapped[str] = mapped_column(String(64), default="")  # 處置期間
+    foreign_holding_pct: Mapped[float] = mapped_column(Float, default=0.0)  # 最新外資持股比 (%)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
 
     tdcc_chips: Mapped[list[WeeklyTDCCChip]] = relationship(back_populates="stock", cascade="all, delete-orphan")
@@ -87,6 +89,8 @@ class DailyPrice(Base):
     volume: Mapped[int] = mapped_column(BigInteger, default=0)  # 張數（千股）
     turnover: Mapped[float] = mapped_column(Float, default=0.0)  # 成交金額（萬元）
     day_trade_ratio: Mapped[float] = mapped_column(Float, default=0.0)  # 當沖比率 (%)
+    day_trade_volume: Mapped[int] = mapped_column(Integer, default=0)  # 現股當沖張數
+    day_trade_pnl_10k: Mapped[float] = mapped_column(Float, default=0.0)  # 當沖損益（萬元）
 
     stock: Mapped[Stock] = relationship(back_populates="daily_prices")
 
@@ -111,6 +115,9 @@ class DailyInstitutional(Base):
     margin_change: Mapped[int] = mapped_column(Integer, default=0)  # 融資增減（張）
     short_balance: Mapped[int] = mapped_column(Integer, default=0)  # 融券餘額（張）
     short_change: Mapped[int] = mapped_column(Integer, default=0)  # 融券增減（張）
+    sbl_balance: Mapped[int] = mapped_column(Integer, default=0)  # 借券賣出餘額（張）
+    sbl_change: Mapped[int] = mapped_column(Integer, default=0)  # 借券賣出變動（張）
+    foreign_holding_pct: Mapped[float] = mapped_column(Float, default=0.0)  # 外資持股比例 (%)
 
     stock: Mapped[Stock] = relationship(back_populates="institutional")
 
