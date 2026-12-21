@@ -1,0 +1,31 @@
+name: iOS Cloud Build Check (macOS)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "ios/**"
+
+jobs:
+  build-ios-simulator:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build for iOS Simulator (unsigned verification)
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project ChipShareholderApp.xcodeproj \
+            -scheme ChipShareholderApp \
+            -sdk iphonesimulator \
+            -destination "generic/platform=iOS Simulator" \
+            CODE_SIGNING_ALLOWED=NO \
+            build

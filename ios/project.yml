@@ -1,0 +1,44 @@
+name: ChipShareholderApp
+options:
+  bundleIdPrefix: com.chipshareholder
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: YES
+    DEVELOPMENT_TEAM: ""
+targets:
+  ChipShareholderApp:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: ChipShareholderApp
+        excludes:
+          - Resources/Info.plist
+    info:
+      path: ChipShareholderApp/Resources/Info.plist
+      properties:
+        CFBundleDisplayName: 籌碼大股東
+        CFBundleShortVersionString: "1.0.0"
+        CFBundleVersion: "1"
+        UILaunchScreen:
+          UIColorName: ""
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.chipshareholder.app
+        PRODUCT_NAME: ChipShareholderApp
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Automatic

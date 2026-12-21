@@ -1,0 +1,676 @@
+from __future__ import annotations
+
+from collections import defaultdict
+from datetime import date
+from sqlalchemy import desc, func
+from sqlalchemy.orm import Session
+
+from models.entities import (
+    BrokerBranchTrade,
+    DailyInstitutional,
+    DailyPrice,
+    Fundamental,
+    Stock,
+    WeeklyTDCCChip,
+)
+from models.schemas import (
+    AlignedChartPointDTO,
+    AlignedChartResponseDTO,
+    ChipSummaryDTO,
+    FundamentalDTO,
+    RankingItemDTO,
+    RankingResponseDTO,
+    StockChipDetailDTO,
+    StockSummaryDTO,
+    StrategyMatchedStockDTO,
+    StrategyPresetDTO,
+    StrategyScreenRequest,
+    StrategyScreenResponseDTO,
+    SupportResistanceDTO,
+    TDCCLevelDTO,
+    WeeklyChipHistoryPointDTO,
+)
+from scrapers.tdcc_scraper import TDCC_LEVEL_LABELS, TDCC_LEVEL_MIN_LOTS
+
+
+def levels_for_major(threshold_lots: int) -> set[int]:
+    """依使用者自訂大股東張數門檻（如 400 / 600 / 800 / 1000 張）切分對應 TDCC 級距"""
+    matched = {lvl for lvl, min_lots in TDCC_LEVEL_MIN_LOTS.items() if min_lots >= threshold_lots}
+    return matched or {15}
+
+
+def levels_for_minor(threshold_lots: int) -> set[int]:
+    """依使用者自訂小股東張數門檻（如 10 / 50 張）切分對應 TDCC 級距"""
+    matched = {lvl for lvl, min_lots in TDCC_LEVEL_MIN_LOTS.items() if min_lots < threshold_lots}
+    return matched or {1, 2, 3}
+
+
+def get_latest_dates(db: Session) -> tuple[date | None, date | None]:
+    latest_trade = db.query(func.max(DailyPrice.trade_date)).scalar()
+    latest_tdcc = db.query(func.max(WeeklyTDCCChip.data_date)).scalar()
+    return latest_trade, latest_tdcc
+
+
+def compute_chip_detail(
+    db: Session,
+    stock_id: str,
+    major_threshold_lots: int = 1000,
+    minor_threshold_lots: int = 10,
+) -> StockChipDetailDTO:
+    """動態門檻切分演算法：即時重算大／小股東持股比例、人數、週增減與連買／連賣週數"""
+    rows = (
+        db.query(WeeklyTDCCChip)
+        .filter(WeeklyTDCCChip.stock_id == stock_id)
+        .order_by(WeeklyTDCCChip.data_date.asc(), WeeklyTDCCChip.level.asc())
+        .all()
+    )
+    if not rows:
+        return StockChipDetailDTO(
+            stock_id=stock_id,
+            major_threshold_lots=major_threshold_lots,
+            minor_threshold_lots=minor_threshold_lots,
+            summary=None,
+            levels=[],
+            history=[],
+        )
+
+    major_lvls = levels_for_major(major_threshold_lots)
+    minor_lvls = levels_for_minor(minor_threshold_lots)
+
+    by_date: dict[date, list[WeeklyTDCCChip]] = defaultdict(list)
+    for r in rows:
+        by_date[r.data_date].append(r)
+
+    sorted_dates = sorted(by_date.keys())
+    history: list[WeeklyChipHistoryPointDTO] = []
+
+    for d in sorted_dates:
+        day_rows = by_date[d]
+        maj_ratio = round(sum(r.ratio_pct for r in day_rows if r.level in major_lvls), 2)
+        maj_holders = sum(r.holders for r in day_rows if r.level in major_lvls)
+        min_ratio = round(sum(r.ratio_pct for r in day_rows if r.level in minor_lvls), 2)
+        min_holders = sum(r.holders for r in day_rows if r.level in minor_lvls)
+        tot_holders = sum(r.holders for r in day_rows)
+        history.append(
+            WeeklyChipHistoryPointDTO(
+                data_date=d,
+                major_ratio_pct=maj_ratio,
+                major_holders=maj_holders,
+                minor_ratio_pct=min_ratio,
+                minor_holders=min_holders,
+                total_holders=tot_holders,
+            )
+        )
+
+    latest = history[-1]
+    prev = history[-2] if len(history) >= 2 else latest
+
+    # 計算連續大戶增持週數與散戶連減週數
+    consec_major_up = 0
+    consec_minor_down = 0
+    for idx in range(len(history) - 1, 0, -1):
+        if history[idx].major_ratio_pct > history[idx - 1].major_ratio_pct:
+            consec_major_up += 1
+        else:
+            break
+    for idx in range(len(history) - 1, 0, -1):
+        if history[idx].minor_ratio_pct < history[idx - 1].minor_ratio_pct:
+            consec_minor_down += 1
+        else:
+            break
+
+    summary = ChipSummaryDTO(
+        data_date=latest.data_date,
+        major_threshold_lots=major_threshold_lots,
+        minor_threshold_lots=minor_threshold_lots,
+        major_ratio_pct=latest.major_ratio_pct,
+        major_ratio_wow=round(latest.major_ratio_pct - prev.major_ratio_pct, 2),
+        major_holders=latest.major_holders,
+        major_holders_wow=latest.major_holders - prev.major_holders,
+        minor_ratio_pct=latest.minor_ratio_pct,
+        minor_ratio_wow=round(latest.minor_ratio_pct - prev.minor_ratio_pct, 2),
+        minor_holders=latest.minor_holders,
+        minor_holders_wow=latest.minor_holders - prev.minor_holders,
+        consecutive_major_up_weeks=consec_major_up,
+        consecutive_minor_down_weeks=consec_minor_down,
+    )
+
+    latest_rows = by_date[sorted_dates[-1]]
+    levels = [
+        TDCCLevelDTO(
+            level=r.level,
+            label=TDCC_LEVEL_LABELS.get(r.level, f"級距{r.level}"),
+            holders=r.holders,
+            shares=r.shares,
+            ratio_pct=round(r.ratio_pct, 2),
+            is_major=r.level in major_lvls,
+            is_minor=r.level in minor_lvls,
+        )
+        for r in sorted(latest_rows, key=lambda x: x.level)
+    ]
+
+    return StockChipDetailDTO(
+        stock_id=stock_id,
+        major_threshold_lots=major_threshold_lots,
+        minor_threshold_lots=minor_threshold_lots,
+        summary=summary,
+        levels=levels,
+        history=history,
+    )
+
+
+def compute_aligned_chart(
+    db: Session,
+    stock_id: str,
+    major_threshold_lots: int = 1000,
+    minor_threshold_lots: int = 10,
+    days: int = 60,
+) -> AlignedChartResponseDTO:
+    """
+    量價與籌碼時間軸對齊（Time-series Alignment）：
+    將週頻率 TDCC 集保比例與日頻率 K 線／MA5／MA20／三大法人以交易日向後對齊（as-of join），
+    同時計算近 20 日支撐／壓力關鍵價位。
+    """
+    prices = (
+        db.query(DailyPrice)
+        .filter(DailyPrice.stock_id == stock_id)
+        .order_by(DailyPrice.trade_date.desc())
+        .limit(days)
+        .all()
+    )
+    prices.reverse()
+
+    inst_rows = (
+        db.query(DailyInstitutional)
+        .filter(DailyInstitutional.stock_id == stock_id)
+        .all()
+    )
+    inst_map = {r.trade_date: r for r in inst_rows}
+
+    chip_detail = compute_chip_detail(db, stock_id, major_threshold_lots, minor_threshold_lots)
+    chip_history = chip_detail.history
+
+    closes: list[float] = []
+    points: list[AlignedChartPointDTO] = []
+
+    for p in prices:
+        closes.append(p.close)
+        ma5 = round(sum(closes[-5:]) / 5.0, 2) if len(closes) >= 5 else None
+        ma20 = round(sum(closes[-20:]) / 20.0, 2) if len(closes) >= 20 else None
+
+        # As-of join：取小於等於 trade_date 的最近一筆週集保紀錄；若早於最早集保日則取第一筆
+        matched_chip = None
+        for h in chip_history:
+            if h.data_date <= p.trade_date:
+                matched_chip = h
+            else:
+                break
+        if matched_chip is None and chip_history:
+            matched_chip = chip_history[0]
+
+        inst = inst_map.get(p.trade_date)
+        points.append(
+            AlignedChartPointDTO(
+                trade_date=p.trade_date,
+                open=p.open,
+                high=p.high,
+                low=p.low,
+                close=p.close,
+                volume=p.volume,
+                ma5=ma5,
+                ma20=ma20,
+                tdcc_date=matched_chip.data_date if matched_chip else None,
+                major_ratio_pct=matched_chip.major_ratio_pct if matched_chip else None,
+                minor_ratio_pct=matched_chip.minor_ratio_pct if matched_chip else None,
+                foreign_net=inst.foreign_net if inst else 0,
+                trust_net=inst.trust_net if inst else 0,
+                dealer_net=inst.dealer_net if inst else 0,
+            )
+        )
+
+    key_levels = None
+    if prices:
+        recent = prices[-20:]
+        support = round(min(r.low for r in recent), 2)
+        resistance = round(max(r.high for r in recent), 2)
+        last = recent[-1]
+        pivot = round((last.high + last.low + last.close) / 3.0, 2)
+        key_levels = SupportResistanceDTO(
+            support_price=support,
+            resistance_price=resistance,
+            pivot_price=pivot,
+        )
+
+    return AlignedChartResponseDTO(
+        stock_id=stock_id,
+        major_threshold_lots=major_threshold_lots,
+        minor_threshold_lots=minor_threshold_lots,
+        latest_trade_date=prices[-1].trade_date if prices else None,
+        latest_tdcc_date=chip_history[-1].data_date if chip_history else None,
+        key_levels=key_levels,
+        points=points,
+    )
+
+
+def build_stock_summary(
+    db: Session,
+    stock: Stock,
+    major_threshold_lots: int = 1000,
+    minor_threshold_lots: int = 10,
+) -> StockSummaryDTO:
+    recent_prices = (
+        db.query(DailyPrice)
+        .filter(DailyPrice.stock_id == stock.stock_id)
+        .order_by(DailyPrice.trade_date.desc())
+        .limit(15)
+        .all()
+    )
+    recent_prices.reverse()
+    latest_p = recent_prices[-1] if recent_prices else None
+    sparkline = [p.close for p in recent_prices]
+
+    chip_detail = compute_chip_detail(db, stock.stock_id, major_threshold_lots, minor_threshold_lots)
+    fund = (
+        db.query(Fundamental)
+        .filter(Fundamental.stock_id == stock.stock_id)
+        .order_by(Fundamental.period.desc())
+        .first()
+    )
+
+    fund_dto = (
+        FundamentalDTO(
+            period=fund.period,
+            monthly_revenue_million=fund.monthly_revenue_million,
+            revenue_yoy_pct=fund.revenue_yoy_pct,
+            gross_margin_pct=fund.gross_margin_pct,
+            operating_margin_pct=fund.operating_margin_pct,
+            net_margin_pct=fund.net_margin_pct,
+            roe_pct=fund.roe_pct,
+            roa_pct=fund.roa_pct,
+            eps=fund.eps,
+            pe_ratio=fund.pe_ratio,
+            insider_holding_pct=fund.insider_holding_pct,
+            insider_change_pct=fund.insider_change_pct,
+        )
+        if fund
+        else None
+    )
+
+    return StockSummaryDTO(
+        stock_id=stock.stock_id,
+        name=stock.name,
+        market=stock.market,
+        industry=stock.industry,
+        capital_billion=stock.capital_billion,
+        is_attention=stock.is_attention,
+        is_disposition=stock.is_disposition,
+        price=latest_p.close if latest_p else 0.0,
+        change=latest_p.change if latest_p else 0.0,
+        change_pct=latest_p.change_pct if latest_p else 0.0,
+        volume=latest_p.volume if latest_p else 0,
+        sparkline=sparkline,
+        chip_summary=chip_detail.summary,
+        fundamental=fund_dto,
+    )
+
+
+def compute_rankings(
+    db: Session,
+    market: str = "ALL",
+    dimension: str = "tdcc_major",
+    period_days: int = 5,
+    sort_order: str = "desc",
+    exclude_low_volume: bool = True,
+    min_volume_lots: int = 300,
+    major_threshold_lots: int = 1000,
+    limit: int = 50,
+) -> RankingResponseDTO:
+    """
+    籌碼排行引擎（支援三層架構中層切換與下層前 50 名清單）：
+    - market: ALL / TWSE / TPEx / EMERGING
+    - dimension:
+        - tdcc_major: 集保大股東週更（依大戶比例週增減排序）
+        - institutional: 法人籌碼日更（支援 1 / 5 / 20 日三大法人合計買賣超）
+        - momentum: 行情與熱度（依漲跌幅與成交量／當沖率）
+        - alert_special: 警示與特殊籌碼（注意股／處置股／高當沖率）
+    """
+    latest_trade, latest_tdcc = get_latest_dates(db)
+    query = db.query(Stock)
+    if market != "ALL":
+        query = query.filter(Stock.market == market)
+    stocks = query.all()
+
+    candidates: list[dict] = []
+
+    for s in stocks:
+        latest_price = (
+            db.query(DailyPrice)
+            .filter(DailyPrice.stock_id == s.stock_id)
+            .order_by(DailyPrice.trade_date.desc())
+            .first()
+        )
+        if not latest_price:
+            continue
+        if exclude_low_volume and latest_price.volume < min_volume_lots:
+            continue
+
+        if dimension == "tdcc_major":
+            chip = compute_chip_detail(db, s.stock_id, major_threshold_lots=major_threshold_lots).summary
+            if not chip:
+                continue
+            primary_val = chip.major_ratio_wow
+            secondary_val = chip.major_ratio_pct
+            candidates.append(
+                {
+                    "stock": s,
+                    "price": latest_price,
+                    "sort_key": primary_val,
+                    "primary_label": f"{major_threshold_lots}張週增減",
+                    "primary_value": primary_val,
+                    "primary_display": f"{primary_val:+.2f}%",
+                    "secondary_label": "大戶持股",
+                    "secondary_value": secondary_val,
+                    "secondary_display": f"{secondary_val:.2f}%",
+                    "target_tab": "chips",
+                }
+            )
+        elif dimension == "institutional":
+            inst_rows = (
+                db.query(DailyInstitutional)
+                .filter(DailyInstitutional.stock_id == s.stock_id)
+                .order_by(DailyInstitutional.trade_date.desc())
+                .limit(max(1, period_days))
+                .all()
+            )
+            tot_net = sum(r.total_inst_net for r in inst_rows)
+            f_net = sum(r.foreign_net for r in inst_rows)
+            candidates.append(
+                {
+                    "stock": s,
+                    "price": latest_price,
+                    "sort_key": float(tot_net),
+                    "primary_label": f"法人{period_days}日",
+                    "primary_value": float(tot_net),
+                    "primary_display": f"{tot_net:+,d}張",
+                    "secondary_label": "外資淨買賣",
+                    "secondary_value": float(f_net),
+                    "secondary_display": f"{f_net:+,d}張",
+                    "target_tab": "chips",
+                }
+            )
+        elif dimension == "momentum":
+            candidates.append(
+                {
+                    "stock": s,
+                    "price": latest_price,
+                    "sort_key": latest_price.turnover,
+                    "primary_label": "成交金額",
+                    "primary_value": latest_price.turnover,
+                    "primary_display": f"{latest_price.turnover / 10000:.2f}億",
+                    "secondary_label": "當沖比率",
+                    "secondary_value": latest_price.day_trade_ratio,
+                    "secondary_display": f"{latest_price.day_trade_ratio:.1f}%",
+                    "target_tab": "technical",
+                }
+            )
+        else:  # alert_special
+            score = (100.0 if s.is_disposition else 0.0) + (50.0 if s.is_attention else 0.0) + latest_price.day_trade_ratio
+            badge = "處置股" if s.is_disposition else ("注意股" if s.is_attention else "高當沖")
+            candidates.append(
+                {
+                    "stock": s,
+                    "price": latest_price,
+                    "sort_key": score,
+                    "primary_label": "狀態標記",
+                    "primary_value": score,
+                    "primary_display": badge,
+                    "secondary_label": "當沖率",
+                    "secondary_value": latest_price.day_trade_ratio,
+                    "secondary_display": f"{latest_price.day_trade_ratio:.1f}%",
+                    "target_tab": "chips",
+                }
+            )
+
+    reverse = sort_order.lower() != "asc"
+    candidates.sort(key=lambda x: x["sort_key"], reverse=reverse)
+    sliced = candidates[:limit]
+
+    items = [
+        RankingItemDTO(
+            rank=idx + 1,
+            stock_id=c["stock"].stock_id,
+            name=c["stock"].name,
+            market=c["stock"].market,
+            price=c["price"].close,
+            change=c["price"].change,
+            change_pct=c["price"].change_pct,
+            volume=c["price"].volume,
+            is_attention=c["stock"].is_attention,
+            is_disposition=c["stock"].is_disposition,
+            primary_label=c["primary_label"],
+            primary_value=c["primary_value"],
+            primary_display=c["primary_display"],
+            secondary_label=c["secondary_label"],
+            secondary_value=c["secondary_value"],
+            secondary_display=c["secondary_display"],
+            target_tab=c["target_tab"],
+        )
+        for idx, c in enumerate(sliced)
+    ]
+
+    is_weekly = dimension == "tdcc_major"
+    ref_date = latest_tdcc if is_weekly else latest_trade
+    date_label = (
+        f"集保週更基準日：{ref_date.isoformat()}" if (is_weekly and ref_date)
+        else (f"盤後日更基準日：{ref_date.isoformat()}" if ref_date else "尚無資料")
+    )
+
+    return RankingResponseDTO(
+        market=market,
+        dimension=dimension,
+        period_days=period_days,
+        data_date=ref_date,
+        date_label=date_label,
+        total_count=len(candidates),
+        items=items,
+    )
+
+
+STRATEGY_PRESETS: list[dict] = [
+    {
+        "id": "thousand_lot_core",
+        "name": "千張大戶＋內部人穩定＋外投同買",
+        "subtitle": "核心多因子複合模型",
+        "description": "千張大戶週增持、董監持股穩定且外資與投信近 5 日合計買超。",
+        "is_vip_only": False,
+        "tags": ["千張大戶", "董監穩定", "外投連買"],
+        "params": StrategyScreenRequest(
+            preset_id="thousand_lot_core",
+            major_threshold_lots=1000,
+            min_major_wow_pct=0.05,
+            require_insider_stable=True,
+            min_inst_5d_net=500,
+            min_foreign_trust_buy_days=2,
+        ),
+    },
+    {
+        "id": "major_buy_minor_sell",
+        "name": "大戶連買＋散戶連賣",
+        "subtitle": "籌碼集中度翻多模型",
+        "description": "400 張以上大股東連週加碼，同時 10 張以下小股東持股比例下降。",
+        "is_vip_only": False,
+        "tags": ["大戶連買", "散戶退場", "籌碼集中"],
+        "params": StrategyScreenRequest(
+            preset_id="major_buy_minor_sell",
+            major_threshold_lots=400,
+            min_major_up_weeks=2,
+            require_minor_down=True,
+        ),
+    },
+    {
+        "id": "main_force_margin",
+        "name": "主力融資同步推進策略",
+        "subtitle": "波段攻擊動能篩選（VIP）",
+        "description": "大戶持股增溫、三大法人 5 日買超且融資餘額順勢增加。",
+        "is_vip_only": True,
+        "tags": ["VIP進階", "主力融資", "波段攻擊"],
+        "params": StrategyScreenRequest(
+            preset_id="main_force_margin",
+            major_threshold_lots=600,
+            min_major_wow_pct=0.1,
+            min_inst_5d_net=800,
+            require_margin_up=True,
+        ),
+    },
+    {
+        "id": "foreign_trust_combo",
+        "name": "外資投信連 3 日同買焦點",
+        "subtitle": "土洋法人共識策略（VIP）",
+        "description": "外資與投信連續至少 3 個交易日同步站在買方，且千張大戶佔比穩定上升。",
+        "is_vip_only": True,
+        "tags": ["VIP進階", "土洋同買", "法人共識"],
+        "params": StrategyScreenRequest(
+            preset_id="foreign_trust_combo",
+            major_threshold_lots=1000,
+            min_major_wow_pct=0.0,
+            min_foreign_trust_buy_days=3,
+        ),
+    },
+]
+
+
+def run_strategy_screen(db: Session, req: StrategyScreenRequest) -> StrategyScreenResponseDTO:
+    """多維度策略選股器：支援預設策略與自訂交集運算"""
+    effective = req
+    if req.preset_id:
+        for preset in STRATEGY_PRESETS:
+            if preset["id"] == req.preset_id:
+                base_params: StrategyScreenRequest = preset["params"]
+                effective = base_params.model_copy(update={"market": req.market})
+                break
+
+    latest_trade, latest_tdcc = get_latest_dates(db)
+    query = db.query(Stock)
+    if effective.market != "ALL":
+        query = query.filter(Stock.market == effective.market)
+    stocks = query.all()
+
+    matched: list[StrategyMatchedStockDTO] = []
+
+    for s in stocks:
+        latest_price = (
+            db.query(DailyPrice)
+            .filter(DailyPrice.stock_id == s.stock_id)
+            .order_by(DailyPrice.trade_date.desc())
+            .first()
+        )
+        if not latest_price:
+            continue
+        if effective.exclude_low_volume and latest_price.volume < effective.min_volume_lots:
+            continue
+
+        chip = compute_chip_detail(db, s.stock_id, major_threshold_lots=effective.major_threshold_lots).summary
+        if not chip:
+            continue
+
+        inst_5d = (
+            db.query(DailyInstitutional)
+            .filter(DailyInstitutional.stock_id == s.stock_id)
+            .order_by(DailyInstitutional.trade_date.desc())
+            .limit(5)
+            .all()
+        )
+        inst_5d_net = sum(r.total_inst_net for r in inst_5d)
+        margin_5d_chg = sum(r.margin_change for r in inst_5d)
+
+        # 計算外資與投信連續同買天數
+        ft_buy_days = 0
+        for r in inst_5d:
+            if r.foreign_net > 0 and r.trust_net > 0:
+                ft_buy_days += 1
+            else:
+                break
+
+        fund = (
+            db.query(Fundamental)
+            .filter(Fundamental.stock_id == s.stock_id)
+            .order_by(Fundamental.period.desc())
+            .first()
+        )
+        insider_pct = fund.insider_holding_pct if fund else 0.0
+        insider_chg = fund.insider_change_pct if fund else 0.0
+
+        # 條件交集檢查
+        if chip.major_ratio_wow < effective.min_major_wow_pct:
+            continue
+        if chip.consecutive_major_up_weeks < effective.min_major_up_weeks:
+            continue
+        if effective.require_minor_down and chip.minor_ratio_wow >= 0:
+            continue
+        if effective.require_insider_stable and insider_chg < -0.5:
+            continue
+        if insider_pct < effective.min_insider_pct:
+            continue
+        if inst_5d_net < effective.min_inst_5d_net:
+            continue
+        if ft_buy_days < effective.min_foreign_trust_buy_days:
+            continue
+        if effective.require_margin_up and margin_5d_chg <= 0:
+            continue
+
+        reasons: list[str] = [f"{effective.major_threshold_lots}張大戶週變動 {chip.major_ratio_wow:+.2f}%"]
+        if chip.consecutive_major_up_weeks >= 2:
+            reasons.append(f"大戶連 {chip.consecutive_major_up_weeks} 週增持")
+        if chip.minor_ratio_wow < 0:
+            reasons.append(f"散戶持股減少 {chip.minor_ratio_wow:.2f}%")
+        if ft_buy_days >= 2:
+            reasons.append(f"外資投信連 {ft_buy_days} 日同買")
+        if insider_chg >= 0:
+            reasons.append(f"董監持股穩定 ({insider_pct:.1f}%)")
+
+        matched.append(
+            StrategyMatchedStockDTO(
+                stock_id=s.stock_id,
+                name=s.name,
+                market=s.market,
+                industry=s.industry,
+                price=latest_price.close,
+                change_pct=latest_price.change_pct,
+                volume=latest_price.volume,
+                major_ratio_pct=chip.major_ratio_pct,
+                major_ratio_wow=chip.major_ratio_wow,
+                minor_ratio_wow=chip.minor_ratio_wow,
+                inst_5d_net=inst_5d_net,
+                foreign_trust_buy_days=ft_buy_days,
+                insider_holding_pct=insider_pct,
+                matched_reasons=reasons,
+            )
+        )
+
+    matched.sort(key=lambda x: (x.major_ratio_wow, x.inst_5d_net), reverse=True)
+
+    return StrategyScreenResponseDTO(
+        preset_id=effective.preset_id,
+        trade_date=latest_trade,
+        tdcc_date=latest_tdcc,
+        total_matched=len(matched),
+        items=matched,
+    )
+
+
+def list_strategy_presets(db: Session) -> list[StrategyPresetDTO]:
+    result: list[StrategyPresetDTO] = []
+    for preset in STRATEGY_PRESETS:
+        screened = run_strategy_screen(db, StrategyScreenRequest(preset_id=preset["id"]))
+        result.append(
+            StrategyPresetDTO(
+                id=preset["id"],
+                name=preset["name"],
+                subtitle=preset["subtitle"],
+                description=preset["description"],
+                is_vip_only=preset["is_vip_only"],
+                tags=preset["tags"],
+                match_count=screened.total_matched,
+            )
+        )
+    return result

@@ -1,0 +1,511 @@
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from sqlalchemy import or_
+from sqlalchemy.orm import Session
+
+from config import get_settings
+from database import get_db
+from models.entities import (
+    AlertRule,
+    BrokerBranchTrade,
+    DailyInstitutional,
+    DeviceToken,
+    MarketOverview,
+    Stock,
+    StockNews,
+    TrackedBroker,
+)
+from models.schemas import (
+    AlertRuleCreate,
+    AlertRuleDTO,
+    AlignedChartResponseDTO,
+    APNsRegisterRequest,
+    BrokerBranchDTO,
+    DailyInstitutionalDTO,
+    HealthResponse,
+    MarketOverviewDTO,
+    RankingResponseDTO,
+    StockChipDetailDTO,
+    StockDetailResponseDTO,
+    StockNewsDTO,
+    StockSummaryDTO,
+    StrategyPresetDTO,
+    StrategyScreenRequest,
+    StrategyScreenResponseDTO,
+    TrackedBrokerCreate,
+    TrackedBrokerDTO,
+)
+from scrapers.tdcc_scraper import sync_tdcc_weekly_data
+from scrapers.twse_tpex_scraper import (
+    sync_tpex_daily_prices,
+    sync_twse_daily_prices,
+    sync_twse_institutional,
+)
+from seed_data import seed_sample_database
+from services.apns_service import apns_service
+from services.cache import cache_service
+from services.chip_engine import (
+    build_stock_summary,
+    compute_aligned_chart,
+    compute_chip_detail,
+    compute_rankings,
+    get_latest_dates,
+    list_strategy_presets,
+    run_strategy_screen,
+)
+
+router = APIRouter()
+
+
+@router.get("/health", response_model=HealthResponse, tags=["System"])
+def health_check(db: Session = Depends(get_db)):
+    settings = get_settings()
+    latest_trade, latest_tdcc = get_latest_dates(db)
+    return HealthResponse(
+        status="ok",
+        app_name=settings.app_name,
+        version=settings.app_version,
+        latest_trade_date=latest_trade,
+        latest_tdcc_date=latest_tdcc,
+        stock_count=db.query(Stock).count(),
+    )
+
+
+@router.get("/market/overview", response_model=MarketOverviewDTO, tags=["Market"])
+def get_market_overview(db: Session = Depends(get_db)):
+    cached = cache_service.get_json("market:overview")
+    if cached:
+        return MarketOverviewDTO(**cached)
+
+    row = db.query(MarketOverview).order_by(MarketOverview.trade_date.desc()).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="尚無大盤總覽資料")
+    _, latest_tdcc = get_latest_dates(db)
+
+    dto = MarketOverviewDTO(
+        trade_date=row.trade_date,
+        tdcc_data_date=latest_tdcc,
+        taiex_close=row.taiex_close,
+        taiex_change=row.taiex_change,
+        taiex_change_pct=row.taiex_change_pct,
+        taiex_volume_billion=row.taiex_volume_billion,
+        tpex_close=row.tpex_close,
+        tpex_change=row.tpex_change,
+        tpex_change_pct=row.tpex_change_pct,
+        tpex_volume_billion=row.tpex_volume_billion,
+        advancing_count=row.advancing_count,
+        declining_count=row.declining_count,
+        unchanged_count=row.unchanged_count,
+        foreign_net_billion=row.foreign_net_billion,
+        trust_net_billion=row.trust_net_billion,
+        dealer_net_billion=row.dealer_net_billion,
+        margin_balance_billion=row.margin_balance_billion,
+        margin_change_billion=row.margin_change_billion,
+        short_balance_lots=row.short_balance_lots,
+        short_change_lots=row.short_change_lots,
+        tx_foreign_oi_net=row.tx_foreign_oi_net,
+        tx_foreign_oi_change=row.tx_foreign_oi_change,
+        mtx_retail_ratio_pct=row.mtx_retail_ratio_pct,
+    )
+    cache_service.set_json("market:overview", dto.model_dump(mode="json"), ttl_seconds=120)
+    return dto
+
+
+@router.get("/rankings", response_model=RankingResponseDTO, tags=["Rankings"])
+def get_rankings(
+    market: str = Query("ALL", pattern="^(ALL|TWSE|TPEx|EMERGING)$"),
+    dimension: str = Query("tdcc_major", pattern="^(tdcc_major|institutional|momentum|alert_special)$"),
+    period_days: int = Query(5, ge=1, le=60),
+    sort_order: str = Query("desc", pattern="^(asc|desc)$"),
+    exclude_low_volume: bool = Query(True),
+    min_volume_lots: int = Query(300, ge=0),
+    major_threshold_lots: int = Query(1000, ge=10, le=1000),
+    limit: int = Query(50, ge=1, le=200),
+    db: Session = Depends(get_db),
+):
+    return compute_rankings(
+        db=db,
+        market=market,
+        dimension=dimension,
+        period_days=period_days,
+        sort_order=sort_order,
+        exclude_low_volume=exclude_low_volume,
+        min_volume_lots=min_volume_lots,
+        major_threshold_lots=major_threshold_lots,
+        limit=limit,
+    )
+
+
+@router.get("/stocks", response_model=list[StockSummaryDTO], tags=["Stocks"])
+def search_stocks(
+    q: str = Query("", description="依股票代碼、名稱或產業搜尋"),
+    market: str = Query("ALL", pattern="^(ALL|TWSE|TPEx|EMERGING)$"),
+    ids: str | None = Query(None, description="逗號分隔之股票代碼清單，供自選股批次查詢"),
+    major_threshold_lots: int = Query(1000, ge=10, le=1000),
+    minor_threshold_lots: int = Query(10, ge=1, le=100),
+    db: Session = Depends(get_db),
+):
+    query = db.query(Stock)
+    if ids:
+        id_list = [x.strip() for x in ids.split(",") if x.strip()]
+        query = query.filter(Stock.stock_id.in_(id_list))
+    else:
+        if market != "ALL":
+            query = query.filter(Stock.market == market)
+        if q.strip():
+            like = f"%{q.strip()}%"
+            query = query.filter(
+                or_(Stock.stock_id.ilike(like), Stock.name.ilike(like), Stock.industry.ilike(like))
+            )
+
+    stocks = query.order_by(Stock.stock_id.asc()).limit(100).all()
+    return [
+        build_stock_summary(
+            db,
+            s,
+            major_threshold_lots=major_threshold_lots,
+            minor_threshold_lots=minor_threshold_lots,
+        )
+        for s in stocks
+    ]
+
+
+@router.get("/stocks/{stock_id}", response_model=StockDetailResponseDTO, tags=["Stocks"])
+def get_stock_detail(
+    stock_id: str,
+    major_threshold_lots: int = Query(1000, ge=10, le=1000),
+    minor_threshold_lots: int = Query(10, ge=1, le=100),
+    db: Session = Depends(get_db),
+):
+    stock = db.query(Stock).filter_by(stock_id=stock_id).first()
+    if not stock:
+        raise HTTPException(status_code=404, detail=f"找不到股票代號 {stock_id}")
+
+    summary = build_stock_summary(
+        db,
+        stock,
+        major_threshold_lots=major_threshold_lots,
+        minor_threshold_lots=minor_threshold_lots,
+    )
+    aligned = compute_aligned_chart(db, stock_id, major_threshold_lots, minor_threshold_lots, days=20)
+
+    latest_inst = (
+        db.query(DailyInstitutional)
+        .filter_by(stock_id=stock_id)
+        .order_by(DailyInstitutional.trade_date.desc())
+        .first()
+    )
+    inst_dto = (
+        DailyInstitutionalDTO(
+            trade_date=latest_inst.trade_date,
+            foreign_net=latest_inst.foreign_net,
+            trust_net=latest_inst.trust_net,
+            dealer_net=latest_inst.dealer_net,
+            total_inst_net=latest_inst.total_inst_net,
+            margin_balance=latest_inst.margin_balance,
+            margin_change=latest_inst.margin_change,
+            short_balance=latest_inst.short_balance,
+            short_change=latest_inst.short_change,
+        )
+        if latest_inst
+        else None
+    )
+
+    tracked_codes = {tb.broker_code for tb in db.query(TrackedBroker).all()}
+    broker_rows = (
+        db.query(BrokerBranchTrade)
+        .filter_by(stock_id=stock_id)
+        .order_by(BrokerBranchTrade.trade_date.desc(), BrokerBranchTrade.net_lots.desc())
+        .all()
+    )
+    if broker_rows:
+        latest_b_date = broker_rows[0].trade_date
+        latest_brokers = [b for b in broker_rows if b.trade_date == latest_b_date]
+    else:
+        latest_brokers = []
+
+    top_buy = [
+        BrokerBranchDTO(
+            broker_code=b.broker_code,
+            broker_name=b.broker_name,
+            buy_lots=b.buy_lots,
+            sell_lots=b.sell_lots,
+            net_lots=b.net_lots,
+            avg_price=b.avg_price,
+            is_tracked=b.broker_code in tracked_codes,
+        )
+        for b in sorted([b for b in latest_brokers if b.net_lots > 0], key=lambda x: x.net_lots, reverse=True)[:5]
+    ]
+    top_sell = [
+        BrokerBranchDTO(
+            broker_code=b.broker_code,
+            broker_name=b.broker_name,
+            buy_lots=b.buy_lots,
+            sell_lots=b.sell_lots,
+            net_lots=b.net_lots,
+            avg_price=b.avg_price,
+            is_tracked=b.broker_code in tracked_codes,
+        )
+        for b in sorted([b for b in latest_brokers if b.net_lots < 0], key=lambda x: x.net_lots)[:5]
+    ]
+
+    news_rows = (
+        db.query(StockNews)
+        .filter_by(stock_id=stock_id)
+        .order_by(StockNews.published_at.desc())
+        .limit(10)
+        .all()
+    )
+    news_dtos = [
+        StockNewsDTO(
+            id=n.id,
+            title=n.title,
+            source=n.source,
+            published_at=n.published_at,
+            url=n.url,
+            sentiment=n.sentiment,
+            summary=n.summary,
+        )
+        for n in news_rows
+    ]
+
+    return StockDetailResponseDTO(
+        stock=summary,
+        key_levels=aligned.key_levels,
+        latest_institutional=inst_dto,
+        top_buy_brokers=top_buy,
+        top_sell_brokers=top_sell,
+        news=news_dtos,
+    )
+
+
+@router.get("/stocks/{stock_id}/charts/aligned", response_model=AlignedChartResponseDTO, tags=["Charts"])
+def get_stock_aligned_chart(
+    stock_id: str,
+    major_threshold_lots: int = Query(1000, ge=10, le=1000),
+    minor_threshold_lots: int = Query(10, ge=1, le=100),
+    days: int = Query(60, ge=10, le=260),
+    db: Session = Depends(get_db),
+):
+    if not db.query(Stock).filter_by(stock_id=stock_id).first():
+        raise HTTPException(status_code=404, detail=f"找不到股票代號 {stock_id}")
+    return compute_aligned_chart(db, stock_id, major_threshold_lots, minor_threshold_lots, days=days)
+
+
+@router.get("/stocks/{stock_id}/chips", response_model=StockChipDetailDTO, tags=["Chips"])
+def get_stock_chips(
+    stock_id: str,
+    major_threshold_lots: int = Query(1000, ge=10, le=1000),
+    minor_threshold_lots: int = Query(10, ge=1, le=100),
+    db: Session = Depends(get_db),
+):
+    if not db.query(Stock).filter_by(stock_id=stock_id).first():
+        raise HTTPException(status_code=404, detail=f"找不到股票代號 {stock_id}")
+    return compute_chip_detail(db, stock_id, major_threshold_lots, minor_threshold_lots)
+
+
+@router.get("/stocks/{stock_id}/institutional", response_model=list[DailyInstitutionalDTO], tags=["Chips"])
+def get_stock_institutional(
+    stock_id: str,
+    days: int = Query(20, ge=1, le=120),
+    db: Session = Depends(get_db),
+):
+    rows = (
+        db.query(DailyInstitutional)
+        .filter_by(stock_id=stock_id)
+        .order_by(DailyInstitutional.trade_date.desc())
+        .limit(days)
+        .all()
+    )
+    rows.reverse()
+    return [
+        DailyInstitutionalDTO(
+            trade_date=r.trade_date,
+            foreign_net=r.foreign_net,
+            trust_net=r.trust_net,
+            dealer_net=r.dealer_net,
+            total_inst_net=r.total_inst_net,
+            margin_balance=r.margin_balance,
+            margin_change=r.margin_change,
+            short_balance=r.short_balance,
+            short_change=r.short_change,
+        )
+        for r in rows
+    ]
+
+
+@router.get("/stocks/{stock_id}/brokers", response_model=list[BrokerBranchDTO], tags=["Chips"])
+def get_stock_brokers(stock_id: str, db: Session = Depends(get_db)):
+    tracked_codes = {tb.broker_code for tb in db.query(TrackedBroker).all()}
+    rows = (
+        db.query(BrokerBranchTrade)
+        .filter_by(stock_id=stock_id)
+        .order_by(BrokerBranchTrade.trade_date.desc(), BrokerBranchTrade.net_lots.desc())
+        .all()
+    )
+    return [
+        BrokerBranchDTO(
+            broker_code=b.broker_code,
+            broker_name=b.broker_name,
+            buy_lots=b.buy_lots,
+            sell_lots=b.sell_lots,
+            net_lots=b.net_lots,
+            avg_price=b.avg_price,
+            is_tracked=b.broker_code in tracked_codes,
+        )
+        for b in rows
+    ]
+
+
+@router.get("/strategies/presets", response_model=list[StrategyPresetDTO], tags=["Strategies"])
+def get_strategy_presets(db: Session = Depends(get_db)):
+    return list_strategy_presets(db)
+
+
+@router.post("/strategies/screen", response_model=StrategyScreenResponseDTO, tags=["Strategies"])
+def screen_strategies(payload: StrategyScreenRequest, db: Session = Depends(get_db)):
+    return run_strategy_screen(db, payload)
+
+
+@router.get("/alerts", response_model=list[AlertRuleDTO], tags=["Alerts"])
+def list_alerts(db: Session = Depends(get_db)):
+    rows = db.query(AlertRule).order_by(AlertRule.created_at.desc()).all()
+    return [
+        AlertRuleDTO(
+            id=r.id,
+            stock_id=r.stock_id,
+            stock_name=r.stock_name,
+            alert_type=r.alert_type,
+            threshold_value=r.threshold_value,
+            is_enabled=r.is_enabled,
+            created_at=r.created_at,
+        )
+        for r in rows
+    ]
+
+
+@router.post("/alerts", response_model=AlertRuleDTO, tags=["Alerts"])
+def create_alert(payload: AlertRuleCreate, db: Session = Depends(get_db)):
+    stock_name = payload.stock_name
+    if not stock_name:
+        s = db.query(Stock).filter_by(stock_id=payload.stock_id).first()
+        stock_name = s.name if s else payload.stock_id
+    row = AlertRule(
+        stock_id=payload.stock_id,
+        stock_name=stock_name,
+        alert_type=payload.alert_type,
+        threshold_value=payload.threshold_value,
+        is_enabled=payload.is_enabled,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return AlertRuleDTO(
+        id=row.id,
+        stock_id=row.stock_id,
+        stock_name=row.stock_name,
+        alert_type=row.alert_type,
+        threshold_value=row.threshold_value,
+        is_enabled=row.is_enabled,
+        created_at=row.created_at,
+    )
+
+
+@router.delete("/alerts/{alert_id}", tags=["Alerts"])
+def delete_alert(alert_id: int, db: Session = Depends(get_db)):
+    row = db.query(AlertRule).filter_by(id=alert_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="找不到通知規則")
+    db.delete(row)
+    db.commit()
+    return {"deleted": alert_id}
+
+
+@router.post("/devices/apns", tags=["Push"])
+def register_apns_device(payload: APNsRegisterRequest, db: Session = Depends(get_db)):
+    existing = db.query(DeviceToken).filter_by(device_token=payload.device_token).first()
+    if existing:
+        existing.weekly_tdcc_push = payload.weekly_tdcc_push
+        existing.daily_inst_push = payload.daily_inst_push
+        existing.price_alert_push = payload.price_alert_push
+    else:
+        db.add(DeviceToken(**payload.model_dump()))
+    db.commit()
+    return {"status": "registered", "device_token": payload.device_token}
+
+
+@router.post("/alerts/evaluate", tags=["Push"])
+def evaluate_alerts_now(db: Session = Depends(get_db)):
+    triggered = apns_service.evaluate_price_alerts(db)
+    return {"triggered_count": len(triggered), "events": triggered}
+
+
+@router.get("/tracked-brokers", response_model=list[TrackedBrokerDTO], tags=["Brokers"])
+def list_tracked_brokers(db: Session = Depends(get_db)):
+    rows = db.query(TrackedBroker).order_by(TrackedBroker.created_at.desc()).all()
+    return [
+        TrackedBrokerDTO(
+            id=r.id,
+            broker_code=r.broker_code,
+            broker_name=r.broker_name,
+            note=r.note,
+            created_at=r.created_at,
+        )
+        for r in rows
+    ]
+
+
+@router.post("/tracked-brokers", response_model=TrackedBrokerDTO, tags=["Brokers"])
+def add_tracked_broker(payload: TrackedBrokerCreate, db: Session = Depends(get_db)):
+    existing = db.query(TrackedBroker).filter_by(broker_code=payload.broker_code).first()
+    if existing:
+        existing.broker_name = payload.broker_name
+        existing.note = payload.note
+        db.commit()
+        db.refresh(existing)
+        row = existing
+    else:
+        row = TrackedBroker(**payload.model_dump())
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+    return TrackedBrokerDTO(
+        id=row.id,
+        broker_code=row.broker_code,
+        broker_name=row.broker_name,
+        note=row.note,
+        created_at=row.created_at,
+    )
+
+
+@router.delete("/tracked-brokers/{broker_id}", tags=["Brokers"])
+def remove_tracked_broker(broker_id: int, db: Session = Depends(get_db)):
+    row = db.query(TrackedBroker).filter_by(id=broker_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="找不到追蹤分點")
+    db.delete(row)
+    db.commit()
+    return {"deleted": broker_id}
+
+
+@router.post("/etl/run", tags=["ETL"])
+def trigger_etl(
+    source: str = Query("seed", pattern="^(seed|tdcc|twse|tpex|twse_inst)$"),
+    x_etl_token: str | None = Header(default=None, alias="X-ETL-Token"),
+    db: Session = Depends(get_db),
+):
+    settings = get_settings()
+    if settings.etl_secret and x_etl_token != settings.etl_secret:
+        raise HTTPException(status_code=401, detail="缺少或無效的 X-ETL-Token")
+    cache_service.clear()
+    if source == "seed":
+        stats = seed_sample_database(db, force=True)
+        return {"source": "seed", "stats": stats}
+    if source == "tdcc":
+        return {"source": "tdcc", "updated": sync_tdcc_weekly_data(db)}
+    if source == "twse":
+        return {"source": "twse", "updated": sync_twse_daily_prices(db)}
+    if source == "tpex":
+        return {"source": "tpex", "updated": sync_tpex_daily_prices(db)}
+    return {"source": "twse_inst", "updated": sync_twse_institutional(db)}

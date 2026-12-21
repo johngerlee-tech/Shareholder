@@ -1,0 +1,58 @@
+from __future__ import annotations
+
+import os
+from functools import lru_cache
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    app_name: str = "籌碼大股東 API"
+    app_version: str = "1.0.0"
+    api_prefix: str = "/api/v1"
+
+    # 預設使用本機 SQLite，生產環境可設定為 postgresql+psycopg://user:pass@host:5432/chip_db
+    database_url: str = "sqlite:///./chip_shareholder.db"
+
+    # 可選 Redis 快取，未設定或連線失敗時自動退回記憶體 TTL 快取
+    redis_url: str | None = None
+    cache_ttl_seconds: int = 300
+
+    # 外部 Open Data 端點
+    tdcc_opendata_url: str = "https://smart.tdcc.com.tw/opendata/getOD.ashx?id=1-5"
+    twse_stock_day_all_url: str = "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL"
+    twse_t86_url: str = "https://www.twse.com.tw/rwd/zh/fund/T86?response=json&selectType=ALLBUT0999"
+    tpex_daily_quotes_url: str = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_quotes"
+
+    # APNs 推播組態（正式環境透過環境變數注入）
+    apns_team_id: str = ""
+    apns_key_id: str = ""
+    apns_bundle_id: str = "com.chipshareholder.app"
+    apns_use_sandbox: bool = True
+
+    # 排程與安全控制
+    enable_scheduler: bool = False
+    auto_seed_if_empty: bool = True
+    etl_secret: str = ""
+
+    @property
+    def resolved_database_url(self) -> str:
+        """優先支援 CHIP_DATABASE_URL 或 Render 注入之 DATABASE_URL，並自動轉換為 psycopg v3 格式"""
+        raw = self.database_url
+        if raw == "sqlite:///./chip_shareholder.db" and os.getenv("DATABASE_URL"):
+            raw = os.environ["DATABASE_URL"]
+        if raw.startswith("postgres://"):
+            return raw.replace("postgres://", "postgresql+psycopg://", 1)
+        if raw.startswith("postgresql://") and "+psycopg" not in raw:
+            return raw.replace("postgresql://", "postgresql+psycopg://", 1)
+        return raw
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_prefix="CHIP_",
+        extra="ignore",
+    )
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

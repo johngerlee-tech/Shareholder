@@ -1,0 +1,75 @@
+name: Daily & Weekly Taiwan Stock ETL
+
+on:
+  schedule:
+    # 台北時間 週一～週五 15:45（UTC 07:45）抓取上市櫃日行情與三大法人
+    - cron: "45 7 * * 1-5"
+    # 台北時間 週五 21:45（UTC 13:45）抓取 TDCC 集保戶股權分散表
+    - cron: "45 13 * * 5"
+  workflow_dispatch:
+    inputs:
+      source:
+        description: "手動觸發資料來源 (all_daily / tdcc / twse / tpex / twse_inst / seed)"
+        required: true
+        default: "all_daily"
+
+jobs:
+  run-etl:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check secrets configured
+        env:
+          API_BASE_URL: ${{ secrets.RENDER_API_URL }}
+          ETL_SECRET: ${{ secrets.CHIP_ETL_SECRET }}
+        run: |
+          if [ -z "$API_BASE_URL" ] || [ -z "$ETL_SECRET" ]; then
+            echo "請先在 GitHub Repository Settings -> Secrets and variables -> Actions 設定 RENDER_API_URL 與 CHIP_ETL_SECRET"
+            exit 1
+          fi
+
+      - name: Wake up Render web service
+        env:
+          API_BASE_URL: ${{ secrets.RENDER_API_URL }}
+        run: |
+          for i in 1 2 3 4 5; do
+            if curl -fsS --max-time 30 "${API_BASE_URL%/}/api/v1/health"; then
+              echo ""
+              echo "Render API is awake."
+              exit 0
+            fi
+            echo "Waiting for Render cold start ($i/5)..."
+            sleep 15
+          done
+          exit 1
+
+      - name: Trigger ETL sync
+        env:
+          API_BASE_URL: ${{ secrets.RENDER_API_URL }}
+          ETL_SECRET: ${{ secrets.CHIP_ETL_SECRET }}
+          MANUAL_SOURCE: ${{ github.event.inputs.source }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          call_etl() {
+            local src="$1"
+            echo "=== Syncing source: $src ==="
+            curl -fsS --max-time 180 -X POST \
+              -H "X-ETL-Token: ${ETL_SECRET}" \
+              "${API_BASE_URL%/}/api/v1/etl/run?source=${src}"
+            echo ""
+          }
+
+          if [ -n "$MANUAL_SOURCE" ]; then
+            if [ "$MANUAL_SOURCE" = "all_daily" ]; then
+              call_etl "twse"
+              call_etl "tpex"
+              call_etl "twse_inst"
+            else
+              call_etl "$MANUAL_SOURCE"
+            fi
+          elif [ "$EVENT_SCHEDULE" = "45 13 * * 5" ]; then
+            call_etl "tdcc"
+          else
+            call_etl "twse"
+            call_etl "tpex"
+            call_etl "twse_inst"
+          fi

@@ -1,0 +1,185 @@
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+# 確保 backend/ 在 sys.path 中且使用獨立暫存目錄 SQLite 資料庫（避免雲端硬碟鎖定延遲）
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+TEST_DB_FILE = Path(tempfile.gettempdir()) / "test_chip_shareholder.db"
+os.environ["CHIP_DATABASE_URL"] = f"sqlite:///{TEST_DB_FILE.as_posix()}"
+os.environ["CHIP_ENABLE_SCHEDULER"] = "false"
+
+import pytest
+from fastapi.testclient import TestClient
+
+from main import app
+from scrapers.tdcc_scraper import parse_tdcc_csv
+
+
+@pytest.fixture(scope="module")
+def client():
+    if TEST_DB_FILE.exists():
+        TEST_DB_FILE.unlink()
+    with TestClient(app) as c:
+        yield c
+    if TEST_DB_FILE.exists():
+        try:
+            TEST_DB_FILE.unlink()
+        except OSError:
+            pass
+
+
+def test_health_and_seed(client: TestClient):
+    resp = client.get("/api/v1/health")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["status"] == "ok"
+    assert data["stock_count"] == 20
+    assert data["latest_trade_date"] == "2026-12-18"
+    assert data["latest_tdcc_date"] == "2026-12-18"
+
+
+def test_tdcc_csv_parser_filters_1_to_15():
+    sample_csv = "\n".join(
+        [
+            "資料日期,證券代號,持股分級,人數,股數,占集保庫存數比例%",
+            "20261218,2330,1,300000,90000000,0.35",
+            "20261218,2330,15,1500,20000000000,77.12",
+            "20261218,2330,16,0,0,0.00",
+            "20261218,2330,17,1500000,25930000000,100.00",
+        ]
+    )
+    rows = parse_tdcc_csv(sample_csv)
+    assert len(rows) == 2
+    assert {r["level"] for r in rows} == {1, 15}
+    assert rows[1]["stock_id"] == "2330"
+    assert rows[1]["ratio_pct"] == 77.12
+
+
+def test_dynamic_threshold_monotonic(client: TestClient):
+    r400 = client.get("/api/v1/stocks/2330/chips?major_threshold_lots=400").json()
+    r600 = client.get("/api/v1/stocks/2330/chips?major_threshold_lots=600").json()
+    r1000 = client.get("/api/v1/stocks/2330/chips?major_threshold_lots=1000").json()
+
+    assert len(r1000["levels"]) == 15
+    assert r400["summary"]["major_ratio_pct"] >= r600["summary"]["major_ratio_pct"]
+    assert r600["summary"]["major_ratio_pct"] >= r1000["summary"]["major_ratio_pct"]
+    assert r400["summary"]["major_ratio_pct"] > r1000["summary"]["major_ratio_pct"]
+
+
+def test_aligned_chart_time_series(client: TestClient):
+    resp = client.get("/api/v1/stocks/2330/charts/aligned?major_threshold_lots=1000&days=30")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert len(body["points"]) == 30
+    assert body["key_levels"]["support_price"] <= body["key_levels"]["resistance_price"]
+    # 確認每一根日 K 線皆對齊到週集保大戶持股比例
+    assert all(p["major_ratio_pct"] is not None for p in body["points"])
+    assert body["points"][-1]["ma5"] is not None
+    assert body["points"][-1]["ma20"] is not None
+
+
+def test_market_overview_and_rankings(client: TestClient):
+    ov = client.get("/api/v1/market/overview")
+    assert ov.status_code == 200
+    assert ov.json()["taiex_close"] > 20000
+
+    # 測試集保大股東週更排行 + 排除低量（應濾掉成交量 240 張的興櫃 7705）
+    r_tdcc = client.get("/api/v1/rankings?market=ALL&dimension=tdcc_major&exclude_low_volume=true")
+    assert r_tdcc.status_code == 200
+    data = r_tdcc.json()
+    assert "集保週更基準日" in data["date_label"]
+    assert all(item["stock_id"] != "7705" for item in data["items"])
+
+    # 測試法人籌碼日更（5日與20日）
+    r_inst = client.get("/api/v1/rankings?market=TPEx&dimension=institutional&period_days=5")
+    assert r_inst.status_code == 200
+    assert all(item["market"] == "TPEx" for item in r_inst.json()["items"])
+    assert "盤後日更基準日" in r_inst.json()["date_label"]
+
+    # 測試警示與特殊籌碼
+    r_alert = client.get("/api/v1/rankings?dimension=alert_special")
+    assert r_alert.status_code == 200
+    assert r_alert.json()["items"][0]["primary_display"] == "處置股"
+
+
+def test_strategy_presets_and_custom_screen(client: TestClient):
+    presets = client.get("/api/v1/strategies/presets")
+    assert presets.status_code == 200
+    assert len(presets.json()) == 4
+
+    screen = client.post(
+        "/api/v1/strategies/screen",
+        json={"preset_id": "thousand_lot_core", "market": "ALL"},
+    )
+    assert screen.status_code == 200
+    assert screen.json()["total_matched"] >= 1
+
+
+def test_alerts_brokers_and_apns(client: TestClient):
+    # APNs 註冊
+    reg = client.post(
+        "/api/v1/devices/apns",
+        json={"device_token": "test-ios-token-001", "weekly_tdcc_push": True},
+    )
+    assert reg.status_code == 200
+
+    # 建立一定會觸發的到價通知（台積電收盤 1085 >= 1000）
+    created = client.post(
+        "/api/v1/alerts",
+        json={"stock_id": "2330", "alert_type": "price_above", "threshold_value": 1000.0},
+    )
+    assert created.status_code == 200
+    alert_id = created.json()["id"]
+
+    eval_res = client.post("/api/v1/alerts/evaluate")
+    assert eval_res.status_code == 200
+    assert eval_res.json()["triggered_count"] >= 1
+
+    del_res = client.delete(f"/api/v1/alerts/{alert_id}")
+    assert del_res.status_code == 200
+
+    # 追蹤券商分點 CRUD
+    b_res = client.post(
+        "/api/v1/tracked-brokers",
+        json={"broker_code": "1470", "broker_name": "台灣摩根士丹利", "note": "外資重點分點"},
+    )
+    assert b_res.status_code == 200
+    bid = b_res.json()["id"]
+    assert client.delete(f"/api/v1/tracked-brokers/{bid}").status_code == 200
+
+
+def test_render_cloud_readiness(client: TestClient, monkeypatch):
+    from config import Settings, get_settings
+
+    # 1. 根路徑健康回應（避免 Render 預設首頁 404）
+    root = client.get("/")
+    assert root.status_code == 200
+    assert root.json()["docs"] == "/docs"
+
+    # 2. PostgreSQL URL 自動相容 Render 的 postgres:// 與 postgresql://
+    s1 = Settings(database_url="postgres://u:p@host:5432/db")
+    assert s1.resolved_database_url == "postgresql+psycopg://u:p@host:5432/db"
+    s2 = Settings(database_url="postgresql://u:p@host:5432/db")
+    assert s2.resolved_database_url == "postgresql+psycopg://u:p@host:5432/db"
+
+    # 3. ETL 端點安全金鑰驗證
+    monkeypatch.setenv("CHIP_ETL_SECRET", "super-secret-token")
+    get_settings.cache_clear()
+    try:
+        denied = client.post("/api/v1/etl/run?source=seed")
+        assert denied.status_code == 401
+        allowed = client.post(
+            "/api/v1/etl/run?source=seed",
+            headers={"X-ETL-Token": "super-secret-token"},
+        )
+        assert allowed.status_code == 200
+    finally:
+        monkeypatch.delenv("CHIP_ETL_SECRET", raising=False)
+        get_settings.cache_clear()
+
