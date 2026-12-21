@@ -50,7 +50,7 @@ final class AppState: ObservableObject {
     @Published var featureFlags: FeatureFlags = FeatureFlags(isVIP: false)
 
     @Published var useOfflineMock: Bool = false
-    @Published var apiBaseURL: String = "http://127.0.0.1:8000/api/v1"
+    @Published var apiBaseURL: String = "https://chip-shareholder-api.onrender.com/api/v1"
     @Published var preferredColorScheme: ColorScheme? = .dark
 
     // 推播開關

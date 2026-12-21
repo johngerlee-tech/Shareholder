@@ -18,7 +18,7 @@ enum APIError: LocalizedError {
 final class APIClient {
     static let shared = APIClient()
 
-    private(set) var baseURL: String = "http://127.0.0.1:8000/api/v1"
+    private(set) var baseURL: String = "https://chip-shareholder-api.onrender.com/api/v1"
     private(set) var useOfflineMock: Bool = false
 
     private let session: URLSession
@@ -27,7 +27,8 @@ final class APIClient {
 
     private init() {
         let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 6.0
+        // 預留 Render 免費方案休眠喚醒（Cold Start）等待時間
+        cfg.timeoutIntervalForRequest = 45.0
         self.session = URLSession(configuration: cfg)
         self.decoder = JSONDecoder()
         self.encoder = JSONEncoder()
