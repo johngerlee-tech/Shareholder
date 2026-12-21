@@ -69,6 +69,7 @@ def sync_twse_daily_prices(db: Session, trade_date: date | None = None, payload_
 
         if stock_id not in existing_stocks:
             db.add(Stock(stock_id=stock_id, name=name, market="TWSE", industry="上市"))
+            db.flush()
             existing_stocks.add(stock_id)
 
         existing_price = (
@@ -197,6 +198,7 @@ def sync_tpex_daily_prices(db: Session, trade_date: date | None = None, payload_
 
         if stock_id not in existing_stocks:
             db.add(Stock(stock_id=stock_id, name=name, market="TPEx", industry="上櫃"))
+            db.flush()
             existing_stocks.add(stock_id)
 
         existing_price = (

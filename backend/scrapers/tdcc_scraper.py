@@ -116,6 +116,7 @@ def sync_tdcc_weekly_data(db: Session, csv_override: str | None = None) -> int:
         sid = item["stock_id"]
         if sid not in existing_stocks:
             db.add(Stock(stock_id=sid, name=sid, market="TWSE", industry="待分類"))
+            db.flush()
             existing_stocks.add(sid)
 
         existing_row = (

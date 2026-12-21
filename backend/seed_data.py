@@ -100,21 +100,21 @@ def seed_sample_database(db: Session, force: bool = False) -> dict[str, int]:
     if not force and db.query(Stock).count() > 0:
         return {"stocks": db.query(Stock).count(), "seeded": 0}
 
-    if force:
-        for model in (
-            StockNews,
-            BrokerBranchTrade,
-            Fundamental,
-            DailyInstitutional,
-            DailyPrice,
-            WeeklyTDCCChip,
-            MarketOverview,
-            AlertRule,
-            TrackedBroker,
-            Stock,
-        ):
-            db.query(model).delete()
-        db.commit()
+    # 無論 force 或首次空庫植入，先清掉可能殘留的孤兒紀錄，避免 UniqueConstraint 衝突
+    for model in (
+        StockNews,
+        BrokerBranchTrade,
+        Fundamental,
+        DailyInstitutional,
+        DailyPrice,
+        WeeklyTDCCChip,
+        MarketOverview,
+        AlertRule,
+        TrackedBroker,
+        Stock,
+    ):
+        db.query(model).delete()
+    db.flush()
 
     rng = random.Random(20261218)
     anchor_date = date(2026, 12, 18)  # 週五收盤基準日
@@ -195,6 +195,8 @@ def seed_sample_database(db: Session, force: bool = False) -> dict[str, int]:
                 is_disposition=is_disp,
             )
         )
+        # 先 flush 主表 stocks，確保 PostgreSQL 嚴格檢查外鍵時子表插入順序完全正確
+        db.flush()
 
         # 生成 60 日 K 線與三大法人／融資融券
         price_path: list[float] = []

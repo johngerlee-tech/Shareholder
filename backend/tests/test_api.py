@@ -183,3 +183,25 @@ def test_render_cloud_readiness(client: TestClient, monkeypatch):
         monkeypatch.delenv("CHIP_ETL_SECRET", raising=False)
         get_settings.cache_clear()
 
+
+def test_postgres_strict_fk_and_bigint_columns():
+    from sqlalchemy import BigInteger, text
+    from database import SessionLocal
+    from models.entities import DailyPrice, Stock, WeeklyTDCCChip
+    from seed_data import seed_sample_database
+
+    # 驗證高股數欄位皆為 BigInteger（防止 PostgreSQL INT4 21.47 億溢位）
+    assert isinstance(WeeklyTDCCChip.__table__.c.shares.type, BigInteger)
+    assert isinstance(Stock.__table__.c.issued_shares.type, BigInteger)
+    assert isinstance(DailyPrice.__table__.c.volume.type, BigInteger)
+
+    # 在 SQLite 強制啟用外鍵檢查（模擬 PostgreSQL 嚴格 FK 行為）重跑 seed
+    db = SessionLocal()
+    try:
+        db.execute(text("PRAGMA foreign_keys=ON"))
+        stats = seed_sample_database(db, force=True)
+        assert stats["stocks"] == 20
+        assert stats["tdcc_rows"] > 0
+    finally:
+        db.close()
+

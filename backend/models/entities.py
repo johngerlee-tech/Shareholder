@@ -6,6 +6,7 @@ from datetime import date, datetime, timezone
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     Date,
     DateTime,
@@ -31,7 +32,7 @@ class Stock(Base):
     name: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     market: Mapped[str] = mapped_column(String(16), nullable=False, index=True)  # TWSE / TPEx / EMERGING
     industry: Mapped[str] = mapped_column(String(64), default="其他")
-    issued_shares: Mapped[int] = mapped_column(Integer, default=0)  # 發行股數（千股＝張數）
+    issued_shares: Mapped[int] = mapped_column(BigInteger, default=0)  # 發行股數（千股＝張數）
     capital_billion: Mapped[float] = mapped_column(Float, default=0.0)  # 股本（億元）
     is_attention: Mapped[bool] = mapped_column(Boolean, default=False)  # 注意股
     is_disposition: Mapped[bool] = mapped_column(Boolean, default=False)  # 處置股
@@ -41,6 +42,8 @@ class Stock(Base):
     daily_prices: Mapped[list[DailyPrice]] = relationship(back_populates="stock", cascade="all, delete-orphan")
     institutional: Mapped[list[DailyInstitutional]] = relationship(back_populates="stock", cascade="all, delete-orphan")
     fundamentals: Mapped[list[Fundamental]] = relationship(back_populates="stock", cascade="all, delete-orphan")
+    broker_trades: Mapped[list[BrokerBranchTrade]] = relationship(back_populates="stock", cascade="all, delete-orphan")
+    news: Mapped[list[StockNews]] = relationship(back_populates="stock", cascade="all, delete-orphan")
 
 
 class WeeklyTDCCChip(Base):
@@ -57,7 +60,7 @@ class WeeklyTDCCChip(Base):
     data_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
     level: Mapped[int] = mapped_column(Integer, nullable=False)  # 1 ~ 15
     holders: Mapped[int] = mapped_column(Integer, default=0)  # 人數
-    shares: Mapped[int] = mapped_column(Integer, default=0)  # 股數（以「股」為單位）
+    shares: Mapped[int] = mapped_column(BigInteger, default=0)  # 股數（以「股」為單位，需 BIGINT 容納大型權值股）
     ratio_pct: Mapped[float] = mapped_column(Float, default=0.0)  # 佔集保庫存比例 (%)
 
     stock: Mapped[Stock] = relationship(back_populates="tdcc_chips")
@@ -81,7 +84,7 @@ class DailyPrice(Base):
     close: Mapped[float] = mapped_column(Float, nullable=False)
     change: Mapped[float] = mapped_column(Float, default=0.0)
     change_pct: Mapped[float] = mapped_column(Float, default=0.0)
-    volume: Mapped[int] = mapped_column(Integer, default=0)  # 張數（千股）
+    volume: Mapped[int] = mapped_column(BigInteger, default=0)  # 張數（千股）
     turnover: Mapped[float] = mapped_column(Float, default=0.0)  # 成交金額（萬元）
     day_trade_ratio: Mapped[float] = mapped_column(Float, default=0.0)  # 當沖比率 (%)
 
@@ -186,6 +189,8 @@ class BrokerBranchTrade(Base):
     net_lots: Mapped[int] = mapped_column(Integer, default=0)
     avg_price: Mapped[float] = mapped_column(Float, default=0.0)
 
+    stock: Mapped[Stock] = relationship(back_populates="broker_trades")
+
 
 class StockNews(Base):
     """個股相關財經新聞"""
@@ -200,6 +205,8 @@ class StockNews(Base):
     url: Mapped[str] = mapped_column(String(512), default="")
     sentiment: Mapped[str] = mapped_column(String(16), default="neutral")  # bullish / neutral / bearish
     summary: Mapped[str] = mapped_column(Text, default="")
+
+    stock: Mapped[Stock] = relationship(back_populates="news")
 
 
 class AlertRule(Base):
