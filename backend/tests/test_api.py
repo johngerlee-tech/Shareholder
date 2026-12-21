@@ -477,3 +477,32 @@ def test_phase2_scrapers_and_new_ranking_dimensions(client: TestClient):
         resp = client.get(f"/api/v1/rankings?dimension={dim}&period_days=5")
         assert resp.status_code == 200, f"Dimension {dim} failed"
 
+
+def test_phase3_fundamentals_revenue_earnings_dividends(client: TestClient):
+    # 1. 月營收與年營收雙軸資料
+    rev_m = client.get("/api/v1/stocks/2330/fundamentals/revenue?mode=month")
+    assert rev_m.status_code == 200
+    assert len(rev_m.json()["points"]) >= 6
+    assert len(rev_m.json()["table"]) >= 1
+
+    rev_y = client.get("/api/v1/stocks/2330/fundamentals/revenue?mode=year")
+    assert rev_y.status_code == 200
+    assert len(rev_y.json()["points"]) >= 2
+
+    # 2. 獲利 EPS／三率雙軸與跨年度 Q1~Q4 比較表
+    earn_q = client.get("/api/v1/stocks/2330/fundamentals/earnings?mode=quarter")
+    assert earn_q.status_code == 200
+    ebody = earn_q.json()
+    assert len(ebody["points"]) >= 4
+    assert len(ebody["cross_year_table"]) == 4
+
+    earn_y = client.get("/api/v1/stocks/2330/fundamentals/earnings?mode=year")
+    assert earn_y.status_code == 200
+    assert len(earn_y.json()["points"]) >= 2
+
+    # 3. 歷年股利與現金殖利率雙軸資料
+    div = client.get("/api/v1/stocks/2330/fundamentals/dividends")
+    assert div.status_code == 200
+    assert len(div.json()["points"]) >= 3
+    assert len(div.json()["table"]) >= 3
+

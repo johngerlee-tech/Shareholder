@@ -19,6 +19,9 @@
     ["sbl", "借券"],
     ["dist", "籌碼分布"],
     ["news", "近況"],
+    ["revenue", "營收"],
+    ["earnings", "獲利"],
+    ["dividend", "股利"],
     ["fundamental", "基本"]
   ];
 
@@ -62,6 +65,7 @@
     majorChart: { fixedScale: false },
     brokerDaily: { days: 1 },
     brokerMF: { topN: 3 },
+    fundUI: { revMode: "month", earnMode: "quarter", earnMetric: "eps", divTab: "yield" },
     ranking: {
       market: "ALL",
       dimension: "tdcc_major",
@@ -761,6 +765,12 @@
         await renderSubDistribution(body, sid);
       } else if (sec === "news") {
         await renderSubNews(body, sid);
+      } else if (sec === "revenue") {
+        await renderSubRevenue(body, sid);
+      } else if (sec === "earnings") {
+        await renderSubEarnings(body, sid);
+      } else if (sec === "dividend") {
+        await renderSubDividend(body, sid);
       } else {
         renderSubFundamental(body, info.stock);
       }
@@ -1289,6 +1299,176 @@
         </a>
       `).join("") || '<div class="loading-box">暫無相關財經報導</div>'}
     `;
+  }
+
+  // ---- 4-8b. 營收（月／年雙軸圖 ＋ 月增／年增／累計年增表格） ----
+  async function renderSubRevenue(body, sid) {
+    const mode = state.fundUI.revMode;
+    const res = await apiFetch(`/stocks/${sid}/fundamentals/revenue?mode=${mode}`);
+    const fmtPct = (v) => (v == null ? "-" : `<span class="${colorCls(v)}">${fmtSigned(v, 1, "%")}</span>`);
+
+    body.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+        <span style="font-size:12px"><span class="up">■ 股價</span>　<span class="gold">■ ${mode === "year" ? "年營收(億)" : "月營收(億)"}</span></span>
+        <div class="seg-bar" style="width:110px">
+          <button class="seg-btn ${mode === "month" ? "active" : ""}" data-rev-m="month">月</button>
+          <button class="seg-btn ${mode === "year" ? "active" : ""}" data-rev-m="year">年</button>
+        </div>
+      </div>
+
+      <div class="card" style="margin-bottom:12px">
+        <div id="rev-dual-canvas"></div>
+      </div>
+
+      <div class="card">
+        <div style="font-weight:700;margin-bottom:8px;text-align:center">${res.latest_year} 年度月營收明細</div>
+        <div style="display:grid;grid-template-columns:36px 1fr 1fr 1fr 1fr;font-size:11px;padding-bottom:6px;border-bottom:1px solid var(--border)" class="sub">
+          <span>月</span><span style="text-align:right">營收(億)</span><span style="text-align:right">月增</span><span style="text-align:right">年增</span><span style="text-align:right">累計年增</span>
+        </div>
+        ${(res.table || []).map((r) => `
+          <div style="display:grid;grid-template-columns:36px 1fr 1fr 1fr 1fr;padding:7px 0;border-bottom:1px solid var(--border);font-size:12px" class="mono">
+            <span>${r.month}</span>
+            <strong style="text-align:right">${r.revenue_billion.toFixed(2)}</strong>
+            <span style="text-align:right">${fmtPct(r.mom_pct)}</span>
+            <span style="text-align:right">${fmtPct(r.yoy_pct)}</span>
+            <span style="text-align:right">${fmtPct(r.cum_yoy_pct)}</span>
+          </div>
+        `).join("")}
+      </div>
+    `;
+
+    body.querySelectorAll("[data-rev-m]").forEach((b) => {
+      b.onclick = () => { state.fundUI.revMode = b.dataset.revM; renderSubRevenue(body, sid); };
+    });
+
+    ChipCharts.mountBarLineDualChart($("#rev-dual-canvas"), res.points || [], {
+      barKey: "revenue_billion",
+      lineKey: "price",
+      tooltipLines: (p) => [
+        [`股價   ${p.price.toFixed(2)}`, "#ef4444"],
+        [`營收   ${p.revenue_billion.toFixed(2)} 億`, "#e5b869"],
+        ...(p.yoy_pct != null ? [[`年增   ${fmtSigned(p.yoy_pct, 1, "%")}`, p.yoy_pct >= 0 ? "#ef4444" : "#22c55e"]] : [])
+      ]
+    });
+  }
+
+  // ---- 4-8c. 獲利（EPS / 三率 ＋ 季 / 年雙軸圖 ＋ 跨年度 Q1~Q4 比較表） ----
+  async function renderSubEarnings(body, sid) {
+    const mode = state.fundUI.earnMode;
+    const metric = state.fundUI.earnMetric;
+    const res = await apiFetch(`/stocks/${sid}/fundamentals/earnings?mode=${mode}`);
+    const yrs = res.years || [2026, 2025, 2024];
+
+    body.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px">
+        <div class="seg-bar" style="flex:1">
+          <button class="seg-btn ${metric === "eps" ? "active" : ""}" data-em="eps">EPS</button>
+          <button class="seg-btn ${metric === "margin" ? "active" : ""}" data-em="margin">毛利/營益率</button>
+        </div>
+        <div class="seg-bar" style="width:100px">
+          <button class="seg-btn ${mode === "quarter" ? "active" : ""}" data-emod="quarter">季</button>
+          <button class="seg-btn ${mode === "year" ? "active" : ""}" data-emod="year">年</button>
+        </div>
+      </div>
+
+      <div class="card" style="margin-bottom:12px">
+        <div style="font-size:11px;margin-bottom:6px">
+          <span class="up">■ 股價</span>　<span class="gold">■ ${metric === "eps" ? (mode === "year" ? "年 EPS(元)" : "季 EPS(元)") : "毛利率(%)"}</span>
+        </div>
+        <div id="earn-dual-canvas"></div>
+      </div>
+
+      <div class="card">
+        <div style="font-weight:700;margin-bottom:8px">跨年度季 EPS 比較表（元）</div>
+        <div style="display:grid;grid-template-columns:36px repeat(${yrs.length},1fr) 70px;font-size:11px;padding-bottom:6px;border-bottom:1px solid var(--border)" class="sub">
+          <span>季</span>${yrs.map((y) => `<span style="text-align:right">${y}</span>`).join("")}<span style="text-align:right">年增</span>
+        </div>
+        ${(res.cross_year_table || []).map((row) => `
+          <div style="display:grid;grid-template-columns:36px repeat(${yrs.length},1fr) 70px;padding:8px 0;border-bottom:1px solid var(--border);font-size:12px" class="mono">
+            <strong>${row.quarter}</strong>
+            ${yrs.map((y) => {
+              const v = row.values[String(y)];
+              return `<span style="text-align:right" class="${v == null ? "sub" : colorCls(v)}">${v == null ? "-" : v.toFixed(2)}</span>`;
+            }).join("")}
+            <span style="text-align:right" class="${row.yoy_text.startsWith("+") || row.yoy_text === "虧轉盈" ? "up" : (row.yoy_text.startsWith("-") || row.yoy_text === "持續虧損" ? "down" : "sub")}">${esc(row.yoy_text)}</span>
+          </div>
+        `).join("")}
+      </div>
+    `;
+
+    body.querySelectorAll("[data-em]").forEach((b) => { b.onclick = () => { state.fundUI.earnMetric = b.dataset.em; renderSubEarnings(body, sid); }; });
+    body.querySelectorAll("[data-emod]").forEach((b) => { b.onclick = () => { state.fundUI.earnMode = b.dataset.emod; renderSubEarnings(body, sid); }; });
+
+    ChipCharts.mountBarLineDualChart($("#earn-dual-canvas"), res.points || [], {
+      barKey: metric === "eps" ? "eps" : "gross_margin_pct",
+      lineKey: "price",
+      tooltipLines: (p) => metric === "eps"
+        ? [[`股價   ${p.price.toFixed(2)}`, "#ef4444"], [`EPS   ${p.eps.toFixed(2)} 元`, "#e5b869"]]
+        : [[`毛利率 ${p.gross_margin_pct.toFixed(1)}%`, "#e5b869"], [`營益率 ${p.operating_margin_pct.toFixed(1)}%`, "#38bdf8"], [`淨利率 ${p.net_margin_pct.toFixed(1)}%`, "#2dd4bf"]]
+    });
+  }
+
+  // ---- 4-8d. 股利（現金＋股票股利 × 現金殖利率雙軸圖 ＋ 殖利率／除權息表） ----
+  async function renderSubDividend(body, sid) {
+    const tab = state.fundUI.divTab;
+    const res = await apiFetch(`/stocks/${sid}/fundamentals/dividends`);
+
+    body.innerHTML = `
+      <div class="card" style="margin-bottom:12px">
+        <div style="font-size:11px;margin-bottom:6px">
+          <span class="gold">■ 現金股利</span>　<span style="color:#fb923c">■ 股票股利</span>　<span class="up">― 現金殖利率(%)</span>
+        </div>
+        <div id="div-dual-canvas"></div>
+      </div>
+
+      <div class="seg-bar" style="margin-bottom:10px">
+        <button class="seg-btn ${tab === "yield" ? "active" : ""}" data-dt="yield">歷年殖利率</button>
+        <button class="seg-btn ${tab === "schedule" ? "active" : ""}" data-dt="schedule">除權息日程</button>
+      </div>
+
+      <div class="card">
+        ${tab === "yield" ? `
+          <div style="display:grid;grid-template-columns:48px 1fr 1fr 1fr 1fr;font-size:11px;padding-bottom:6px;border-bottom:1px solid var(--border)" class="sub">
+            <span>年度</span><span style="text-align:right">現金股利</span><span style="text-align:right">股票股利</span><span style="text-align:right">合計</span><span style="text-align:right">現金殖利率</span>
+          </div>
+          ${(res.table || []).map((r) => `
+            <div style="display:grid;grid-template-columns:48px 1fr 1fr 1fr 1fr;padding:8px 0;border-bottom:1px solid var(--border);font-size:12px" class="mono">
+              <strong>${r.year}</strong>
+              <span style="text-align:right">${r.cash_dividend.toFixed(2)}</span>
+              <span style="text-align:right">${r.stock_dividend.toFixed(2)}</span>
+              <span style="text-align:right">${r.total_dividend.toFixed(2)}</span>
+              <strong style="text-align:right" class="gold">${r.cash_yield_pct.toFixed(2)}%</strong>
+            </div>
+          `).join("")}
+        ` : `
+          <div style="display:grid;grid-template-columns:1fr 64px 82px 82px;font-size:11px;padding-bottom:6px;border-bottom:1px solid var(--border)" class="sub">
+            <span>所屬期間</span><span style="text-align:right">現金</span><span style="text-align:right">除息日</span><span style="text-align:right">發放日</span>
+          </div>
+          ${(res.schedule || []).map((r) => `
+            <div style="display:grid;grid-template-columns:1fr 64px 82px 82px;padding:8px 0;border-bottom:1px solid var(--border);font-size:11px" class="mono">
+              <span>${esc(r.period)}</span>
+              <strong style="text-align:right" class="gold">${r.cash_dividend.toFixed(2)}</strong>
+              <span style="text-align:right">${esc(r.ex_date)}</span>
+              <span style="text-align:right">${esc(r.pay_date)}</span>
+            </div>
+          `).join("") || '<div class="sub" style="padding:12px;text-align:center">暫無除權息明細</div>'}
+        `}
+      </div>
+    `;
+
+    body.querySelectorAll("[data-dt]").forEach((b) => { b.onclick = () => { state.fundUI.divTab = b.dataset.dt; renderSubDividend(body, sid); }; });
+
+    ChipCharts.mountBarLineDualChart($("#div-dual-canvas"), res.points || [], {
+      barKey: "cash_dividend",
+      barKey2: "stock_dividend",
+      lineKey: "cash_yield_pct",
+      lineSuffix: "%",
+      tooltipLines: (p) => [
+        [`現金股利 ${p.cash_dividend.toFixed(2)} 元`, "#e5b869"],
+        [`股票股利 ${p.stock_dividend.toFixed(2)} 元`, "#fb923c"],
+        [`殖利率   ${p.cash_yield_pct.toFixed(2)}%`, "#ef4444"]
+      ]
+    });
   }
 
   // ---- 4-9. 基本面 ----

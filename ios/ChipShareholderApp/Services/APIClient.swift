@@ -162,6 +162,40 @@ final class APIClient {
         }
     }
 
+    func fetchMultiIntervalKLine(stockId: String, interval: String = "1d", adjusted: Bool = false, limit: Int = 100) async -> KLineResponse? {
+        if useOfflineMock { return nil }
+        return try? await request(
+            path: "/stocks/\(stockId)/kline",
+            queryItems: [
+                URLQueryItem(name: "interval", value: interval),
+                URLQueryItem(name: "adjusted", value: adjusted ? "true" : "false"),
+                URLQueryItem(name: "limit", value: "\(limit)")
+            ]
+        )
+    }
+
+    func fetchMediaNews(stockId: String, limit: Int = 15) async -> [MediaNewsItem] {
+        if useOfflineMock { return [] }
+        let res: MediaNewsResponse? = try? await request(
+            path: "/stocks/\(stockId)/news",
+            queryItems: [URLQueryItem(name: "limit", value: "\(limit)")]
+        )
+        return res?.items ?? []
+    }
+
+    func fetchRevenueSeries(stockId: String, mode: String = "month") async -> RevenueResponse? {
+        if useOfflineMock { return nil }
+        return try? await request(
+            path: "/stocks/\(stockId)/fundamentals/revenue",
+            queryItems: [URLQueryItem(name: "mode", value: mode)]
+        )
+    }
+
+    func fetchDividendSeries(stockId: String) async -> DividendResponse? {
+        if useOfflineMock { return nil }
+        return try? await request(path: "/stocks/\(stockId)/fundamentals/dividends")
+    }
+
     func fetchStockChips(stockId: String, majorLots: Int = 1000, minorLots: Int = 10) async -> StockChipDetail {
         do {
             return try await request(

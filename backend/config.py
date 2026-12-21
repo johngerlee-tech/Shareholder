@@ -34,6 +34,10 @@ class Settings(BaseSettings):
     auto_seed_if_empty: bool = True
     etl_secret: str = ""
 
+    # 第三方資料源 API 金鑰（選填：填入後自動升級真實券商分點與更高額度基本面）
+    finmind_token: str = ""
+    fugle_api_key: str = ""
+
     @property
     def resolved_database_url(self) -> str:
         """優先支援 CHIP_DATABASE_URL 或 Render 注入之 DATABASE_URL，並自動轉換為 psycopg v3 格式"""

@@ -698,9 +698,132 @@ window.ChipCharts = (() => {
     attachCrosshairGesture(overC, n, padL, plotW, renderCross);
   }
 
+  // ==================== 4. 通用基本面雙軸圖（金柱 × 紅線 ＋ 手指浮動數值框） ====================
+
+  function mountBarLineDualChart(containerEl, points, cfg) {
+    containerEl.innerHTML = "";
+    if (!points || !points.length) {
+      containerEl.innerHTML = '<div class="loading-box">暫無歷史財務資料</div>';
+      return;
+    }
+
+    const W = Math.max(300, containerEl.clientWidth || 340);
+    const H = 205;
+    const padL = 42, padR = 40, padT = 18, padB = 26;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+
+    const wrap = document.createElement("div");
+    wrap.style.cssText = "position:relative;width:100%;user-select:none;touch-action:pan-y;";
+    const baseC = document.createElement("canvas");
+    const overC = document.createElement("canvas");
+    overC.style.cssText = "position:absolute;inset:0;cursor:crosshair;";
+    wrap.appendChild(baseC);
+    wrap.appendChild(overC);
+    containerEl.appendChild(wrap);
+
+    const ctx = setupRetinaCanvas(baseC, W, H);
+    const octx = setupRetinaCanvas(overC, W, H);
+
+    const n = points.length;
+    const step = plotW / n;
+    const barW = Math.max(6, Math.min(22, step * 0.6));
+    const xOf = (i) => padL + i * step + step / 2;
+
+    const barVals = points.map((p) => Number(p[cfg.barKey] || 0) + (cfg.barKey2 ? Number(p[cfg.barKey2] || 0) : 0));
+    const bMin = Math.min(0, ...barVals);
+    const bMax = Math.max(0.1, ...barVals) * 1.15;
+    const bSpan = Math.max(0.1, bMax - bMin);
+    const yBar = (v) => padT + (1 - (v - bMin) / bSpan) * plotH;
+    const yZero = yBar(0);
+
+    const lineVals = points.map((p) => Number(p[cfg.lineKey] || 0));
+    const lMin = Math.min(...lineVals) * 0.92;
+    const lMax = Math.max(0.1, ...lineVals) * 1.08;
+    const lSpan = Math.max(0.1, lMax - lMin);
+    const yLine = (v) => padT + (1 - (v - lMin) / lSpan) * plotH;
+
+    // 網格與左右軸刻度
+    ctx.strokeStyle = COL.grid; ctx.lineWidth = 1;
+    [0, 0.5, 1].forEach((t) => {
+      const y = padT + t * plotH;
+      ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+      ctx.font = "9px monospace";
+      ctx.textAlign = "right"; ctx.fillStyle = COL.gold;
+      ctx.fillText(fmtNum(bMax - t * bSpan, bMax >= 100 ? 0 : 1), padL - 4, y + 3);
+      ctx.textAlign = "left"; ctx.fillStyle = COL.up;
+      ctx.fillText(fmtNum(lMax - t * lSpan, lMax >= 100 ? 0 : 1) + (cfg.lineSuffix || ""), W - padR + 4, y + 3);
+    });
+
+    // 零軸線
+    ctx.strokeStyle = "rgba(148,163,184,0.35)";
+    ctx.beginPath(); ctx.moveTo(padL, yZero); ctx.lineTo(W - padR, yZero); ctx.stroke();
+
+    // 柱狀（支援正負柱與雙層堆疊股利柱）
+    points.forEach((p, i) => {
+      const cx = xOf(i);
+      const v1 = Number(p[cfg.barKey] || 0);
+      const v2 = cfg.barKey2 ? Number(p[cfg.barKey2] || 0) : 0;
+      const y1 = yBar(v1);
+      ctx.fillStyle = v1 >= 0 ? "rgba(196,162,101,0.82)" : "rgba(148,118,70,0.65)";
+      ctx.fillRect(cx - barW / 2, Math.min(yZero, y1), barW, Math.max(1.5, Math.abs(y1 - yZero)));
+      if (v2 > 0) {
+        const y2 = yBar(v1 + v2);
+        ctx.fillStyle = "rgba(245,181,46,0.95)";
+        ctx.fillRect(cx - barW / 2, y2, barW, Math.max(1.5, y1 - y2));
+      }
+    });
+
+    // 折線
+    ctx.beginPath(); ctx.strokeStyle = COL.up; ctx.lineWidth = 1.9;
+    points.forEach((p, i) => {
+      const x = xOf(i), y = yLine(Number(p[cfg.lineKey] || 0));
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+
+    // X 軸刻度
+    ctx.fillStyle = COL.textSub; ctx.font = "9px monospace"; ctx.textAlign = "center";
+    const tickIdxs = n <= 4 ? points.map((_, i) => i) : [0, Math.floor(n / 3), Math.floor((2 * n) / 3), n - 1];
+    tickIdxs.forEach((idx) => ctx.fillText(String(points[idx].label), xOf(idx), H - 7));
+
+    function renderCross(idx) {
+      octx.clearRect(0, 0, W, H);
+      const p = points[idx];
+      const cx = xOf(idx);
+
+      octx.save();
+      octx.strokeStyle = COL.cross;
+      octx.setLineDash([3, 3]);
+      octx.beginPath(); octx.moveTo(cx, padT); octx.lineTo(cx, padT + plotH); octx.stroke();
+      octx.restore();
+
+      const lines = cfg.tooltipLines(p);
+      const boxW = 132, boxH = 18 + lines.length * 14;
+      const boxX = cx > W / 2 ? padL + 6 : W - padR - boxW - 6;
+      octx.fillStyle = "rgba(15,23,42,0.94)";
+      octx.strokeStyle = COL.pillBorder;
+      octx.beginPath(); octx.roundRect(boxX, padT + 2, boxW, boxH, 6); octx.fill(); octx.stroke();
+
+      octx.font = "600 10px monospace"; octx.textAlign = "left";
+      octx.fillStyle = "#f8fafc";
+      octx.fillText(String(p.label), boxX + 8, padT + 14);
+      lines.forEach(([txt, col], li) => {
+        octx.fillStyle = col;
+        octx.fillText(txt, boxX + 8, padT + 28 + li * 14);
+      });
+
+      drawPill(octx, String(p.label), Math.min(W - padR - 24, Math.max(padL + 24, cx)), H - 11, "center");
+    }
+
+    renderCross(n - 1);
+    attachCrosshairGesture(overC, n, padL, plotW, renderCross);
+  }
+
   return {
     mountIntradayChart,
     mountLinkedKLineChart,
-    mountDualChipChart
+    mountDualChipChart,
+    mountBarLineDualChart
   };
 })();

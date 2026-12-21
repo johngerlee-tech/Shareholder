@@ -1055,9 +1055,16 @@ _DEMO_BROKER_POOL = [
 
 
 def compute_broker_daily_report(db: Session, stock_id: str, days: int = 1) -> dict:
-    """分點日報（支援 1/3/5/10/20/60/120 日，左右對稱買超 Top10 vs 賣超 Top10）"""
+    """
+    分點日報（支援 1/3/5/10/20/60/120 日，左右對稱買超 Top10 vs 賣超 Top10）：
+    - 若設定 CHIP_FINMIND_TOKEN，自動串接 FinMind `TaiwanStockTradingDailyReport` 真實券商分點日報。
+    - 未設定金鑰時，自動呈現多日示範模型並清楚標註資料模式。
+    """
     import hashlib
     import random
+    from datetime import timedelta
+    import httpx
+    from config import get_settings
     from models.entities import TrackedBroker
 
     tracked_codes = {tb.broker_code for tb in db.query(TrackedBroker).all()}
@@ -1070,7 +1077,52 @@ def compute_broker_daily_report(db: Session, stock_id: str, days: int = 1) -> di
     base_vol = max(300, int(latest_p.volume if latest_p else 1500))
     ref_date = latest_p.trade_date.isoformat() if latest_p else ""
 
-    # 依個股代碼與天數產生穩定一致的分點進出（預留未來串接 FinMind/Fugle 真實分點）
+    # 1. 若已設定 FinMind Token，優先抓真實券商分點日報
+    settings = get_settings()
+    if settings.finmind_token and latest_p:
+        try:
+            start_d = (latest_p.trade_date - timedelta(days=max(days * 2, 5))).isoformat()
+            with httpx.Client(timeout=15.0) as client:
+                r = client.get(
+                    "https://api.finmindtrade.com/api/v4/data",
+                    params={
+                        "dataset": "TaiwanStockTradingDailyReport",
+                        "data_id": stock_id,
+                        "start_date": start_d,
+                        "token": settings.finmind_token,
+                    },
+                )
+                if r.status_code == 200 and r.json().get("status") == 200:
+                    raw = r.json().get("data") or []
+                    if raw:
+                        distinct_dates = sorted({x["date"] for x in raw})[-days:]
+                        date_set = set(distinct_dates)
+                        agg: dict[str, dict] = {}
+                        for x in raw:
+                            if x["date"] not in date_set:
+                                continue
+                            code = str(x.get("securities_trader_id") or "")
+                            name = str(x.get("securities_trader") or code)
+                            net = int(round((float(x.get("buy", 0)) - float(x.get("sell", 0))) / 1000.0))
+                            ent = agg.setdefault(code, {"broker_code": code, "broker_name": name, "net_lots": 0, "is_tracked": code in tracked_codes})
+                            ent["net_lots"] += net
+                        buys = sorted([v for v in agg.values() if v["net_lots"] > 0], key=lambda k: k["net_lots"], reverse=True)[:10]
+                        sells = sorted([{"broker_code": v["broker_code"], "broker_name": v["broker_name"], "net_lots": abs(v["net_lots"]), "is_tracked": v["is_tracked"]} for v in agg.values() if v["net_lots"] < 0], key=lambda k: k["net_lots"], reverse=True)[:10]
+                        return {
+                            "stock_id": stock_id,
+                            "days": days,
+                            "data_date": distinct_dates[-1],
+                            "data_mode": "finmind_live",
+                            "note": f"真實券商分點統計（近 {len(distinct_dates)} 個交易日）",
+                            "buy_top10": buys,
+                            "sell_top10": sells,
+                            "total_buy_top10": sum(x["net_lots"] for x in buys),
+                            "total_sell_top10": sum(x["net_lots"] for x in sells),
+                        }
+        except Exception:
+            pass
+
+    # 2. 未設金鑰或無資料時：依個股代碼與天數產生穩定示範分點進出
     seed_int = int(hashlib.md5(f"{stock_id}:{days}".encode()).hexdigest()[:8], 16)
     rng = random.Random(seed_int)
     pool = list(_DEMO_BROKER_POOL)

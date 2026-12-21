@@ -33,7 +33,7 @@ struct RankingView: View {
             .refreshable {
                 await vm.loadAll()
             }
-            .navigationTitle("籌碼排行／大盤")
+            .navigationTitle("籌碼追追追")
             .navigationBarTitleDisplayMode(.inline)
             .overlay(alignment: .bottom) {
                 if let toast = toastMessage {
@@ -233,9 +233,9 @@ struct RankingView: View {
 
                 Spacer()
 
-                if vm.selectedDimension == .institutional {
+                if vm.selectedDimension.supportsPeriodDays {
                     Menu {
-                        ForEach([1, 5, 20], id: \.self) { d in
+                        ForEach([1, 3, 5, 10, 20], id: \.self) { d in
                             Button("\(d) 日合計") {
                                 vm.periodDays = d
                                 Task { await vm.reloadRankingsOnly() }

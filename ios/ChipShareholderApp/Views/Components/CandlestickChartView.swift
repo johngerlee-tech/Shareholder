@@ -1,10 +1,20 @@
 import Charts
 import SwiftUI
 
-/// 原生 Swift Charts K 線圖（開高低收 + MA5 / MA20 均線 + 成交量柱狀圖）
+/// 原生 Swift Charts 互動式 K 線圖（支援手指拖曳逐日十字標線 + MA5/MA20 + 成交量）
 struct CandlestickChartView: View {
     let points: [AlignedChartPoint]
     let keyLevels: SupportResistance?
+
+    @State private var selectedIndex: Int?
+
+    private var activePoint: AlignedChartPoint? {
+        guard !points.isEmpty else { return nil }
+        if let idx = selectedIndex, idx >= 0, idx < points.count {
+            return points[idx]
+        }
+        return points.last
+    }
 
     private var priceDomain: ClosedRange<Double> {
         let lows = points.map(\.low)
@@ -15,12 +25,24 @@ struct CandlestickChartView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
+            // 手指滑動十字標線即時讀值列
+            if let pt = activePoint {
+                HStack(spacing: 8) {
+                    Text(pt.tradeDate)
+                        .foregroundColor(.secondary)
+                    Text("開 \(String(format: "%.1f", pt.open))")
+                    Text("高 \(String(format: "%.1f", pt.high))").foregroundColor(StockTheme.upRed)
+                    Text("低 \(String(format: "%.1f", pt.low))").foregroundColor(StockTheme.downGreen)
+                    Text("收 \(String(format: "%.1f", pt.close))").bold()
+                    Spacer()
+                }
+                .font(.caption2.monospacedDigit())
+            }
+
             HStack(spacing: 12) {
-                Label("MA5", systemImage: "minus")
-                    .foregroundColor(.orange)
-                Label("MA20", systemImage: "minus")
-                    .foregroundColor(.cyan)
+                Label("MA5", systemImage: "minus").foregroundColor(.orange)
+                Label("MA20", systemImage: "minus").foregroundColor(.cyan)
                 if let levels = keyLevels {
                     Spacer()
                     Text("支撐 \(String(format: "%.1f", levels.supportPrice)) / 壓力 \(String(format: "%.1f", levels.resistancePrice))")
@@ -29,13 +51,12 @@ struct CandlestickChartView: View {
             }
             .font(.caption2.monospacedDigit())
 
-            // 上半部：K 線 + MA5/MA20
+            // 上半部：K 線 + MA5/MA20 + 垂直/水平十字標線
             Chart {
                 ForEach(points) { pt in
                     let isUp = pt.close >= pt.open
                     let candleColor = isUp ? StockTheme.upRed : StockTheme.downGreen
 
-                    // 上下影線
                     RectangleMark(
                         x: .value("日期", pt.parsedDate),
                         yStart: .value("低", pt.low),
@@ -44,7 +65,6 @@ struct CandlestickChartView: View {
                     )
                     .foregroundStyle(candleColor)
 
-                    // K 棒實體
                     RectangleMark(
                         x: .value("日期", pt.parsedDate),
                         yStart: .value("開", min(pt.open, pt.close)),
@@ -73,9 +93,34 @@ struct CandlestickChartView: View {
                         .lineStyle(StrokeStyle(lineWidth: 1.3))
                     }
                 }
+
+                if let idx = selectedIndex, idx >= 0, idx < points.count {
+                    let pt = points[idx]
+                    RuleMark(x: .value("選取日", pt.parsedDate))
+                        .foregroundStyle(Color.white.opacity(0.65))
+                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                    RuleMark(y: .value("收盤價", pt.close))
+                        .foregroundStyle(Color.white.opacity(0.55))
+                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                }
             }
             .chartYScale(domain: priceDomain)
             .chartXAxis(.hidden)
+            .chartOverlay { proxy in
+                GeometryReader { geo in
+                    Rectangle()
+                        .fill(.clear)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onChanged { value in
+                                    guard !points.isEmpty else { return }
+                                    let ratio = max(0, min(1, value.location.x / max(1, geo.size.width)))
+                                    selectedIndex = min(points.count - 1, max(0, Int(round(ratio * Double(points.count - 1)))))
+                                }
+                        )
+                }
+            }
             .frame(height: 190)
 
             // 下半部：成交量（張）
@@ -88,6 +133,11 @@ struct CandlestickChartView: View {
                         width: .fixed(5)
                     )
                     .foregroundStyle((isUp ? StockTheme.upRed : StockTheme.downGreen).opacity(0.7))
+                }
+                if let idx = selectedIndex, idx >= 0, idx < points.count {
+                    RuleMark(x: .value("選取日", points[idx].parsedDate))
+                        .foregroundStyle(Color.white.opacity(0.65))
+                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
                 }
             }
             .chartXAxis {

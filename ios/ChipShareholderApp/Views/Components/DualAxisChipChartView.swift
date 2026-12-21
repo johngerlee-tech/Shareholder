@@ -1,11 +1,20 @@
 import Charts
 import SwiftUI
 
-/// 股價與集保大戶持股比例「雙軸時間軸對齊」趨勢圖（原生 Swift Charts）
-/// 透過標準化映射（Normalized Scale）在單一高速繪圖層精準疊加股價與大戶比例，並標註左右雙軸參考刻度。
+/// 股價與集保大戶持股比例「雙軸時間軸對齊」互動趨勢圖（原生 Swift Charts ＋ 手指十字標線）
 struct DualAxisChipChartView: View {
     let points: [AlignedChartPoint]
     let majorThresholdLots: Int
+
+    @State private var selectedIndex: Int?
+
+    private var activePoint: AlignedChartPoint? {
+        guard !points.isEmpty else { return nil }
+        if let idx = selectedIndex, idx >= 0, idx < points.count {
+            return points[idx]
+        }
+        return points.last
+    }
 
     private var priceBounds: (min: Double, max: Double) {
         let vals = points.map(\.close)
@@ -36,6 +45,11 @@ struct DualAxisChipChartView: View {
                     .font(.caption2)
                     .foregroundColor(StockTheme.accentGold)
                 Spacer()
+                if let pt = activePoint {
+                    Text("\(pt.tradeDate) 收 \(String(format: "%.1f", pt.close)) / \(String(format: "%.1f%%", pt.majorRatioPct ?? 0))")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundColor(.secondary)
+                }
             }
 
             if points.isEmpty {
@@ -50,7 +64,6 @@ struct DualAxisChipChartView: View {
 
                 Chart {
                     ForEach(points) { pt in
-                        // 大戶持股比例（背景柱狀／階梯面積）
                         if let major = pt.majorRatioPct {
                             let normMajor = normalize(major, min: rB.min, max: rB.max)
                             AreaMark(
@@ -71,7 +84,6 @@ struct DualAxisChipChartView: View {
                             .interpolationMethod(.stepEnd)
                         }
 
-                        // 日收盤價（前景折線）
                         let normPrice = normalize(pt.close, min: pB.min, max: pB.max)
                         LineMark(
                             x: .value("日期", pt.parsedDate),
@@ -81,10 +93,16 @@ struct DualAxisChipChartView: View {
                         .foregroundStyle(StockTheme.upRed)
                         .lineStyle(StrokeStyle(lineWidth: 2.2))
                     }
+
+                    if let idx = selectedIndex, idx >= 0, idx < points.count {
+                        let pt = points[idx]
+                        RuleMark(x: .value("選取日", pt.parsedDate))
+                            .foregroundStyle(Color.white.opacity(0.65))
+                            .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                    }
                 }
                 .chartYScale(domain: 0.0...1.0)
                 .chartYAxis {
-                    // 左軸：股價
                     AxisMarks(position: .leading, values: [0.0, 0.5, 1.0]) { value in
                         AxisGridLine().foregroundStyle(Color.secondary.opacity(0.2))
                         if let norm = value.as(Double.self) {
@@ -96,7 +114,6 @@ struct DualAxisChipChartView: View {
                             }
                         }
                     }
-                    // 右軸：大戶持股 %
                     AxisMarks(position: .trailing, values: [0.0, 0.5, 1.0]) { value in
                         if let norm = value.as(Double.self) {
                             let ratio = rB.min + norm * (rB.max - rB.min)
@@ -112,6 +129,20 @@ struct DualAxisChipChartView: View {
                     AxisMarks(values: .automatic(desiredCount: 4)) { _ in
                         AxisValueLabel(format: .dateTime.month().day())
                             .font(.caption2)
+                    }
+                }
+                .chartOverlay { _ in
+                    GeometryReader { geo in
+                        Rectangle()
+                            .fill(.clear)
+                            .contentShape(Rectangle())
+                            .gesture(
+                                DragGesture(minimumDistance: 0)
+                                    .onChanged { value in
+                                        let ratio = max(0, min(1, value.location.x / max(1, geo.size.width)))
+                                        selectedIndex = min(points.count - 1, max(0, Int(round(ratio * Double(points.count - 1)))))
+                                    }
+                            )
                     }
                 }
                 .frame(height: 210)

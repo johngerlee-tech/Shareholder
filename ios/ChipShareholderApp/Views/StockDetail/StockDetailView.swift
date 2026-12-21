@@ -8,10 +8,15 @@ struct StockDetailView: View {
     @State private var showSearchSheet: Bool = false
     @State private var searchText: String = ""
 
-    private let majorThresholds = [400, 600, 800, 1000]
+    private let majorThresholds = [100, 200, 400, 600, 800, 1000]
+    private let minorThresholds = [10, 20, 30, 40, 50, 100]
 
     private var activeMajorLots: Int {
         appState.threshold(for: appState.activeStockId).majorLots
+    }
+
+    private var activeMinorLots: Int {
+        appState.threshold(for: appState.activeStockId).minorLots
     }
 
     var body: some View {
@@ -61,7 +66,7 @@ struct StockDetailView: View {
                     }
                 }
             }
-            .task(id: "\(appState.activeStockId)-\(activeMajorLots)") {
+            .task(id: "\(appState.activeStockId)-\(activeMajorLots)-\(activeMinorLots)") {
                 await reload()
             }
             .sheet(isPresented: $showSearchSheet) {
@@ -159,22 +164,39 @@ struct StockDetailView: View {
 
     private var chipsSection: some View {
         VStack(alignment: .leading, spacing: 14) {
-            // 動態大股東門檻切換器
-            HStack {
-                Text("大股東張數門檻")
-                    .font(.caption.bold())
-                    .foregroundColor(.secondary)
-                Spacer()
-                ForEach(majorThresholds, id: \.self) { lots in
-                    Button("\(lots)張") {
-                        appState.setThreshold(for: appState.activeStockId, majorLots: lots)
+            // 6x6 動態大／小股東張數門檻切換器
+            VStack(spacing: 6) {
+                HStack(spacing: 4) {
+                    Text("大戶>")
+                        .font(.caption2.bold())
+                        .foregroundColor(.secondary)
+                    ForEach(majorThresholds, id: \.self) { lots in
+                        Button("\(lots)") {
+                            appState.setThreshold(for: appState.activeStockId, majorLots: lots, minorLots: activeMinorLots)
+                        }
+                        .font(.caption2.bold())
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 5)
+                        .background(activeMajorLots == lots ? StockTheme.accentGold : StockTheme.cardBackground)
+                        .foregroundColor(activeMajorLots == lots ? .black : .primary)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
                     }
-                    .font(.caption2.bold())
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(activeMajorLots == lots ? StockTheme.accentGold : StockTheme.cardBackground)
-                    .foregroundColor(activeMajorLots == lots ? .black : .primary)
-                    .clipShape(Capsule())
+                }
+                HStack(spacing: 4) {
+                    Text("散戶<")
+                        .font(.caption2.bold())
+                        .foregroundColor(.secondary)
+                    ForEach(minorThresholds, id: \.self) { lots in
+                        Button("\(lots)") {
+                            appState.setThreshold(for: appState.activeStockId, majorLots: activeMajorLots, minorLots: lots)
+                        }
+                        .font(.caption2.bold())
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 5)
+                        .background(activeMinorLots == lots ? Color.cyan : StockTheme.cardBackground)
+                        .foregroundColor(activeMinorLots == lots ? .black : .primary)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
                 }
             }
 

@@ -65,6 +65,11 @@ from services.chip_engine import (
     list_strategy_presets,
     run_strategy_screen,
 )
+from services.fundamentals_service import (
+    fetch_dividend_series,
+    fetch_earnings_series,
+    fetch_revenue_series,
+)
 from services.realtime_and_news import (
     fetch_intraday_data,
     fetch_media_news,
@@ -430,6 +435,29 @@ def get_stock_media_news(
     db: Session = Depends(get_db),
 ):
     return fetch_media_news(db, stock_id, limit=limit)
+
+
+@router.get("/stocks/{stock_id}/fundamentals/revenue", tags=["Fundamentals"])
+def get_stock_revenue(
+    stock_id: str,
+    mode: str = Query("month", pattern="^(month|year)$"),
+    db: Session = Depends(get_db),
+):
+    return fetch_revenue_series(db, stock_id, mode=mode)
+
+
+@router.get("/stocks/{stock_id}/fundamentals/earnings", tags=["Fundamentals"])
+def get_stock_earnings(
+    stock_id: str,
+    mode: str = Query("quarter", pattern="^(quarter|year)$"),
+    db: Session = Depends(get_db),
+):
+    return fetch_earnings_series(db, stock_id, mode=mode)
+
+
+@router.get("/stocks/{stock_id}/fundamentals/dividends", tags=["Fundamentals"])
+def get_stock_dividends(stock_id: str, db: Session = Depends(get_db)):
+    return fetch_dividend_series(db, stock_id)
 
 
 @router.get("/strategies/presets", response_model=list[StrategyPresetDTO], tags=["Strategies"])

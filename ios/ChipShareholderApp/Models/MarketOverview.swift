@@ -19,22 +19,57 @@ enum MarketScope: String, CaseIterable, Identifiable {
 
 enum RankingDimension: String, CaseIterable, Identifiable {
     case tdccMajor = "tdcc_major"
+    case foreignNet = "foreign_net"
+    case trustNet = "trust_net"
     case institutional = "institutional"
+    case foreignRatio = "foreign_ratio"
+    case trustRatio = "trust_ratio"
+    case foreignStreak = "foreign_streak"
+    case trustStreak = "trust_streak"
+    case foreignHolding = "foreign_holding"
+    case marginChange = "margin_change"
+    case shortChange = "short_change"
+    case dayTrade = "day_trade"
+    case volumeSurge = "volume_surge"
+    case disposition = "disposition"
+    case attention = "attention"
     case momentum = "momentum"
     case alertSpecial = "alert_special"
 
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .tdccMajor: return "集保大股東"
-        case .institutional: return "法人籌碼"
-        case .momentum: return "行情熱度"
+        case .tdccMajor: return "大股東持股"
+        case .foreignNet: return "外資買賣超"
+        case .trustNet: return "投信買賣超"
+        case .institutional: return "三大法人"
+        case .foreignRatio: return "外本比"
+        case .trustRatio: return "投本比"
+        case .foreignStreak: return "外資連續"
+        case .trustStreak: return "投信連續"
+        case .foreignHolding: return "外資持股比"
+        case .marginChange: return "融資變動"
+        case .shortChange: return "融券變動"
+        case .dayTrade: return "現股當沖率"
+        case .volumeSurge: return "成交爆大量"
+        case .disposition: return "處置股"
+        case .attention: return "注意股"
+        case .momentum: return "成交熱度"
         case .alertSpecial: return "警示特殊"
         }
     }
 
     var badgeText: String {
         self == .tdccMajor ? "週更" : "日更"
+    }
+
+    var supportsPeriodDays: Bool {
+        switch self {
+        case .institutional, .foreignNet, .trustNet, .foreignRatio, .trustRatio:
+            return true
+        default:
+            return false
+        }
     }
 }
 

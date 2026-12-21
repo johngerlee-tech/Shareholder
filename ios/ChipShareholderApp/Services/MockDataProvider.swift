@@ -150,17 +150,17 @@ enum MockDataProvider {
                 let ratio = s.chipSummary?.majorRatioPct ?? 0
                 primary = ("1000張週增減", wow, String(format: "%+.2f%%", wow))
                 secondary = ("大戶持股", ratio, String(format: "%.2f%%", ratio))
-            case .institutional:
+            case .institutional, .foreignNet, .trustNet:
                 let net = Double((filtered.count - idx) * 2450 * periodDays / 5)
-                primary = ("法人\(periodDays)日", net, String(format: "%+.0f張", net))
+                primary = ("\(dimension.title)\(periodDays)日", net, String(format: "%+.0f張", net))
                 secondary = ("外資淨買賣", net * 0.72, String(format: "%+.0f張", net * 0.72))
-            case .momentum:
+            case .momentum, .volumeSurge:
                 let turnover = s.price * Double(s.volume) / 100000.0
                 primary = ("成交金額", turnover, String(format: "%.1f億", turnover))
                 secondary = ("當沖比率", 34.5, "34.5%")
-            case .alertSpecial:
+            default:
                 let badge = s.isDisposition ? "處置股" : (s.isAttention ? "注意股" : "高當沖")
-                primary = ("狀態標記", s.isDisposition ? 100 : 50, badge)
+                primary = (dimension.title, s.isDisposition ? 100 : 50, badge)
                 secondary = ("當沖率", 42.8, "42.8%")
             }
             return RankingItem(

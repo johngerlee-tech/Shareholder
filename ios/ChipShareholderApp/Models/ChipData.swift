@@ -190,3 +190,142 @@ struct BrokerBranch: Codable, Identifiable, Hashable {
         case isTracked = "is_tracked"
     }
 }
+
+// MARK: - Phase 1~3 擴充模型（多週期 K 線、財經媒體新聞、營收／獲利／股利雙軸）
+
+struct KLineBar: Codable, Identifiable, Hashable {
+    var id: String { time }
+    let time: String
+    let open: Double
+    let high: Double
+    let low: Double
+    let close: Double
+    let volume: Int
+    let change: Double
+    let changePct: Double
+    let ma5: Double?
+    let ma10: Double?
+    let ma20: Double?
+    let ma60: Double?
+    let k: Double?
+    let d: Double?
+    let dif: Double?
+    let macd: Double?
+    let osc: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case time, open, high, low, close, volume, change
+        case changePct = "change_pct"
+        case ma5, ma10, ma20, ma60, k, d, dif, macd, osc
+    }
+}
+
+struct KLineResponse: Codable {
+    let stockId: String
+    let interval: String
+    let adjusted: Bool
+    let source: String
+    let count: Int
+    let bars: [KLineBar]
+
+    enum CodingKeys: String, CodingKey {
+        case stockId = "stock_id"
+        case interval, adjusted, source, count, bars
+    }
+}
+
+struct MediaNewsItem: Codable, Identifiable, Hashable {
+    let id: String
+    let title: String
+    let source: String
+    let publishedAt: String
+    let url: String
+    let category: String
+    let sentiment: String
+    let summary: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, source
+        case publishedAt = "published_at"
+        case url, category, sentiment, summary
+    }
+}
+
+struct MediaNewsResponse: Codable {
+    let stockId: String
+    let stockName: String
+    let source: String
+    let items: [MediaNewsItem]
+
+    enum CodingKeys: String, CodingKey {
+        case stockId = "stock_id"
+        case stockName = "stock_name"
+        case source, items
+    }
+}
+
+struct RevenuePoint: Codable, Identifiable, Hashable {
+    var id: String { label }
+    let label: String
+    let year: Int
+    let month: Int?
+    let revenueBillion: Double
+    let momPct: Double?
+    let yoyPct: Double?
+    let cumYoyPct: Double?
+    let price: Double
+
+    enum CodingKeys: String, CodingKey {
+        case label, year, month, price
+        case revenueBillion = "revenue_billion"
+        case momPct = "mom_pct"
+        case yoyPct = "yoy_pct"
+        case cumYoyPct = "cum_yoy_pct"
+    }
+}
+
+struct RevenueResponse: Codable {
+    let stockId: String
+    let mode: String
+    let latestYear: Int
+    let points: [RevenuePoint]
+    let table: [RevenuePoint]
+
+    enum CodingKeys: String, CodingKey {
+        case stockId = "stock_id"
+        case mode
+        case latestYear = "latest_year"
+        case points, table
+    }
+}
+
+struct DividendPoint: Codable, Identifiable, Hashable {
+    var id: String { label }
+    let label: String
+    let year: Int
+    let cashDividend: Double
+    let stockDividend: Double
+    let totalDividend: Double
+    let cashYieldPct: Double
+    let exDate: String
+
+    enum CodingKeys: String, CodingKey {
+        case label, year
+        case cashDividend = "cash_dividend"
+        case stockDividend = "stock_dividend"
+        case totalDividend = "total_dividend"
+        case cashYieldPct = "cash_yield_pct"
+        case exDate = "ex_date"
+    }
+}
+
+struct DividendResponse: Codable {
+    let stockId: String
+    let points: [DividendPoint]
+    let table: [DividendPoint]
+
+    enum CodingKeys: String, CodingKey {
+        case stockId = "stock_id"
+        case points, table
+    }
+}
