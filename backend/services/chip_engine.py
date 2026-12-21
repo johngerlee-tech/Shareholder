@@ -31,6 +31,7 @@ from models.schemas import (
     WeeklyChipHistoryPointDTO,
 )
 from scrapers.tdcc_scraper import TDCC_LEVEL_LABELS, TDCC_LEVEL_MIN_LOTS
+from services.cache import cache_service
 
 
 def levels_for_major(threshold_lots: int) -> set[int]:
@@ -314,6 +315,140 @@ def build_stock_summary(
     )
 
 
+def _batch_latest_prices(db: Session, stock_ids: list[str]) -> dict[str, DailyPrice]:
+    """一次批次查詢所有標的最新交易日收盤行情（消除 N+1 查詢）"""
+    if not stock_ids:
+        return {}
+    sub = (
+        db.query(
+            DailyPrice.stock_id.label("sid"),
+            func.max(DailyPrice.trade_date).label("max_date"),
+        )
+        .filter(DailyPrice.stock_id.in_(stock_ids))
+        .group_by(DailyPrice.stock_id)
+        .subquery()
+    )
+    rows = (
+        db.query(DailyPrice)
+        .join(sub, (DailyPrice.stock_id == sub.c.sid) & (DailyPrice.trade_date == sub.c.max_date))
+        .all()
+    )
+    return {r.stock_id: r for r in rows}
+
+
+def _batch_tdcc_summaries(
+    db: Session,
+    stock_ids: list[str],
+    major_threshold_lots: int = 1000,
+    minor_threshold_lots: int = 10,
+    weeks: int = 6,
+) -> dict[str, ChipSummaryDTO]:
+    """批次取最近數週集保資料並在記憶體計算每檔的大戶／散戶比例與連買週數"""
+    if not stock_ids:
+        return {}
+    recent_dates = [
+        r[0]
+        for r in db.query(WeeklyTDCCChip.data_date)
+        .distinct()
+        .order_by(WeeklyTDCCChip.data_date.desc())
+        .limit(weeks)
+        .all()
+    ]
+    if not recent_dates:
+        return {}
+
+    major_lvls = levels_for_major(major_threshold_lots)
+    minor_lvls = levels_for_minor(minor_threshold_lots)
+
+    rows = (
+        db.query(WeeklyTDCCChip)
+        .filter(
+            WeeklyTDCCChip.stock_id.in_(stock_ids),
+            WeeklyTDCCChip.data_date.in_(recent_dates),
+        )
+        .all()
+    )
+
+    by_stock_date: dict[str, dict[date, list[WeeklyTDCCChip]]] = defaultdict(lambda: defaultdict(list))
+    for r in rows:
+        by_stock_date[r.stock_id][r.data_date].append(r)
+
+    summaries: dict[str, ChipSummaryDTO] = {}
+    for sid, dmap in by_stock_date.items():
+        dates = sorted(dmap.keys())
+        hist: list[tuple[date, float, int, float, int]] = []
+        for d in dates:
+            drows = dmap[d]
+            maj_r = round(sum(x.ratio_pct for x in drows if x.level in major_lvls), 2)
+            maj_h = sum(x.holders for x in drows if x.level in major_lvls)
+            min_r = round(sum(x.ratio_pct for x in drows if x.level in minor_lvls), 2)
+            min_h = sum(x.holders for x in drows if x.level in minor_lvls)
+            hist.append((d, maj_r, maj_h, min_r, min_h))
+
+        latest = hist[-1]
+        prev = hist[-2] if len(hist) >= 2 else latest
+        up_w = 0
+        for i in range(len(hist) - 1, 0, -1):
+            if hist[i][1] > hist[i - 1][1]:
+                up_w += 1
+            else:
+                break
+        dn_w = 0
+        for i in range(len(hist) - 1, 0, -1):
+            if hist[i][3] < hist[i - 1][3]:
+                dn_w += 1
+            else:
+                break
+
+        summaries[sid] = ChipSummaryDTO(
+            data_date=latest[0],
+            major_threshold_lots=major_threshold_lots,
+            minor_threshold_lots=minor_threshold_lots,
+            major_ratio_pct=latest[1],
+            major_ratio_wow=round(latest[1] - prev[1], 2),
+            major_holders=latest[2],
+            major_holders_wow=latest[2] - prev[2],
+            minor_ratio_pct=latest[3],
+            minor_ratio_wow=round(latest[3] - prev[3], 2),
+            minor_holders=latest[4],
+            minor_holders_wow=latest[4] - prev[4],
+            consecutive_major_up_weeks=up_w,
+            consecutive_minor_down_weeks=dn_w,
+        )
+    return summaries
+
+
+def _batch_institutional_recent(
+    db: Session, stock_ids: list[str], period_days: int
+) -> dict[str, list[DailyInstitutional]]:
+    """批次取得最近 N 個交易日的三大法人與融資融券紀錄"""
+    if not stock_ids:
+        return {}
+    recent_dates = [
+        r[0]
+        for r in db.query(DailyInstitutional.trade_date)
+        .distinct()
+        .order_by(DailyInstitutional.trade_date.desc())
+        .limit(max(1, period_days))
+        .all()
+    ]
+    if not recent_dates:
+        return {}
+    rows = (
+        db.query(DailyInstitutional)
+        .filter(
+            DailyInstitutional.stock_id.in_(stock_ids),
+            DailyInstitutional.trade_date.in_(recent_dates),
+        )
+        .order_by(DailyInstitutional.trade_date.desc())
+        .all()
+    )
+    grouped: dict[str, list[DailyInstitutional]] = defaultdict(list)
+    for r in rows:
+        grouped[r.stock_id].append(r)
+    return grouped
+
+
 def compute_rankings(
     db: Session,
     market: str = "ALL",
@@ -326,36 +461,49 @@ def compute_rankings(
     limit: int = 50,
 ) -> RankingResponseDTO:
     """
-    籌碼排行引擎（支援三層架構中層切換與下層前 50 名清單）：
+    籌碼排行引擎（批次 SQL 查詢＋快取，支援 2,400+ 檔台股毫秒級回應）：
     - market: ALL / TWSE / TPEx / EMERGING
-    - dimension:
-        - tdcc_major: 集保大股東週更（依大戶比例週增減排序）
-        - institutional: 法人籌碼日更（支援 1 / 5 / 20 日三大法人合計買賣超）
-        - momentum: 行情與熱度（依漲跌幅與成交量／當沖率）
-        - alert_special: 警示與特殊籌碼（注意股／處置股／高當沖率）
+    - dimension: tdcc_major / institutional / momentum / alert_special
     """
+    cache_key = f"rank:{market}:{dimension}:{period_days}:{sort_order}:{exclude_low_volume}:{min_volume_lots}:{major_threshold_lots}:{limit}"
+    cached = cache_service.get_json(cache_key)
+    if cached:
+        return RankingResponseDTO(**cached)
+
     latest_trade, latest_tdcc = get_latest_dates(db)
     query = db.query(Stock)
     if market != "ALL":
         query = query.filter(Stock.market == market)
     stocks = query.all()
+    stock_ids = [s.stock_id for s in stocks]
+
+    latest_prices = _batch_latest_prices(db, stock_ids)
+    # 先篩掉無行情或低量標的，大幅縮小後續批次運算規模
+    eligible_stocks = [
+        s for s in stocks
+        if (p := latest_prices.get(s.stock_id)) is not None
+        and (not exclude_low_volume or p.volume >= min_volume_lots)
+    ]
+    eligible_ids = [s.stock_id for s in eligible_stocks]
+
+    tdcc_map = (
+        _batch_tdcc_summaries(db, eligible_ids, major_threshold_lots=major_threshold_lots, weeks=2)
+        if dimension == "tdcc_major"
+        else {}
+    )
+    inst_map = (
+        _batch_institutional_recent(db, eligible_ids, period_days=period_days)
+        if dimension == "institutional"
+        else {}
+    )
 
     candidates: list[dict] = []
 
-    for s in stocks:
-        latest_price = (
-            db.query(DailyPrice)
-            .filter(DailyPrice.stock_id == s.stock_id)
-            .order_by(DailyPrice.trade_date.desc())
-            .first()
-        )
-        if not latest_price:
-            continue
-        if exclude_low_volume and latest_price.volume < min_volume_lots:
-            continue
+    for s in eligible_stocks:
+        latest_price = latest_prices[s.stock_id]
 
         if dimension == "tdcc_major":
-            chip = compute_chip_detail(db, s.stock_id, major_threshold_lots=major_threshold_lots).summary
+            chip = tdcc_map.get(s.stock_id)
             if not chip:
                 continue
             primary_val = chip.major_ratio_wow
@@ -375,13 +523,9 @@ def compute_rankings(
                 }
             )
         elif dimension == "institutional":
-            inst_rows = (
-                db.query(DailyInstitutional)
-                .filter(DailyInstitutional.stock_id == s.stock_id)
-                .order_by(DailyInstitutional.trade_date.desc())
-                .limit(max(1, period_days))
-                .all()
-            )
+            inst_rows = inst_map.get(s.stock_id) or []
+            if not inst_rows:
+                continue
             tot_net = sum(r.total_inst_net for r in inst_rows)
             f_net = sum(r.foreign_net for r in inst_rows)
             candidates.append(
@@ -465,7 +609,7 @@ def compute_rankings(
         else (f"盤後日更基準日：{ref_date.isoformat()}" if ref_date else "尚無資料")
     )
 
-    return RankingResponseDTO(
+    dto = RankingResponseDTO(
         market=market,
         dimension=dimension,
         period_days=period_days,
@@ -474,6 +618,8 @@ def compute_rankings(
         total_count=len(candidates),
         items=items,
     )
+    cache_service.set_json(cache_key, dto.model_dump(mode="json"), ttl_seconds=120)
+    return dto
 
 
 STRATEGY_PRESETS: list[dict] = [
@@ -540,7 +686,7 @@ STRATEGY_PRESETS: list[dict] = [
 
 
 def run_strategy_screen(db: Session, req: StrategyScreenRequest) -> StrategyScreenResponseDTO:
-    """多維度策略選股器：支援預設策略與自訂交集運算"""
+    """多維度策略選股器（批次 SQL 查詢版本）：支援預設策略與自訂交集運算"""
     effective = req
     if req.preset_id:
         for preset in STRATEGY_PRESETS:
@@ -554,32 +700,40 @@ def run_strategy_screen(db: Session, req: StrategyScreenRequest) -> StrategyScre
     if effective.market != "ALL":
         query = query.filter(Stock.market == effective.market)
     stocks = query.all()
+    stock_ids = [s.stock_id for s in stocks]
+
+    latest_prices = _batch_latest_prices(db, stock_ids)
+    eligible = [
+        s for s in stocks
+        if (p := latest_prices.get(s.stock_id)) is not None
+        and (not effective.exclude_low_volume or p.volume >= effective.min_volume_lots)
+    ]
+    eligible_ids = [s.stock_id for s in eligible]
+
+    tdcc_map = _batch_tdcc_summaries(db, eligible_ids, major_threshold_lots=effective.major_threshold_lots, weeks=6)
+    inst_map = _batch_institutional_recent(db, eligible_ids, period_days=5)
+    fund_rows = (
+        db.query(Fundamental)
+        .filter(Fundamental.stock_id.in_(eligible_ids))
+        .order_by(Fundamental.period.desc())
+        .all()
+        if eligible_ids
+        else []
+    )
+    fund_map: dict[str, Fundamental] = {}
+    for f in fund_rows:
+        if f.stock_id not in fund_map:
+            fund_map[f.stock_id] = f
 
     matched: list[StrategyMatchedStockDTO] = []
 
-    for s in stocks:
-        latest_price = (
-            db.query(DailyPrice)
-            .filter(DailyPrice.stock_id == s.stock_id)
-            .order_by(DailyPrice.trade_date.desc())
-            .first()
-        )
-        if not latest_price:
-            continue
-        if effective.exclude_low_volume and latest_price.volume < effective.min_volume_lots:
-            continue
-
-        chip = compute_chip_detail(db, s.stock_id, major_threshold_lots=effective.major_threshold_lots).summary
+    for s in eligible:
+        latest_price = latest_prices[s.stock_id]
+        chip = tdcc_map.get(s.stock_id)
         if not chip:
             continue
 
-        inst_5d = (
-            db.query(DailyInstitutional)
-            .filter(DailyInstitutional.stock_id == s.stock_id)
-            .order_by(DailyInstitutional.trade_date.desc())
-            .limit(5)
-            .all()
-        )
+        inst_5d = inst_map.get(s.stock_id) or []
         inst_5d_net = sum(r.total_inst_net for r in inst_5d)
         margin_5d_chg = sum(r.margin_change for r in inst_5d)
 
@@ -591,12 +745,7 @@ def run_strategy_screen(db: Session, req: StrategyScreenRequest) -> StrategyScre
             else:
                 break
 
-        fund = (
-            db.query(Fundamental)
-            .filter(Fundamental.stock_id == s.stock_id)
-            .order_by(Fundamental.period.desc())
-            .first()
-        )
+        fund = fund_map.get(s.stock_id)
         insider_pct = fund.insider_holding_pct if fund else 0.0
         insider_chg = fund.insider_change_pct if fund else 0.0
 

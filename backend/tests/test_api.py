@@ -226,3 +226,76 @@ def test_iphone_pwa_endpoints(client: TestClient):
     assert icon.status_code == 200
     assert icon.content.startswith(b"\x89PNG")
 
+
+def test_twse_rwd_mi_index_and_market_overview_parser():
+    from datetime import date
+    from database import SessionLocal
+    from models.entities import DailyPrice, MarketOverview
+    from scrapers.twse_tpex_scraper import sync_market_overview, sync_twse_daily_prices
+
+    sample_mi = {
+        "stat": "OK",
+        "date": "20261221",
+        "tables": [
+            {
+                "title": "115年12月21日 價格指數(臺灣證券交易所)",
+                "fields": ["指數", "收盤指數", "漲跌(+/-)", "漲跌點數", "漲跌百分比(%)"],
+                "data": [
+                    ["發行量加權股價指數", "39,520.69", "<p style ='color:red'>+</p>", "1,083.31", "2.82", ""]
+                ],
+            },
+            {
+                "title": "115年12月21日 大盤統計資訊",
+                "fields": ["成交統計", "成交金額(元)", "成交股數(股)", "成交筆數"],
+                "data": [
+                    ["1.一般股票", "689,426,269,220", "4,305,582,884", "2,904,565"],
+                    ["總計", "750,200,000,000", "7,500,000,000", "3,600,000"],
+                ],
+            },
+            {
+                "title": "漲跌證券數合計",
+                "fields": ["類型", "整體市場", "股票"],
+                "data": [
+                    ["上漲(漲停)", "7,833(104)", "868(28)"],
+                    ["下跌(跌停)", "3,740(158)", "157(0)"],
+                    ["持平", "694", "57"],
+                ],
+            },
+            {
+                "title": "115年12月21日 每日收盤行情",
+                "fields": ["證券代號", "證券名稱", "成交股數", "成交筆數", "成交金額", "開盤價", "最高價", "最低價", "收盤價", "漲跌(+/-)", "漲跌價差"],
+                "data": [
+                    ["2330", "台積電", "28,841,692", "84,807", "62,875,317,915", "2,160.00", "2,200.00", "2,145.00", "2,195.00", "<p style= color:red>+</p>", "70.00"]
+                ],
+            },
+        ],
+    }
+    sample_bfi = {
+        "data": [
+            ["自營商(自行買賣)", "0", "0", "7,507,574,917"],
+            ["自營商(避險)", "0", "0", "2,274,397,894"],
+            ["投信", "0", "0", "4,180,039,564"],
+            ["外資及陸資(不含外資自營商)", "0", "0", "50,558,666,200"],
+        ]
+    }
+    sample_tpex = [{"Date": "20261221", "Close": "304.80", "Change": "4.64"}]
+
+    db = SessionLocal()
+    try:
+        res = sync_market_overview(db, mi_index_payload=sample_mi, bfi82u_payload=sample_bfi, tpex_index_payload=sample_tpex)
+        assert res["taiex_close"] == 39520.69
+        assert res["tpex_close"] == 304.80
+
+        ov = db.query(MarketOverview).filter_by(trade_date=date(2026, 12, 21)).first()
+        assert ov is not None
+        assert ov.advancing_count == 868
+        assert ov.declining_count == 157
+        assert ov.foreign_net_billion == 505.59
+
+        cnt = sync_twse_daily_prices(db, mi_index_override=sample_mi)
+        assert cnt == 1
+        p = db.query(DailyPrice).filter_by(stock_id="2330", trade_date=date(2026, 12, 21)).first()
+        assert p is not None and p.close == 2195.0 and p.change == 70.0
+    finally:
+        db.close()
+

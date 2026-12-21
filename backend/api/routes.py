@@ -38,6 +38,7 @@ from models.schemas import (
 )
 from scrapers.tdcc_scraper import sync_tdcc_weekly_data
 from scrapers.twse_tpex_scraper import (
+    sync_market_overview,
     sync_tpex_daily_prices,
     sync_twse_daily_prices,
     sync_twse_institutional,
@@ -491,7 +492,7 @@ def remove_tracked_broker(broker_id: int, db: Session = Depends(get_db)):
 
 @router.post("/etl/run", tags=["ETL"])
 def trigger_etl(
-    source: str = Query("seed", pattern="^(seed|tdcc|twse|tpex|twse_inst)$"),
+    source: str = Query("seed", pattern="^(seed|tdcc|twse|tpex|twse_inst|market)$"),
     x_etl_token: str | None = Header(default=None, alias="X-ETL-Token"),
     db: Session = Depends(get_db),
 ):
@@ -502,6 +503,8 @@ def trigger_etl(
     if source == "seed":
         stats = seed_sample_database(db, force=True)
         return {"source": "seed", "stats": stats}
+    if source == "market":
+        return {"source": "market", "stats": sync_market_overview(db)}
     if source == "tdcc":
         return {"source": "tdcc", "updated": sync_tdcc_weekly_data(db)}
     if source == "twse":

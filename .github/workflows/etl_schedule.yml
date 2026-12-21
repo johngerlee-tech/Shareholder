@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       source:
-        description: "手動觸發資料來源 (all_daily / tdcc / twse / tpex / twse_inst / seed)"
+        description: "手動觸發資料來源 (all_daily / market / tdcc / twse / tpex / twse_inst / seed)"
         required: true
         default: "all_daily"
 
