@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <title>籌碼大股東</title>
+
+  <!-- iPhone Safari 主畫面 PWA 全螢幕設定 -->
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="籌碼大股東" />
+  <meta name="theme-color" content="#0b0f17" />
+  <link rel="manifest" href="/app/manifest.webmanifest" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/app/icons/apple-touch-icon.png" />
+  <link rel="icon" type="image/png" href="/app/icons/icon-192.png" />
+
+  <link rel="stylesheet" href="/app/styles.css" />
+</head>
+<body>
+  <div id="app-shell">
+    <!-- 頂部導覽列 -->
+    <header class="top-nav">
+      <div class="top-nav-left">
+        <span id="nav-title">籌碼排行／大盤</span>
+      </div>
+      <div class="top-nav-right">
+        <button id="btn-search-global" class="icon-btn" title="搜尋個股" aria-label="搜尋個股">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        </button>
+        <button id="btn-refresh" class="icon-btn" title="重新整理" aria-label="重新整理">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- 主內容區 -->
+    <main id="main-content" class="main-content"></main>
+
+    <!-- Freemium 免費版底部橫幅（開啟 VIP 自動隱藏） -->
+    <div id="freemium-banner" class="freemium-banner hidden">
+      <span>👑 免費版：2 組自選群組・近 26 週回溯</span>
+      <button id="btn-go-vip" class="gold-link">體驗 VIP</button>
+    </div>
+
+    <!-- 五大主頁 Bottom Tab Bar -->
+    <nav class="tab-bar" role="tablist">
+      <button class="tab-btn" data-tab="watchlist" role="tab">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/></svg>
+        <span>自選股</span>
+      </button>
+      <button class="tab-btn active" data-tab="ranking" role="tab">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 20h18"/><rect x="5" y="10" width="3" height="7" rx="1"/><rect x="10.5" y="6" width="3" height="11" rx="1"/><rect x="16" y="3" width="3" height="14" rx="1"/></svg>
+        <span>籌碼排行</span>
+      </button>
+      <button class="tab-btn" data-tab="strategy" role="tab">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M8 9h8M9.5 12h5M11 15h2"/></svg>
+        <span>策略選股</span>
+      </button>
+      <button class="tab-btn" data-tab="detail" role="tab">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12h4l2.5-6 4 12 2.5-6H21"/></svg>
+        <span>個股詳情</span>
+      </button>
+      <button class="tab-btn" data-tab="settings" role="tab">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+        <span>設定通知</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- 通用 Bottom Sheet 彈窗 -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div id="modal-sheet" class="modal-sheet">
+      <div class="sheet-handle"></div>
+      <div class="sheet-header">
+        <h3 id="modal-title">詳情</h3>
+        <button id="modal-close" class="icon-btn">✕</button>
+      </div>
+      <div id="modal-body" class="sheet-body"></div>
+    </div>
+  </div>
+
+  <!-- Toast 提示 -->
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/app/app.js"></script>
+</body>
+</html>

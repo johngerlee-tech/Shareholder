@@ -205,3 +205,24 @@ def test_postgres_strict_fk_and_bigint_columns():
     finally:
         db.close()
 
+
+def test_iphone_pwa_endpoints(client: TestClient):
+    # 手機瀏覽器開根網址自動導向 /app
+    browser_root = client.get("/", headers={"Accept": "text/html"}, follow_redirects=False)
+    assert browser_root.status_code in (302, 307)
+    assert browser_root.headers["location"] == "/app"
+
+    # PWA 主頁、Manifest、Service Worker 與 Apple PNG 圖示
+    page = client.get("/app")
+    assert page.status_code == 200
+    assert "apple-mobile-web-app-capable" in page.text
+    assert "籌碼大股東" in page.text
+
+    manifest = client.get("/app/manifest.webmanifest")
+    assert manifest.status_code == 200
+    assert manifest.json()["display"] == "standalone"
+
+    icon = client.get("/app/icons/apple-touch-icon.png")
+    assert icon.status_code == 200
+    assert icon.content.startswith(b"\x89PNG")
+

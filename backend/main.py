@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
+from pathlib import Path
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 
 from api.routes import router
 from config import get_settings
@@ -50,11 +53,23 @@ def create_app() -> FastAPI:
     )
     app.include_router(router, prefix=settings.api_prefix)
 
+    pwa_dir = Path(__file__).resolve().parent / "pwa"
+    if pwa_dir.exists():
+        @app.get("/app", include_in_schema=False)
+        def pwa_index():
+            return FileResponse(pwa_dir / "index.html")
+
+        app.mount("/app", StaticFiles(directory=str(pwa_dir), html=True), name="pwa")
+
     @app.get("/", tags=["System"])
-    def root():
+    def root(request: Request):
+        accept = request.headers.get("accept", "")
+        if "text/html" in accept and pwa_dir.exists():
+            return RedirectResponse(url="/app")
         return {
             "service": settings.app_name,
             "version": settings.app_version,
+            "pwa": "/app",
             "docs": "/docs",
             "health": f"{settings.api_prefix}/health",
         }
