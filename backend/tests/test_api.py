@@ -35,6 +35,8 @@ def client():
 
 
 def test_health_and_seed(client: TestClient):
+    head_resp = client.head("/api/v1/health")
+    assert head_resp.status_code == 200
     resp = client.get("/api/v1/health")
     assert resp.status_code == 200
     data = resp.json()
@@ -505,4 +507,35 @@ def test_phase3_fundamentals_revenue_earnings_dividends(client: TestClient):
     assert div.status_code == 200
     assert len(div.json()["points"]) >= 3
     assert len(div.json()["table"]) >= 3
+
+
+def test_realtime_batch_quotes_and_purge_demo_seed(client: TestClient):
+    from datetime import date
+    from database import SessionLocal
+    from models.entities import DailyPrice
+    from services.history_sync import purge_demo_seed_data
+
+    # 1. 驗證 TWSE MIS 批次即時報價端點（大盤 + 個股）
+    bq = client.get("/api/v1/quotes/batch?ids=2330,6218")
+    assert bq.status_code == 200
+    bdata = bq.json()
+    assert "is_market_open" in bdata
+    assert "quotes" in bdata
+
+    # 2. 驗證 K 線端點改走真實資料庫路線（不卡 Yahoo）
+    kl = client.get("/api/v1/stocks/2330/kline?interval=1d&limit=30")
+    assert kl.status_code == 200
+    assert kl.json()["source"] == "finmind_db"
+    assert len(kl.json()["bars"]) >= 20
+
+    # 3. 驗證假種子自動清理只移除 2026-12-18 以前模擬資料，保留之後的真實交易日
+    db = SessionLocal()
+    try:
+        res = purge_demo_seed_data(db, only_if_detected=True)
+        assert res["purged"] == 1
+        # 2026-12-18 模擬值已清掉，2026-12-21 真實資料仍保留
+        assert db.query(DailyPrice).filter_by(stock_id="2330", trade_date=date(2026, 12, 18)).first() is None
+        assert db.query(DailyPrice).filter_by(stock_id="2330", trade_date=date(2026, 12, 21)).first() is not None
+    finally:
+        db.close()
 

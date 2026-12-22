@@ -5,7 +5,7 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from config import get_settings
-from database import get_db
+from database import engine, get_db
 from models.entities import (
     AlertRule,
     BrokerBranchTrade,
@@ -52,6 +52,7 @@ from scrapers.twse_tpex_scraper import (
 )
 from seed_data import seed_sample_database
 from services.apns_service import apns_service
+from services.auto_sync import maybe_trigger_daily_catchup, warm_ranking_cache
 from services.cache import cache_service
 from services.chip_engine import (
     build_stock_summary,
@@ -70,7 +71,9 @@ from services.fundamentals_service import (
     fetch_earnings_series,
     fetch_revenue_series,
 )
+from services.history_sync import ensure_real_stock_history, purge_demo_seed_data
 from services.realtime_and_news import (
+    fetch_batch_realtime_quotes,
     fetch_intraday_data,
     fetch_media_news,
     fetch_multi_interval_kline,
@@ -79,9 +82,11 @@ from services.realtime_and_news import (
 router = APIRouter()
 
 
-@router.get("/health", response_model=HealthResponse, tags=["System"])
+@router.api_route("/health", methods=["GET", "HEAD"], response_model=HealthResponse, tags=["System"])
 def health_check(db: Session = Depends(get_db)):
     settings = get_settings()
+    if engine.dialect.name == "postgresql":
+        maybe_trigger_daily_catchup()
     latest_trade, latest_tdcc = get_latest_dates(db)
     return HealthResponse(
         status="ok",
@@ -91,6 +96,15 @@ def health_check(db: Session = Depends(get_db)):
         latest_tdcc_date=latest_tdcc,
         stock_count=db.query(Stock).count(),
     )
+
+
+@router.get("/quotes/batch", tags=["Realtime"])
+def get_batch_realtime_quotes(
+    ids: str = Query("", description="逗號分隔之股票代碼清單（最多 40 檔），同時回傳即時加權與櫃買指數"),
+    db: Session = Depends(get_db),
+):
+    id_list = [x.strip() for x in ids.split(",") if x.strip()]
+    return fetch_batch_realtime_quotes(db, id_list)
 
 
 @router.get("/market/overview", response_model=MarketOverviewDTO, tags=["Market"])
@@ -314,6 +328,7 @@ def get_stock_aligned_chart(
 ):
     if not db.query(Stock).filter_by(stock_id=stock_id).first():
         raise HTTPException(status_code=404, detail=f"找不到股票代號 {stock_id}")
+    ensure_real_stock_history(db, stock_id, min_days=40)
     return compute_aligned_chart(db, stock_id, major_threshold_lots, minor_threshold_lots, days=days)
 
 
@@ -627,8 +642,8 @@ def trigger_etl(
         return {"source": "qfiis", "updated": sync_twse_foreign_holdings(db)}
     if source == "warnings":
         return {"source": "warnings", "stats": sync_warnings_and_dispositions(db)}
-    # all_phase2: 一次執行全部官方進階籌碼（融資融券、當沖、借券、外資持股、注意/處置）
-    return {
+    # all_phase2: 一次執行全部官方進階籌碼（融資融券、當沖、借券、外資持股、注意/處置）並預熱排行快取
+    res = {
         "source": "all_phase2",
         "margin": sync_twse_margin_trading(db),
         "day_trade": sync_twse_day_trading(db),
@@ -636,3 +651,17 @@ def trigger_etl(
         "qfiis": sync_twse_foreign_holdings(db),
         "warnings": sync_warnings_and_dispositions(db),
     }
+    res["warmed_rankings"] = warm_ranking_cache()
+    return res
+
+
+@router.post("/etl/purge-seed", tags=["ETL"])
+def purge_seed_endpoint(
+    x_etl_token: str | None = Header(default=None, alias="X-ETL-Token"),
+    db: Session = Depends(get_db),
+):
+    settings = get_settings()
+    if settings.etl_secret and x_etl_token != settings.etl_secret:
+        raise HTTPException(status_code=401, detail="缺少或無效的 X-ETL-Token")
+    cache_service.clear()
+    return purge_demo_seed_data(db, only_if_detected=False)

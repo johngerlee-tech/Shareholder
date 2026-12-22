@@ -23,7 +23,7 @@ services:
           name: chip-shareholder-db
           property: connectionString
       - key: CHIP_AUTO_SEED_IF_EMPTY
-        value: "true"
+        value: "false"
       - key: CHIP_ENABLE_SCHEDULER
         value: "false"
       - key: CHIP_ETL_SECRET

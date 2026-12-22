@@ -587,6 +587,29 @@ html, body {
 }
 .news-card:active { background: var(--bg-elevated); }
 
+/* 盤中即時紅綠跳動微閃動畫 */
+@keyframes flashUp {
+  0% { background-color: rgba(239, 68, 68, 0.35); }
+  100% { background-color: transparent; }
+}
+@keyframes flashDown {
+  0% { background-color: rgba(34, 197, 94, 0.35); }
+  100% { background-color: transparent; }
+}
+.tick-up { animation: flashUp 0.7s ease-out; border-radius: 4px; }
+.tick-down { animation: flashDown 0.7s ease-out; border-radius: 4px; }
+
+.live-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #22c55e;
+  margin-right: 4px;
+  vertical-align: middle;
+  box-shadow: 0 0 6px #22c55e;
+}
+
 /* Loading 骨架提示 */
 .loading-box {
   text-align: center;

@@ -9,16 +9,28 @@ from fastapi.staticfiles import StaticFiles
 
 from api.routes import router
 from config import get_settings
-from database import SessionLocal, init_db
+from database import SessionLocal, engine, init_db
 from scrapers.scheduler import create_scheduler
 from seed_data import seed_sample_database
+from services.auto_sync import maybe_trigger_daily_catchup
+from services.history_sync import purge_demo_seed_data
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     settings = get_settings()
     init_db()
-    if settings.auto_seed_if_empty:
+    if engine.dialect.name == "postgresql":
+        # 雲端正式庫：自動清除任何殘留模擬假種子，並於背景檢查補更至今日最新真實資料
+        db = SessionLocal()
+        try:
+            res = purge_demo_seed_data(db, only_if_detected=True)
+            purged = bool(res.get("purged"))
+        finally:
+            db.close()
+        maybe_trigger_daily_catchup(include_tdcc=purged, force=purged)
+    elif settings.auto_seed_if_empty:
+        # 本機 SQLite 開發／測試環境仍自動植入樣本供離線驗證
         db = SessionLocal()
         try:
             seed_sample_database(db, force=False)
@@ -61,7 +73,7 @@ def create_app() -> FastAPI:
 
         app.mount("/app", StaticFiles(directory=str(pwa_dir), html=True), name="pwa")
 
-    @app.get("/", tags=["System"])
+    @app.api_route("/", methods=["GET", "HEAD"], tags=["System"])
     def root(request: Request):
         accept = request.headers.get("accept", "")
         if "text/html" in accept and pwa_dir.exists():
