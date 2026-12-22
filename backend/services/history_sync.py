@@ -22,7 +22,98 @@ logger = logging.getLogger(__name__)
 
 FINMIND_URL = "https://api.finmindtrade.com/api/v4/data"
 TWSE_STOCK_DAY_URL = "https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY"
+CNYES_HISTORY_URL = "https://ws.api.cnyes.com/ws/api/v1/charting/history"
 TAIPEI_TZ = timezone(timedelta(hours=8))
+
+# 記錄每檔個股上次完成真實歷史回補的 timestamp（只有成功補齊才冷卻 6 小時；失敗只冷卻 15 秒）
+_HISTORY_SYNCED_AT: dict[str, tuple[float, bool]] = {}
+_HISTORY_COOLDOWN_OK_SEC = 6 * 3600
+_HISTORY_COOLDOWN_FAIL_SEC = 15
+
+
+def fetch_cnyes_chart_bars(
+    stock_id: str,
+    resolution: str = "D",
+    span_seconds: int = 86400 * 550,
+    payload_override: dict | None = None,
+) -> list[dict]:
+    """
+    鉅亨網免費公開 Charting API（上市／上櫃皆使用 TWS:{stock_id}:STOCK）：
+    支援 resolution: '1' (1分鐘), '5' (5分鐘), 'D' (日線), 'W' (週線), 'M' (月線)。
+    注意：鉅亨網 API 參數 from 為較新時間、to 為較舊時間，且回傳陣列為降冪，需反轉為由舊到新。
+    """
+    now_ts = int(time.time())
+    if payload_override is not None:
+        raw = payload_override
+    else:
+        raw = {}
+        try:
+            with httpx.Client(timeout=10.0, headers=HTTP_HEADERS) as client:
+                r = client.get(
+                    CNYES_HISTORY_URL,
+                    params={
+                        "symbol": f"TWS:{stock_id}:STOCK",
+                        "resolution": resolution,
+                        "from": now_ts,
+                        "to": now_ts - span_seconds,
+                    },
+                )
+                if r.status_code == 200:
+                    raw = r.json()
+        except Exception as exc:
+            logger.debug("Cnyes %s fetch failed for %s: %s", resolution, stock_id, exc)
+
+    data = raw.get("data") or {}
+    if data.get("s") != "ok":
+        return []
+
+    ts_list = data.get("t") or []
+    opens = data.get("o") or []
+    highs = data.get("h") or []
+    lows = data.get("l") or []
+    closes = data.get("c") or []
+    vols = data.get("v") or []
+
+    is_intraday = resolution in ("1", "5")
+    items: list[tuple[int, dict]] = []
+    for i, ts in enumerate(ts_list):
+        c = closes[i] if i < len(closes) else None
+        if c is None or float(c) <= 0:
+            continue
+        o = float(opens[i]) if i < len(opens) and opens[i] is not None else float(c)
+        h = float(highs[i]) if i < len(highs) and highs[i] is not None else max(o, float(c))
+        l = float(lows[i]) if i < len(lows) and lows[i] is not None else min(o, float(c))
+        v = int(round(float(vols[i]))) if i < len(vols) and vols[i] is not None else 0
+        dt = datetime.fromtimestamp(int(ts), tz=TAIPEI_TZ)
+        items.append(
+            (
+                int(ts),
+                {
+                    "ts": int(ts),
+                    "date": dt.strftime("%Y-%m-%d"),
+                    "time": dt.strftime("%H:%M") if resolution == "1" else (dt.strftime("%m/%d %H:%M") if is_intraday else dt.strftime("%Y-%m-%d")),
+                    "open": round(o, 2),
+                    "max": round(h, 2),
+                    "high": round(h, 2),
+                    "min": round(l, 2),
+                    "low": round(l, 2),
+                    "close": round(float(c), 2),
+                    "volume": max(0, v),  # 鉅亨網台股成交量單位已為「張」
+                    "Trading_Volume": max(0, v) * 1000,
+                    "Trading_money": round(max(0, v) * 1000 * float(c), 2),
+                },
+            )
+        )
+
+    # 依時間戳記由舊到新排序並計算 spread
+    items.sort(key=lambda x: x[0])
+    out: list[dict] = []
+    prev_c = 0.0
+    for _ts, bar in items:
+        bar["spread"] = round(bar["close"] - prev_c, 2) if prev_c > 0 else 0.0
+        prev_c = bar["close"]
+        out.append(bar)
+    return out
 
 # FinMind TaiwanStockHoldingSharesPer 級距文字 -> TDCC 1~15 級距對照
 _FINMIND_TDCC_LEVEL_MAP: dict[str, int] = {
@@ -112,9 +203,7 @@ def fetch_twse_stock_day_fallback(
             )
     return bars
 
-# 記錄每檔個股上次完成真實歷史回補的 timestamp（避免重複打外部 API）
-_HISTORY_SYNCED_AT: dict[str, float] = {}
-_HISTORY_COOLDOWN_SEC = 6 * 3600
+# 暫存位置保留給向後相容參考（實際冷卻邏輯已移至上方 _HISTORY_SYNCED_AT）
 
 
 def _finmind_query(dataset: str, stock_id: str, start_date: str) -> list[dict]:
@@ -195,15 +284,19 @@ def ensure_real_stock_history(
     並永久寫入 PostgreSQL，之後查詢直接走資料庫 < 20ms！
     """
     now = time.time()
-    if not force and (now - _HISTORY_SYNCED_AT.get(stock_id, 0.0)) < _HISTORY_COOLDOWN_SEC:
-        return {"skipped": 1, "prices": 0, "inst": 0}
+    prev_entry = _HISTORY_SYNCED_AT.get(stock_id)
+    if not force and prev_entry:
+        prev_ts, prev_ok = prev_entry
+        cd = _HISTORY_COOLDOWN_OK_SEC if prev_ok else _HISTORY_COOLDOWN_FAIL_SEC
+        if (now - prev_ts) < cd:
+            return {"skipped": 1, "prices": 0, "inst": 0, "tdcc": 0}
 
     existing_count = db.query(DailyPrice).filter_by(stock_id=stock_id).count()
     need_tdcc = bool(get_settings().finmind_token) and (
         db.query(WeeklyTDCCChip.data_date).filter_by(stock_id=stock_id).distinct().count() < 8
     )
     if not force and existing_count >= min_days and not need_tdcc:
-        _HISTORY_SYNCED_AT[stock_id] = now
+        _HISTORY_SYNCED_AT[stock_id] = (now, True)
         return {"skipped": 1, "prices": 0, "inst": 0, "tdcc": 0}
 
     # 確保 Stock 主表存在
@@ -212,13 +305,21 @@ def ensure_real_stock_history(
         db.flush()
 
     today_tw = datetime.now(TAIPEI_TZ).date()
-    price_start = (today_tw - timedelta(days=450)).isoformat()
+    # 拉足 550 天（~360 交易日），確保顯示近 100 根日 K 時，最左邊第 1 根就有完整 60MA！
+    price_start = (today_tw - timedelta(days=550)).isoformat()
     inst_start = (today_tw - timedelta(days=120)).isoformat()
 
-    # 1. 真實歷史日 K（優先 FinMind；若暫時限流自動切換證交所官方 STOCK_DAY 歷史月表備援）
+    # 1. 真實歷史日 K 三重備援鏈（上市／上櫃全支援）：
+    #    (1) FinMind -> (2) 鉅亨網 Cnyes res=D (400根上市櫃通吃) -> (3) 證交所官方 STOCK_DAY (7個月)
     price_rows = _finmind_query("TaiwanStockPrice", stock_id, price_start)
-    if not price_rows:
-        price_rows = fetch_twse_stock_day_fallback(stock_id, months=4)
+    if len(price_rows) < min_days:
+        cnyes_rows = fetch_cnyes_chart_bars(stock_id, resolution="D", span_seconds=86400 * 600)
+        if len(cnyes_rows) > len(price_rows):
+            price_rows = cnyes_rows
+    if len(price_rows) < min_days:
+        twse_rows = fetch_twse_stock_day_fallback(stock_id, months=7)
+        if len(twse_rows) > len(price_rows):
+            price_rows = twse_rows
     existing_dates = {
         r[0] for r in db.query(DailyPrice.trade_date).filter_by(stock_id=stock_id).all()
     }
@@ -373,9 +474,11 @@ def ensure_real_stock_history(
     if added_prices or added_inst or all_chip_dates or added_tdcc:
         db.commit()
 
-    _HISTORY_SYNCED_AT[stock_id] = now
+    final_count = existing_count + added_prices
+    succeeded = final_count >= min_days
+    _HISTORY_SYNCED_AT[stock_id] = (now, succeeded)
     logger.info(
-        "Backfilled real history for %s: +%d prices, +%d inst, +%d tdcc",
-        stock_id, added_prices, added_inst, added_tdcc,
+        "Backfilled real history for %s (ok=%s, total=%d): +%d prices, +%d inst, +%d tdcc",
+        stock_id, succeeded, final_count, added_prices, added_inst, added_tdcc,
     )
     return {"skipped": 0, "prices": added_prices, "inst": added_inst, "tdcc": added_tdcc}

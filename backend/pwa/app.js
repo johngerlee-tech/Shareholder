@@ -943,7 +943,7 @@
         <div id="intraday-info" style="font-size:11px;margin-bottom:6px;min-height:18px" class="sub">手指點擊或左右滑動可查看分時十字價量</div>
         <div id="intraday-chart-box"></div>
         <div style="display:flex;justify-content:space-between;font-size:10px;margin-top:6px" class="sub mono">
-          <span>來源：${q.source === "twse_mis" ? "TWSE MIS 即時五檔 + Yahoo 1分走勢" : "盤後資料庫"}</span>
+          <span>來源：${q.source === "twse_mis_cnyes_1m" ? "TWSE MIS 五檔 ＋ 每分鐘分時走勢" : (q.source === "twse_mis" ? "TWSE MIS 即時五檔" : "盤後資料庫")}</span>
           <span>${esc(q.updated_time)}</span>
         </div>
       </div>
@@ -1745,18 +1745,32 @@
     };
   }
 
-  // ==================== 全域個股搜尋 ====================
+  // ==================== 全域個股搜尋（防抖 + AbortController + 序號防競態覆蓋） ====================
 
   async function openSearchModal() {
     openModal("搜尋台股標的", `
-      <input id="global-q" class="input" placeholder="輸入代號、名稱或產業（如 2330、台積電、6218）" style="margin-bottom:10px" />
+      <input id="global-q" class="input" placeholder="輸入代號、名稱或產業（如 2330、台積電、6191）" style="margin-bottom:10px" />
       <div id="global-q-list" style="display:grid;gap:6px"></div>
     `);
+    let searchSeq = 0;
+    let activeController = null;
+    let debounceTimer = null;
+
     const run = async (q) => {
+      const mySeq = ++searchSeq;
+      if (activeController) {
+        try { activeController.abort(); } catch {}
+      }
+      activeController = new AbortController();
       const box = $("#global-q-list");
+      if (!box) return;
       box.innerHTML = '<div class="sub" style="padding:12px;text-align:center">搜尋中...</div>';
       try {
-        const list = await apiFetch(`/stocks?q=${encodeURIComponent(q)}`);
+        const res = await fetch(`${API}/stocks?q=${encodeURIComponent(q)}`, { signal: activeController.signal });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const list = await res.json();
+        // 丟棄過期回應（杜絕慢回來的 "61" 覆蓋快回來的 "6191"！）
+        if (mySeq !== searchSeq || !$("#global-q-list")) return;
         const ids = list.map((x) => x.stock_id);
         box.innerHTML = list.map((s) => `
           <div class="card" style="display:flex;justify-content:space-between;align-items:center;padding:10px;cursor:pointer" data-pick-sid="${s.stock_id}">
@@ -1767,11 +1781,21 @@
         box.querySelectorAll("[data-pick-sid]").forEach((el) => {
           el.onclick = () => { closeModal(); openStock(el.dataset.pickSid, "kline", ids); };
         });
-      } catch {
-        box.innerHTML = '<div class="sub" style="text-align:center;padding:16px">搜尋失敗，請稍後再試</div>';
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+        if (mySeq === searchSeq && $("#global-q-list")) {
+          box.innerHTML = '<div class="sub" style="text-align:center;padding:16px">搜尋失敗，請稍後再試</div>';
+        }
       }
     };
-    $("#global-q").oninput = (e) => run(e.target.value.trim());
+
+    const inp = $("#global-q");
+    inp.oninput = (e) => {
+      const val = e.target.value.trim();
+      clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => run(val), 220);
+    };
+    inp.focus();
     run("");
   }
 

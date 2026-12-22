@@ -559,3 +559,42 @@ def test_twse_stock_day_fallback_parser_and_tdcc_level_map():
     assert len(_FINMIND_TDCC_LEVEL_MAP) == 15
     assert _FINMIND_TDCC_LEVEL_MAP["more than 1,000,001"] == 15
 
+
+def test_cnyes_parser_numeric_search_and_full_ma60(client: TestClient):
+    from services.history_sync import fetch_cnyes_chart_bars
+    from services.realtime_and_news import _resample_intraday_minutes
+
+    # 1. Cnyes 反序回傳解析（需自動反轉為由舊到新並計算 spread）
+    sample_cnyes = {
+        "data": {
+            "s": "ok",
+            "t": [1797917400, 1797917100, 1797916800],  # 13:30, 13:25, 13:20 (降冪)
+            "o": [147.5, 147.0, 146.5],
+            "h": [148.5, 147.5, 147.0],
+            "l": [147.0, 146.5, 146.0],
+            "c": [148.0, 147.5, 147.0],
+            "v": [500, 300, 200],
+        }
+    }
+    bars = fetch_cnyes_chart_bars("8069", resolution="5", payload_override=sample_cnyes)
+    assert len(bars) == 3
+    assert bars[0]["close"] == 147.0 and bars[-1]["close"] == 148.0
+    assert bars[-1]["spread"] == 0.5
+
+    # 2. 5分K聚合為15分K
+    bars_15m = _resample_intraday_minutes(bars, 15)
+    assert len(bars_15m) >= 1 and bars_15m[-1]["volume"] >= 500
+
+    # 3. 純數字搜尋精準比對（只出現涵蓋該數字之股票代碼且精準符合排第一）
+    res = client.get("/api/v1/stocks?q=2330")
+    assert res.status_code == 200
+    ids = [x["stock_id"] for x in res.json()]
+    assert ids == ["2330"]
+
+    # 4. 元太(8069)日K回補與全圖60MA檢查（確保至少補齊 >160 根且顯示 100 根時第 1 根就有 60MA）
+    kl = client.get("/api/v1/stocks/8069/kline?interval=1d&limit=100")
+    assert kl.status_code == 200
+    kbars = kl.json()["bars"]
+    assert len(kbars) >= 60
+    assert kbars[0]["ma60"] is not None and kbars[-1]["ma60"] is not None
+

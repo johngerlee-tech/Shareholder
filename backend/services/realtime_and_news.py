@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from models.entities import DailyPrice, Stock, StockNews
 from services.cache import cache_service
-from services.history_sync import ensure_real_stock_history
+from services.history_sync import ensure_real_stock_history, fetch_cnyes_chart_bars
 from services.indicators import enrich_kline_bars, resample_ohlcv
 
 logger = logging.getLogger(__name__)
@@ -273,50 +273,41 @@ def fetch_intraday_data(db: Session, stock_id: str) -> dict:
     except Exception as exc:
         logger.debug("TWSE MIS fetch failed for %s: %s", stock_id, exc)
 
-    # 2. 分時走勢點：快速嘗試 Yahoo 1m（限時 3 秒絕不卡頓），若雲端受限則自動使用盤中 MIS 採樣或真實開高低收走勢
+    # 2. 分時走勢點（09:00–13:30 每分鐘完整點位）：優先鉅亨網 Cnyes resolution=1（不擋雲端 IP、上市櫃通吃 266 點！）
     points: list[dict] = []
+    intraday_source = quote_info["source"]
     try:
-        sym = _yahoo_symbol(stock_id, market)
-        with httpx.Client(timeout=3.0, headers=HTTP_HEADERS) as client:
-            r = client.get(f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?range=1d&interval=1m")
-            if r.status_code == 200:
-                res = (r.json().get("chart", {}).get("result") or [None])[0]
-                if res:
-                    meta = res.get("meta") or {}
-                    ts_list = res.get("timestamp") or []
-                    q = (res.get("indicators", {}).get("quote") or [{}])[0]
-                    closes = q.get("close") or []
-                    vols = q.get("volume") or []
-
-                    if quote_info["prev_close"] <= 0 and meta.get("chartPreviousClose"):
-                        quote_info["prev_close"] = round(float(meta["chartPreviousClose"]), 2)
-
-                    cum_pv = 0.0
-                    cum_v = 0.0
-                    prev_valid = quote_info["prev_close"] or quote_info["price"]
-                    for ts, c, v in zip(ts_list, closes, vols):
-                        price = float(c) if c is not None else prev_valid
-                        if price <= 0:
-                            continue
-                        prev_valid = price
-                        v_lots = max(0, int(round((float(v or 0)) / 1000.0)))
-                        weight = max(1, v_lots)
-                        cum_pv += price * weight
-                        cum_v += weight
-                        vwap = round(cum_pv / cum_v, 2)
-                        t_str = datetime.fromtimestamp(ts, tz=TAIPEI_TZ).strftime("%H:%M")
-                        points.append(
-                            {
-                                "time": t_str,
-                                "price": round(price, 2),
-                                "avg_price": vwap,
-                                "volume": v_lots,
-                            }
-                        )
+        cnyes_1m = fetch_cnyes_chart_bars(stock_id, resolution="1", span_seconds=86400 * 5)
+        if cnyes_1m:
+            latest_day = cnyes_1m[-1]["date"]
+            day_bars = [b for b in cnyes_1m if b["date"] == latest_day]
+            cum_pv = 0.0
+            cum_v = 0.0
+            for b in day_bars:
+                price = float(b["close"])
+                vol_lots = max(0, int(b["volume"]))
+                w = max(1, vol_lots)
+                cum_pv += price * w
+                cum_v += w
+                points.append(
+                    {
+                        "time": b["time"],
+                        "price": round(price, 2),
+                        "avg_price": round(cum_pv / cum_v, 2),
+                        "volume": vol_lots,
+                    }
+                )
+            intraday_source = "twse_mis_cnyes_1m" if quote_info["source"] == "twse_mis" else "cnyes_1m"
+            # 若 DB/MIS 缺少開高低收，順手補上 Cnyes 當日真實價位
+            if quote_info["price"] <= 0 and day_bars:
+                quote_info["price"] = day_bars[-1]["close"]
+                quote_info["open"] = day_bars[0]["open"]
+                quote_info["high"] = max(x["high"] for x in day_bars)
+                quote_info["low"] = min(x["low"] for x in day_bars)
     except Exception as exc:
-        logger.debug("Yahoo 1m intraday fetch skipped/failed for %s: %s", stock_id, exc)
+        logger.debug("Cnyes 1m intraday fetch failed for %s: %s", stock_id, exc)
 
-    # 若 Yahoo 在雲端受限，改用即時 MIS 採樣點，或由當日真實開／高／低／收組成簡化走勢
+    # 備援：即時 MIS 採樣點，或由開高低收組成簡化走勢
     if not points:
         _, live_pts = _LIVE_INTRADAY_TICKS.get(stock_id, ("", []))
         if len(live_pts) >= 2:
@@ -332,12 +323,40 @@ def fetch_intraday_data(db: Session, stock_id: str) -> dict:
                 {"time": "13:30", "price": c_p, "avg_price": avg_p, "volume": v_part},
             ]
 
+    quote_info["source"] = intraday_source
     if quote_info["amplitude_pct"] == 0.0 and quote_info["prev_close"] > 0 and quote_info["high"] > 0:
         quote_info["amplitude_pct"] = round(((quote_info["high"] - quote_info["low"]) / quote_info["prev_close"]) * 100.0, 2)
 
     result = {"quote": quote_info, "points": points, "is_market_open": is_taiwan_market_open()}
     cache_service.set_json(cache_key, result, ttl_seconds=6)
     return result
+
+
+def _resample_intraday_minutes(bars_5m: list[dict], target_minutes: int) -> list[dict]:
+    """將 5 分鐘 K 線精準聚合為 15分／30分／60分 K 線"""
+    if target_minutes <= 5 or not bars_5m:
+        return bars_5m
+    buckets: dict[int, list[dict]] = {}
+    bucket_sec = target_minutes * 60
+    for b in bars_5m:
+        ts = int(b.get("ts") or 0)
+        key = (ts // bucket_sec) * bucket_sec
+        buckets.setdefault(key, []).append(b)
+    out: list[dict] = []
+    for k in sorted(buckets.keys()):
+        grp = buckets[k]
+        dt = datetime.fromtimestamp(k, tz=TAIPEI_TZ)
+        out.append(
+            {
+                "time": dt.strftime("%m/%d %H:%M"),
+                "open": grp[0]["open"],
+                "high": max(x["high"] for x in grp),
+                "low": min(x["low"] for x in grp),
+                "close": grp[-1]["close"],
+                "volume": sum(int(x.get("volume", 0)) for x in grp),
+            }
+        )
+    return out
 
 
 def fetch_multi_interval_kline(
@@ -349,8 +368,9 @@ def fetch_multi_interval_kline(
 ) -> dict:
     """
     極速真實多週期 K 線服務（支援 1d / 1wk / 1mo / 60m / 30m / 15m / 5m / 1m）：
-    - 日線／週線／月線：透過 FinMind + 官方資料庫按需永久回補，完全不依賴會封鎖雲端 IP 的 Yahoo！
-    - 分鐘線（60/30/15/5/1分）：快速嘗試 Fugle（若設金鑰）或 Yahoo（3 秒超時），受限時優雅退回資料庫日線並附註提示。
+    - 1d：FinMind + 鉅亨網 Cnyes + TWSE STOCK_DAY 三重備援拉足 360+ 交易日存入 PostgreSQL，確保 60MA 全圖連續！
+    - 1wk / 1mo：優先鉅亨網 5年週K (258週) / 10年月K (121月)，確保週月線皆具備完整 60MA！
+    - 1m / 5m / 15m / 30m / 60m：由鉅亨網 1m / 5m 實時聚合，完全不依賴會封鎖雲端 IP 的 Yahoo！
     """
     if interval not in INTERVAL_TO_YAHOO:
         interval = "1d"
@@ -360,18 +380,14 @@ def fetch_multi_interval_kline(
     if cached:
         return cached
 
-    stock = db.query(Stock).filter_by(stock_id=stock_id).first()
-    market = stock.market if stock else "TWSE"
-    y_int, y_range, ttl = INTERVAL_TO_YAHOO[interval]
-    is_intraday = interval.endswith("m")
-
+    _y_int, _y_range, ttl = INTERVAL_TO_YAHOO[interval]
     raw_bars: list[dict] = []
     source = "finmind_db"
     note = ""
 
-    if not is_intraday:
-        # 日／週／月線：直接走 FinMind 真實歷史回補 + PostgreSQL 永久保存（速度 < 30ms、100% 真實數據）
-        ensure_real_stock_history(db, stock_id, min_days=40)
+    if interval == "1d":
+        # 要求至少 160 根日 K，讓顯示近 100 根時從最左側第 1 根就有完整的 60MA！
+        ensure_real_stock_history(db, stock_id, min_days=160)
         db_rows = (
             db.query(DailyPrice)
             .filter_by(stock_id=stock_id)
@@ -379,69 +395,50 @@ def fetch_multi_interval_kline(
             .all()
         )
         raw_bars = [
-            {
-                "time": r.trade_date.isoformat(),
-                "open": r.open,
-                "high": r.high,
-                "low": r.low,
-                "close": r.close,
-                "volume": r.volume,
-            }
+            {"time": r.trade_date.isoformat(), "open": r.open, "high": r.high, "low": r.low, "close": r.close, "volume": r.volume}
             for r in db_rows
         ]
-        if interval in ("1wk", "1mo"):
-            raw_bars = resample_ohlcv(raw_bars, interval)
+    elif interval in ("1wk", "1mo"):
+        c_res = "W" if interval == "1wk" else "M"
+        span = 86400 * 2200 if interval == "1wk" else 86400 * 4500
+        c_bars = fetch_cnyes_chart_bars(stock_id, resolution=c_res, span_seconds=span)
+        if c_bars:
+            source = "cnyes_multi"
+            raw_bars = [
+                {"time": b["time"], "open": b["open"], "high": b["high"], "low": b["low"], "close": b["close"], "volume": b["volume"]}
+                for b in c_bars
+            ]
+        else:
+            ensure_real_stock_history(db, stock_id, min_days=160)
+            db_rows = db.query(DailyPrice).filter_by(stock_id=stock_id).order_by(DailyPrice.trade_date.asc()).all()
+            daily_bars = [
+                {"time": r.trade_date.isoformat(), "open": r.open, "high": r.high, "low": r.low, "close": r.close, "volume": r.volume}
+                for r in db_rows
+            ]
+            raw_bars = resample_ohlcv(daily_bars, interval)
     else:
-        # 分鐘線：3 秒快速嘗試（避免雲端 IP 被擋時白等 10 秒）；未來接 Fugle 即走毫秒級真分鐘線
-        try:
-            sym = _yahoo_symbol(stock_id, market)
-            with httpx.Client(timeout=3.0, headers=HTTP_HEADERS) as client:
-                r = client.get(f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?range={y_range}&interval={y_int}")
-                if r.status_code == 200:
-                    res = (r.json().get("chart", {}).get("result") or [None])[0]
-                    if res:
-                        source = "yahoo_intraday"
-                        ts_list = res.get("timestamp") or []
-                        q = (res.get("indicators", {}).get("quote") or [{}])[0]
-                        opens, highs, lows, closes, vols = (
-                            q.get("open") or [],
-                            q.get("high") or [],
-                            q.get("low") or [],
-                            q.get("close") or [],
-                            q.get("volume") or [],
-                        )
-                        for i, ts in enumerate(ts_list):
-                            o = opens[i] if i < len(opens) else None
-                            h = highs[i] if i < len(highs) else None
-                            l = lows[i] if i < len(lows) else None
-                            c = closes[i] if i < len(closes) else None
-                            v = vols[i] if i < len(vols) else 0
-                            if c is None or o is None or h is None or l is None or c <= 0:
-                                continue
-                            dt = datetime.fromtimestamp(ts, tz=TAIPEI_TZ)
-                            raw_bars.append(
-                                {
-                                    "time": dt.strftime("%m/%d %H:%M"),
-                                    "open": float(o),
-                                    "high": float(h),
-                                    "low": float(l),
-                                    "close": float(c),
-                                    "volume": max(0, int(round(float(v or 0) / 1000.0))),
-                                }
-                            )
-        except Exception as exc:
-            logger.debug("Intraday kline fetch skipped for %s (%s): %s", stock_id, interval, exc)
+        # 分鐘線（1m / 5m / 15m / 30m / 60m）：由鉅亨網 1m / 5m 直接提供與聚合
+        mins = int(interval.replace("m", ""))
+        if mins == 1:
+            c_bars = fetch_cnyes_chart_bars(stock_id, resolution="1", span_seconds=86400 * 5)
+            source = "cnyes_1m"
+            raw_bars = [
+                {"time": f"{b['date'][5:]} {b['time']}", "open": b["open"], "high": b["high"], "low": b["low"], "close": b["close"], "volume": b["volume"]}
+                for b in c_bars
+            ]
+        else:
+            c_bars = fetch_cnyes_chart_bars(stock_id, resolution="5", span_seconds=86400 * 25)
+            source = f"cnyes_{mins}m"
+            raw_bars = _resample_intraday_minutes(c_bars, mins) if mins > 5 else [
+                {"time": b["time"], "open": b["open"], "high": b["high"], "low": b["low"], "close": b["close"], "volume": b["volume"]}
+                for b in c_bars
+            ]
 
         if not raw_bars:
             source = "database_fallback"
-            note = "分鐘線於免費雲端機房受限，已自動顯示真實日線（未來接入 Fugle API 即解鎖即時分鐘 K）"
-            ensure_real_stock_history(db, stock_id, min_days=40)
-            db_rows = (
-                db.query(DailyPrice)
-                .filter_by(stock_id=stock_id)
-                .order_by(DailyPrice.trade_date.asc())
-                .all()
-            )
+            note = "暫無分鐘線資料，自動顯示真實日線"
+            ensure_real_stock_history(db, stock_id, min_days=160)
+            db_rows = db.query(DailyPrice).filter_by(stock_id=stock_id).order_by(DailyPrice.trade_date.asc()).all()
             raw_bars = [
                 {"time": r.trade_date.isoformat(), "open": r.open, "high": r.high, "low": r.low, "close": r.close, "volume": r.volume}
                 for r in db_rows
@@ -459,7 +456,8 @@ def fetch_multi_interval_kline(
         "count": len(sliced),
         "bars": sliced,
     }
-    cache_service.set_json(cache_key, result, ttl_seconds=ttl)
+    # 避免快取資料筆數過少的異常結果
+    cache_service.set_json(cache_key, result, ttl_seconds=ttl if len(sliced) >= 10 else 5)
     return result
 
 

@@ -188,16 +188,34 @@ def search_stocks(
     if ids:
         id_list = [x.strip() for x in ids.split(",") if x.strip()]
         query = query.filter(Stock.stock_id.in_(id_list))
+        stocks = query.order_by(Stock.stock_id.asc()).limit(100).all()
     else:
         if market != "ALL":
             query = query.filter(Stock.market == market)
-        if q.strip():
-            like = f"%{q.strip()}%"
-            query = query.filter(
-                or_(Stock.stock_id.ilike(like), Stock.name.ilike(like), Stock.industry.ilike(like))
+        q_clean = q.strip()
+        if q_clean:
+            like = f"%{q_clean}%"
+            if q_clean.isdigit():
+                # 純數字搜尋只比對股票代碼，避免誤中文字描述
+                query = query.filter(Stock.stock_id.ilike(like))
+            else:
+                query = query.filter(
+                    or_(Stock.stock_id.ilike(like), Stock.name.ilike(like), Stock.industry.ilike(like))
+                )
+        stocks = query.order_by(Stock.stock_id.asc()).limit(100).all()
+        if q_clean:
+            q_up = q_clean.upper()
+            # 精準排序：完全符合代碼 > 代碼前綴符合 > 名稱完全符合 > 其他包含
+            stocks.sort(
+                key=lambda s: (
+                    0 if s.stock_id.upper() == q_up else (
+                        1 if s.stock_id.upper().startswith(q_up) else (
+                            2 if s.name == q_clean else 3
+                        )
+                    ),
+                    s.stock_id,
+                )
             )
-
-    stocks = query.order_by(Stock.stock_id.asc()).limit(100).all()
     return [
         build_stock_summary(
             db,
