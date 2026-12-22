@@ -539,3 +539,23 @@ def test_realtime_batch_quotes_and_purge_demo_seed(client: TestClient):
     finally:
         db.close()
 
+
+def test_twse_stock_day_fallback_parser_and_tdcc_level_map():
+    from services.history_sync import _FINMIND_TDCC_LEVEL_MAP, fetch_twse_stock_day_fallback
+
+    sample_payloads = [
+        {
+            "stat": "OK",
+            "data": [
+                ["115/12/21", "28,841,692", "62,875,317,915", "2,160.00", "2,200.00", "2,145.00", "2,195.00", "+70.00", "84,807", ""],
+                ["115/12/22", "23,705,444", "51,144,747,147", "2,165.00", "2,180.00", "2,135.00", "2,145.00", "-50.00", "82,779", ""],
+            ],
+        }
+    ]
+    bars = fetch_twse_stock_day_fallback("2330", payloads_override=sample_payloads)
+    assert len(bars) == 2
+    assert bars[0]["date"] == "2026-12-21" and bars[0]["close"] == 2195.0
+    assert bars[1]["date"] == "2026-12-22" and bars[1]["close"] == 2145.0 and bars[1]["spread"] == -50.0
+    assert len(_FINMIND_TDCC_LEVEL_MAP) == 15
+    assert _FINMIND_TDCC_LEVEL_MAP["more than 1,000,001"] == 15
+

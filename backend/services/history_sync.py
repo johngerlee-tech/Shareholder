@@ -16,12 +16,101 @@ from models.entities import (
     StockNews,
     WeeklyTDCCChip,
 )
-from scrapers.twse_tpex_scraper import HTTP_HEADERS
+from scrapers.twse_tpex_scraper import HTTP_HEADERS, _parse_tw_date, _to_float, _to_int
 
 logger = logging.getLogger(__name__)
 
 FINMIND_URL = "https://api.finmindtrade.com/api/v4/data"
+TWSE_STOCK_DAY_URL = "https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY"
 TAIPEI_TZ = timezone(timedelta(hours=8))
+
+# FinMind TaiwanStockHoldingSharesPer 級距文字 -> TDCC 1~15 級距對照
+_FINMIND_TDCC_LEVEL_MAP: dict[str, int] = {
+    "1-999": 1,
+    "1,000-5,000": 2,
+    "5,001-10,000": 3,
+    "10,001-15,000": 4,
+    "15,001-20,000": 5,
+    "20,001-30,000": 6,
+    "30,001-40,000": 7,
+    "40,001-50,000": 8,
+    "50,001-100,000": 9,
+    "100,001-200,000": 10,
+    "200,001-400,000": 11,
+    "400,001-600,000": 12,
+    "600,001-800,000": 13,
+    "800,001-1,000,000": 14,
+    "more than 1,000,001": 15,
+}
+
+
+def fetch_twse_stock_day_fallback(
+    stock_id: str,
+    months: int = 4,
+    payloads_override: list[dict] | None = None,
+) -> list[dict]:
+    """
+    證交所官方 STOCK_DAY 歷史月表備援（完全免費、免環境變數、免金鑰）：
+    當 FinMind 暫時限流或無回應時，自動抓取近 months 個月真實日 K 線。
+    """
+    today_tw = datetime.now(TAIPEI_TZ).date()
+    raw_payloads: list[dict] = []
+
+    if payloads_override is not None:
+        raw_payloads = payloads_override
+    else:
+        y, m = today_tw.year, today_tw.month
+        month_dates: list[str] = []
+        for _ in range(max(1, months)):
+            month_dates.append(f"{y}{m:02d}01")
+            m -= 1
+            if m == 0:
+                m = 12
+                y -= 1
+        month_dates.reverse()
+
+        try:
+            with httpx.Client(timeout=10.0, headers=HTTP_HEADERS) as client:
+                for d_str in month_dates:
+                    r = client.get(
+                        TWSE_STOCK_DAY_URL,
+                        params={"response": "json", "date": d_str, "stockNo": stock_id},
+                    )
+                    if r.status_code == 200:
+                        body = r.json()
+                        if body.get("stat") == "OK":
+                            raw_payloads.append(body)
+        except Exception as exc:
+            logger.debug("TWSE STOCK_DAY fallback error for %s: %s", stock_id, exc)
+
+    bars: list[dict] = []
+    for body in raw_payloads:
+        for row in body.get("data") or []:
+            if len(row) < 8:
+                continue
+            td = _parse_tw_date(row[0])
+            close_p = _to_float(row[6])
+            if close_p <= 0:
+                continue
+            open_p = _to_float(row[3], close_p)
+            high_p = _to_float(row[4], close_p)
+            low_p = _to_float(row[5], close_p)
+            spread = _to_float(row[7], 0.0)
+            vol_shares = _to_int(row[1])
+            turnover_ntd = _to_float(row[2])
+            bars.append(
+                {
+                    "date": td.isoformat(),
+                    "open": open_p,
+                    "max": high_p,
+                    "min": low_p,
+                    "close": close_p,
+                    "spread": spread,
+                    "Trading_Volume": vol_shares,
+                    "Trading_money": turnover_ntd,
+                }
+            )
+    return bars
 
 # 記錄每檔個股上次完成真實歷史回補的 timestamp（避免重複打外部 API）
 _HISTORY_SYNCED_AT: dict[str, float] = {}
@@ -110,9 +199,12 @@ def ensure_real_stock_history(
         return {"skipped": 1, "prices": 0, "inst": 0}
 
     existing_count = db.query(DailyPrice).filter_by(stock_id=stock_id).count()
-    if not force and existing_count >= min_days:
+    need_tdcc = bool(get_settings().finmind_token) and (
+        db.query(WeeklyTDCCChip.data_date).filter_by(stock_id=stock_id).distinct().count() < 8
+    )
+    if not force and existing_count >= min_days and not need_tdcc:
         _HISTORY_SYNCED_AT[stock_id] = now
-        return {"skipped": 1, "prices": 0, "inst": 0}
+        return {"skipped": 1, "prices": 0, "inst": 0, "tdcc": 0}
 
     # 確保 Stock 主表存在
     if not db.query(Stock).filter_by(stock_id=stock_id).first():
@@ -123,8 +215,10 @@ def ensure_real_stock_history(
     price_start = (today_tw - timedelta(days=450)).isoformat()
     inst_start = (today_tw - timedelta(days=120)).isoformat()
 
-    # 1. 真實歷史日 K
+    # 1. 真實歷史日 K（優先 FinMind；若暫時限流自動切換證交所官方 STOCK_DAY 歷史月表備援）
     price_rows = _finmind_query("TaiwanStockPrice", stock_id, price_start)
+    if not price_rows:
+        price_rows = fetch_twse_stock_day_fallback(stock_id, months=4)
     existing_dates = {
         r[0] for r in db.query(DailyPrice.trade_date).filter_by(stock_id=stock_id).all()
     }
@@ -235,9 +329,53 @@ def ensure_real_stock_history(
             )
             added_inst += 1
 
-    if added_prices or added_inst or all_chip_dates:
+    # 3. 若已設定 CHIP_FINMIND_TOKEN，順便補齊近 26 週真實 TDCC 1~15 級距集保歷史
+    added_tdcc = 0
+    if get_settings().finmind_token:
+        existing_tdcc_weeks = (
+            db.query(WeeklyTDCCChip.data_date)
+            .filter_by(stock_id=stock_id)
+            .distinct()
+            .count()
+        )
+        if existing_tdcc_weeks < 8:
+            tdcc_start = (today_tw - timedelta(days=190)).isoformat()
+            tdcc_rows = _finmind_query("TaiwanStockHoldingSharesPer", stock_id, tdcc_start)
+            existing_tdcc_keys = {
+                (r[0], r[1])
+                for r in db.query(WeeklyTDCCChip.data_date, WeeklyTDCCChip.level)
+                .filter_by(stock_id=stock_id)
+                .all()
+            }
+            for row in tdcc_rows:
+                lvl = _FINMIND_TDCC_LEVEL_MAP.get(str(row.get("HoldingSharesLevel") or "").strip())
+                if not lvl:
+                    continue
+                try:
+                    dd = date.fromisoformat(str(row["date"])[:10])
+                except Exception:
+                    continue
+                if (dd, lvl) in existing_tdcc_keys:
+                    continue
+                db.add(
+                    WeeklyTDCCChip(
+                        stock_id=stock_id,
+                        data_date=dd,
+                        level=lvl,
+                        holders=int(row.get("people") or 0),
+                        shares=int(row.get("unit") or 0),
+                        ratio_pct=round(float(row.get("percent") or 0.0), 2),
+                    )
+                )
+                existing_tdcc_keys.add((dd, lvl))
+                added_tdcc += 1
+
+    if added_prices or added_inst or all_chip_dates or added_tdcc:
         db.commit()
 
     _HISTORY_SYNCED_AT[stock_id] = now
-    logger.info("Backfilled real FinMind history for %s: +%d prices, +%d inst", stock_id, added_prices, added_inst)
-    return {"skipped": 0, "prices": added_prices, "inst": added_inst}
+    logger.info(
+        "Backfilled real history for %s: +%d prices, +%d inst, +%d tdcc",
+        stock_id, added_prices, added_inst, added_tdcc,
+    )
+    return {"skipped": 0, "prices": added_prices, "inst": added_inst, "tdcc": added_tdcc}

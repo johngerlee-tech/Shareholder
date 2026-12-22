@@ -164,7 +164,7 @@ def fetch_revenue_series(db: Session, stock_id: str, mode: str = "month") -> dic
         "points": chart_points,
         "table": table_rows,
     }
-    cache_service.set_json(cache_key, result, ttl_seconds=1800)
+    cache_service.set_json(cache_key, result, ttl_seconds=1800 if source == "finmind" else 60)
     return result
 
 
@@ -298,7 +298,7 @@ def fetch_earnings_series(db: Session, stock_id: str, mode: str = "quarter") -> 
         "points": points,
         "cross_year_table": cross_year_table,
     }
-    cache_service.set_json(cache_key, result, ttl_seconds=1800)
+    cache_service.set_json(cache_key, result, ttl_seconds=1800 if source == "finmind" else 60)
     return result
 
 
@@ -376,5 +376,5 @@ def fetch_dividend_series(db: Session, stock_id: str) -> dict:
         "table": list(reversed(points[-12:])),
         "schedule": list(reversed(schedule[-16:])),
     }
-    cache_service.set_json(cache_key, result, ttl_seconds=3600)
+    cache_service.set_json(cache_key, result, ttl_seconds=3600 if source == "finmind" else 60)
     return result
