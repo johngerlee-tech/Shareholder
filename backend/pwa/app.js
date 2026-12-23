@@ -85,7 +85,7 @@
   let lastMarketOpen = false;
   let tabRenderSeq = 0; // 全域分頁切換序號，徹底杜絕慢回應覆蓋新分頁
 
-  const PWA_VERSION = "v11";
+  const PWA_VERSION = "v12";
   const AUTH_TOKEN_KEY = "chip_auth_token_v1";
   const AUTH_USER_KEY = "chip_auth_user_v1";
   const DEFAULT_PERMS = {
@@ -776,9 +776,9 @@
           e.stopPropagation();
           const sid = b.dataset.swDel, sname = b.dataset.stockName;
           grp.stockIds = grp.stockIds.filter((x) => x !== sid);
-          saveJSON("chip_groups_v1", state.groups);
+          syncWatchlistToCloud();
           showToast(`已移出自選：${sname || sid}`);
-          renderWatchlist(mySeq);
+          renderView();
         };
       });
       main.querySelectorAll("[data-edit-thr]").forEach((b) => {
@@ -820,30 +820,241 @@
       };
       $("#btn-edit-group").onclick = () => {
         if (!grp) return;
-        openModal(`管理「${grp.name}」自選股`, `
-          <div style="display:grid;gap:8px">
-            ${grp.stockIds.map((sid, idx) => `
-              <div class="card" style="display:flex;justify-content:space-between;align-items:center;padding:8px 10px">
-                <strong class="mono">${sid} ${esc(stocksMap[sid]?.name || "")}</strong>
-                <div style="display:flex;gap:6px">
-                  <button class="btn-ghost" data-mv-up="${idx}" ${idx === 0 ? "disabled" : ""}>↑</button>
-                  <button class="btn-ghost" data-mv-dn="${idx}" ${idx === grp.stockIds.length - 1 ? "disabled" : ""}>↓</button>
-                  <button class="btn-danger" data-rm-sid="${sid}">移除</button>
-                </div>
+        let editTab = "stocks"; // "stocks" | "groups"
+        let confirmDelGroupId = null;
+
+        // 通用手機觸控／滑鼠拖曳排序引擎（透過 ☰ 手把上下拖曳即時換位，不關視窗不重載）
+        const bindDragSort = (listEl, itemsArr, onOrderChanged) => {
+          if (!listEl) return;
+          listEl.querySelectorAll(".drag-handle").forEach((handle) => {
+            handle.addEventListener("pointerdown", (e) => {
+              e.preventDefault();
+              const itemEl = handle.closest(".drag-item");
+              if (!itemEl) return;
+              const dragIdxStart = Number(itemEl.dataset.dragIdx);
+              if (Number.isNaN(dragIdxStart)) return;
+              let curIdx = dragIdxStart;
+              handle.setPointerCapture?.(e.pointerId);
+              itemEl.classList.add("dragging");
+
+              const onMove = (ev) => {
+                ev.preventDefault();
+                const rows = Array.from(listEl.querySelectorAll(".drag-item"));
+                for (let i = 0; i < rows.length; i++) {
+                  if (i === curIdx) continue;
+                  const rect = rows[i].getBoundingClientRect();
+                  const midY = rect.top + rect.height / 2;
+                  if ((i < curIdx && ev.clientY < midY) || (i > curIdx && ev.clientY > midY)) {
+                    const [moved] = itemsArr.splice(curIdx, 1);
+                    itemsArr.splice(i, 0, moved);
+                    // 即時重排 DOM 節點並更新索引
+                    if (i < curIdx) listEl.insertBefore(itemEl, rows[i]);
+                    else listEl.insertBefore(itemEl, rows[i].nextSibling);
+                    curIdx = i;
+                    Array.from(listEl.querySelectorAll(".drag-item")).forEach((el, idx2) => {
+                      el.dataset.dragIdx = String(idx2);
+                    });
+                    break;
+                  }
+                }
+              };
+
+              const onUp = () => {
+                itemEl.classList.remove("dragging");
+                window.removeEventListener("pointermove", onMove);
+                window.removeEventListener("pointerup", onUp);
+                window.removeEventListener("pointercancel", onUp);
+                if (curIdx !== dragIdxStart) {
+                  onOrderChanged();
+                }
+              };
+
+              window.addEventListener("pointermove", onMove, { passive: false });
+              window.addEventListener("pointerup", onUp);
+              window.addEventListener("pointercancel", onUp);
+            });
+          });
+        };
+
+        const renderEditModal = () => {
+          if (state.selectedGroupIdx >= state.groups.length) state.selectedGroupIdx = Math.max(0, state.groups.length - 1);
+          const curGrp = state.groups[state.selectedGroupIdx];
+          if (!curGrp) { closeModal(); return; }
+
+          const stocksTabHtml = `
+            <div class="card" style="padding:10px;margin-bottom:10px;background:var(--bg-elevated)">
+              <div style="display:flex;gap:6px;align-items:center">
+                <input id="edit-grp-name" class="input" style="padding:7px 10px;font-size:13px" value="${esc(curGrp.name)}" placeholder="清單名稱" />
+                <button id="btn-save-grp-name" class="btn-ghost" style="white-space:nowrap;padding:7px 10px">改名</button>
+                <button id="btn-del-cur-grp" class="btn-danger" style="white-space:nowrap;padding:7px 10px">${confirmDelGroupId === curGrp.id ? "確定刪除？" : "🗑 刪清單"}</button>
               </div>
-            `).join("") || '<div class="sub">無標的</div>'}
-          </div>
-        `);
-        const saveAndReopen = () => { syncWatchlistToCloud(); closeModal(); renderWatchlist(mySeq); };
-        $("#modal-body").querySelectorAll("[data-mv-up]").forEach((b) => {
-          b.onclick = () => { const i = Number(b.dataset.mvUp); [grp.stockIds[i - 1], grp.stockIds[i]] = [grp.stockIds[i], grp.stockIds[i - 1]]; saveAndReopen(); };
-        });
-        $("#modal-body").querySelectorAll("[data-mv-dn]").forEach((b) => {
-          b.onclick = () => { const i = Number(b.dataset.mvDn); [grp.stockIds[i + 1], grp.stockIds[i]] = [grp.stockIds[i], grp.stockIds[i + 1]]; saveAndReopen(); };
-        });
-        $("#modal-body").querySelectorAll("[data-rm-sid]").forEach((b) => {
-          b.onclick = () => { grp.stockIds = grp.stockIds.filter((x) => x !== b.dataset.rmSid); saveAndReopen(); };
-        });
+              <div class="sub" style="font-size:10px;margin-top:6px">💡 按住左側 <strong>☰</strong> 上下拖曳即可調整個股順位；移除後會停留在此畫面方便連續編輯</div>
+            </div>
+            <div id="edit-stocks-drag-list" class="drag-list">
+              ${curGrp.stockIds.map((sid, idx) => `
+                <div class="drag-item" data-drag-idx="${idx}">
+                  <div style="display:flex;align-items:center;gap:8px;min-width:0">
+                    <span class="drag-handle" title="按住上下拖曳調整順位">☰</span>
+                    <div style="min-width:0">
+                      <strong class="mono" style="font-size:13px">${sid} ${esc(stocksMap[sid]?.name || "")}</strong>
+                    </div>
+                  </div>
+                  <div style="display:flex;gap:5px;flex-shrink:0">
+                    <button class="btn-ghost" style="padding:5px 8px" data-mv-up="${idx}" ${idx === 0 ? "disabled" : ""}>↑</button>
+                    <button class="btn-ghost" style="padding:5px 8px" data-mv-dn="${idx}" ${idx === curGrp.stockIds.length - 1 ? "disabled" : ""}>↓</button>
+                    <button class="btn-danger" data-rm-sid="${sid}">移除</button>
+                  </div>
+                </div>
+              `).join("") || '<div class="sub" style="text-align:center;padding:20px">此清單目前無自選股</div>'}
+            </div>
+          `;
+
+          const groupsTabHtml = `
+            <div class="sub" style="font-size:11px;margin-bottom:8px">💡 按住左側 <strong>☰</strong> 上下拖曳可調整自選清單頁籤順位，或直接刪除不需要的既有清單</div>
+            <div id="edit-groups-drag-list" class="drag-list">
+              ${state.groups.map((g, idx) => `
+                <div class="drag-item" data-drag-idx="${idx}">
+                  <div style="display:flex;align-items:center;gap:8px;min-width:0">
+                    <span class="drag-handle" title="按住上下拖曳調整清單順位">☰</span>
+                    <div style="min-width:0">
+                      <div style="font-weight:700;font-size:13px">${esc(g.name)} <span class="sub mono" style="font-size:11px">(${g.stockIds.length}檔)</span></div>
+                      <div class="sub" style="font-size:10px">${esc(g.category || "自訂")}</div>
+                    </div>
+                  </div>
+                  <div style="display:flex;gap:5px;flex-shrink:0">
+                    <button class="btn-ghost" style="padding:5px 8px" data-gmv-up="${idx}" ${idx === 0 ? "disabled" : ""}>↑</button>
+                    <button class="btn-ghost" style="padding:5px 8px" data-gmv-dn="${idx}" ${idx === state.groups.length - 1 ? "disabled" : ""}>↓</button>
+                    <button class="btn-danger" data-del-gid="${g.id}" ${state.groups.length <= 1 ? "disabled style='opacity:.4'" : ""}>${confirmDelGroupId === g.id ? "確定刪？" : "刪除"}</button>
+                  </div>
+                </div>
+              `).join("")}
+            </div>
+          `;
+
+          openModal(`編輯清單：${curGrp.name}`, `
+            <div class="seg-bar" style="margin-bottom:10px">
+              <button class="seg-btn ${editTab === "stocks" ? "active" : ""}" data-ed-tab="stocks">個股順位／移除（${curGrp.stockIds.length}）</button>
+              <button class="seg-btn ${editTab === "groups" ? "active" : ""}" data-ed-tab="groups">全部清單管理（${state.groups.length}）</button>
+            </div>
+            ${editTab === "stocks" ? stocksTabHtml : groupsTabHtml}
+            <button id="btn-edit-done" class="btn-primary" style="margin-top:12px">✓ 完成編輯</button>
+          `);
+
+          const persistStay = (toastMsg = "") => {
+            syncWatchlistToCloud();
+            renderView(); // 靜默更新背景自選清單，不關 Modal、不整頁重載
+            renderEditModal(); // 停留在編輯視窗方便繼續操作
+            if (toastMsg) showToast(toastMsg);
+          };
+
+          const mb = $("#modal-body");
+          mb.querySelectorAll("[data-ed-tab]").forEach((b) => {
+            b.onclick = () => { editTab = b.dataset.edTab; confirmDelGroupId = null; renderEditModal(); };
+          });
+          $("#btn-edit-done").onclick = () => { closeModal(); };
+
+          if (editTab === "stocks") {
+            const btnSaveName = $("#btn-save-grp-name");
+            if (btnSaveName) {
+              btnSaveName.onclick = () => {
+                const nm = ($("#edit-grp-name")?.value || "").trim();
+                if (!nm) return;
+                curGrp.name = nm;
+                persistStay(`已將清單更名為「${nm}」`);
+              };
+            }
+            const btnDelCur = $("#btn-del-cur-grp");
+            if (btnDelCur) {
+              btnDelCur.onclick = () => {
+                if (state.groups.length <= 1) { showToast("至少須保留 1 組自選清單"); return; }
+                if (confirmDelGroupId !== curGrp.id) {
+                  confirmDelGroupId = curGrp.id;
+                  renderEditModal();
+                  showToast("再點一次「確定刪除？」即可刪除整組清單");
+                  return;
+                }
+                const delName = curGrp.name;
+                state.groups = state.groups.filter((g) => g.id !== curGrp.id);
+                state.selectedGroupIdx = Math.max(0, Math.min(state.selectedGroupIdx, state.groups.length - 1));
+                confirmDelGroupId = null;
+                syncWatchlistToCloud();
+                showToast(`已刪除清單「${delName}」`);
+                renderWatchlist(mySeq);
+                renderEditModal();
+              };
+            }
+            mb.querySelectorAll("[data-mv-up]").forEach((b) => {
+              b.onclick = () => { const i = Number(b.dataset.mvUp); [curGrp.stockIds[i - 1], curGrp.stockIds[i]] = [curGrp.stockIds[i], curGrp.stockIds[i - 1]]; persistStay(); };
+            });
+            mb.querySelectorAll("[data-mv-dn]").forEach((b) => {
+              b.onclick = () => { const i = Number(b.dataset.mvDn); [curGrp.stockIds[i + 1], curGrp.stockIds[i]] = [curGrp.stockIds[i], curGrp.stockIds[i + 1]]; persistStay(); };
+            });
+            mb.querySelectorAll("[data-rm-sid]").forEach((b) => {
+              b.onclick = () => {
+                const sid = b.dataset.rmSid;
+                curGrp.stockIds = curGrp.stockIds.filter((x) => x !== sid);
+                persistStay(`已移除 ${sid} ${stocksMap[sid]?.name || ""}`);
+              };
+            });
+            bindDragSort($("#edit-stocks-drag-list"), curGrp.stockIds, () => {
+              syncWatchlistToCloud();
+              renderView();
+              renderEditModal();
+              showToast("已更新個股順位");
+            });
+          } else {
+            mb.querySelectorAll("[data-gmv-up]").forEach((b) => {
+              b.onclick = () => {
+                const i = Number(b.dataset.gmvUp);
+                [state.groups[i - 1], state.groups[i]] = [state.groups[i], state.groups[i - 1]];
+                if (state.selectedGroupIdx === i) state.selectedGroupIdx = i - 1;
+                else if (state.selectedGroupIdx === i - 1) state.selectedGroupIdx = i;
+                persistStay();
+              };
+            });
+            mb.querySelectorAll("[data-gmv-dn]").forEach((b) => {
+              b.onclick = () => {
+                const i = Number(b.dataset.gmvDn);
+                [state.groups[i + 1], state.groups[i]] = [state.groups[i], state.groups[i + 1]];
+                if (state.selectedGroupIdx === i) state.selectedGroupIdx = i + 1;
+                else if (state.selectedGroupIdx === i + 1) state.selectedGroupIdx = i;
+                persistStay();
+              };
+            });
+            mb.querySelectorAll("[data-del-gid]").forEach((b) => {
+              b.onclick = () => {
+                if (state.groups.length <= 1) { showToast("至少須保留 1 組自選清單"); return; }
+                const gid = b.dataset.delGid;
+                const targetG = state.groups.find((g) => g.id === gid);
+                if (!targetG) return;
+                if (confirmDelGroupId !== gid) {
+                  confirmDelGroupId = gid;
+                  renderEditModal();
+                  showToast(`再點一次「確定刪？」確認刪除「${targetG.name}」`);
+                  return;
+                }
+                state.groups = state.groups.filter((g) => g.id !== gid);
+                state.selectedGroupIdx = Math.max(0, Math.min(state.selectedGroupIdx, state.groups.length - 1));
+                confirmDelGroupId = null;
+                syncWatchlistToCloud();
+                showToast(`已刪除清單「${targetG.name}」`);
+                renderWatchlist(mySeq);
+                renderEditModal();
+              };
+            });
+            const selectedId = state.groups[state.selectedGroupIdx]?.id;
+            bindDragSort($("#edit-groups-drag-list"), state.groups, () => {
+              const newIdx = state.groups.findIndex((g) => g.id === selectedId);
+              if (newIdx >= 0) state.selectedGroupIdx = newIdx;
+              syncWatchlistToCloud();
+              renderView();
+              renderEditModal();
+              showToast("已更新清單順位");
+            });
+          }
+        };
+
+        renderEditModal();
       };
       } catch (renderErr) {
         main.innerHTML = `<div class="loading-box">自選股畫面渲染異常：${esc(renderErr?.message || renderErr)}<br/><button class="btn-ghost" style="margin-top:10px" id="btn-wl-retry">重新載入自選股</button></div>`;

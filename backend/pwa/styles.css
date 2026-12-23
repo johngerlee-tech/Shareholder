@@ -741,6 +741,51 @@ html, body {
   cursor: default;
 }
 
+/* 編輯清單拖曳排序手把與狀態 */
+.drag-list {
+  display: grid;
+  gap: 8px;
+}
+.drag-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 10px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  transition: transform 0.14s ease, border-color 0.14s ease, background-color 0.14s ease;
+}
+.drag-item.dragging {
+  border-color: var(--gold);
+  background: rgba(245, 181, 46, 0.14);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45);
+  transform: scale(1.02);
+  position: relative;
+  z-index: 10;
+}
+.drag-handle {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  color: var(--text-sub);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  cursor: grab;
+  flex-shrink: 0;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.drag-handle:active {
+  cursor: grabbing;
+  color: var(--gold);
+}
+
 /* Loading 骨架提示 */
 .loading-box {
   text-align: center;
