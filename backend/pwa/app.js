@@ -85,7 +85,15 @@
   let lastMarketOpen = false;
   let tabRenderSeq = 0; // 全域分頁切換序號，徹底杜絕慢回應覆蓋新分頁
 
-  const PWA_VERSION = "v9";
+  const PWA_VERSION = "v10";
+  const AUTH_TOKEN_KEY = "chip_auth_token_v1";
+  const AUTH_USER_KEY = "chip_auth_user_v1";
+  const auth = {
+    token: loadJSON(AUTH_TOKEN_KEY, ""),
+    user: loadJSON(AUTH_USER_KEY, null),
+    googleEnabled: false,
+    googleClientId: ""
+  };
   const defaultPushConfig = () => ({
     telegram_bot_token: "",
     telegram_chat_id: "",
@@ -115,7 +123,7 @@
     activeStockId: "2330",
     navStockList: ["2330", "2317", "2454", "3017", "8069"], // 供 ◀ ▶ 單手切換上下檔
     detailSection: "kline",
-    isVIP: loadJSON("chip_vip", false),
+    isVIP: Boolean(auth.user?.is_vip),
     theme: loadJSON("chip_theme", "dark"),
     groups: normalizeGroups(loadJSON("chip_groups_v1", DEFAULT_GROUPS)),
     selectedGroupIdx: 0,
@@ -125,7 +133,7 @@
     majorChart: { fixedScale: false },
     brokerDaily: { days: 1 },
     brokerMF: { topN: 3 },
-    fundUI: { revMode: "month", earnMode: "quarter", earnMetric: "eps", divTab: "yield" },
+    fundUI: { revMode: "month", revYear: null, earnMode: "quarter", earnMetric: "eps", divTab: "yield" },
     ranking: {
       market: "ALL",
       category: "chips",
@@ -189,16 +197,155 @@
   }
 
   async function apiFetch(path, options = {}) {
+    const authHdr = auth.token ? { Authorization: `Bearer ${auth.token}` } : {};
     const res = await fetch(`${API}${path}`, {
-      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+      headers: { "Content-Type": "application/json", ...authHdr, ...(options.headers || {}) },
       ...options
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try { const j = await res.json(); if (j?.detail) msg = j.detail; } catch {}
+      throw new Error(msg);
+    }
     const data = await res.json();
     if (!options.method || options.method === "GET") {
       swrWrite(path, data);
     }
     return data;
+  }
+
+  function syncWatchlistToCloud() {
+    saveJSON("chip_groups_v1", state.groups);
+    if (!auth.token) return;
+    fetch(`${API}/auth/watchlist`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${auth.token}` },
+      body: JSON.stringify({ groups: state.groups })
+    }).catch(() => {});
+  }
+
+  function updateAuthUI() {
+    state.isVIP = Boolean(auth.user?.is_vip);
+    applyThemeAndVIP();
+    const btn = $("#btn-auth-account");
+    if (!btn) return;
+    if (auth.user) {
+      const ch = String(auth.user.display_name || auth.user.email || "U").slice(0, 1).toUpperCase();
+      btn.textContent = ch;
+      btn.style.color = "var(--gold)";
+      btn.style.fontWeight = "800";
+      btn.title = `${auth.user.display_name}（${auth.user.plan === "vip" ? "VIP" : "免費版"}）`;
+    } else {
+      btn.textContent = "👤";
+      btn.style.color = "";
+      btn.style.fontWeight = "";
+      btn.title = "會員登入／首次註冊";
+    }
+  }
+
+  function setAuthSession(token, user) {
+    auth.token = token || "";
+    auth.user = user || null;
+    saveJSON(AUTH_TOKEN_KEY, auth.token);
+    saveJSON(AUTH_USER_KEY, auth.user);
+    if (Array.isArray(user?.watchlist_groups) && user.watchlist_groups.length) {
+      state.groups = normalizeGroups(user.watchlist_groups);
+      saveJSON("chip_groups_v1", state.groups);
+    }
+    updateAuthUI();
+  }
+
+  function logoutUser() {
+    setAuthSession("", null);
+    showToast("已登出帳號");
+    switchTab(state.tab);
+  }
+
+  function openAuthModal(defaultMode = "login") {
+    let mode = defaultMode;
+    const draw = () => {
+      openModal(mode === "register" ? "首次註冊《籌碼追追追》" : "登入《籌碼追追追》", `
+        <div style="display:grid;gap:10px">
+          <div class="seg-bar">
+            <button class="seg-btn ${mode === "login" ? "active" : ""}" data-auth-m="login">會員登入</button>
+            <button class="seg-btn ${mode === "register" ? "active" : ""}" data-auth-m="register">第一次註冊</button>
+          </div>
+          <div style="background:rgba(245,181,46,0.1);border:1px solid rgba(245,181,46,0.3);border-radius:10px;padding:8px 10px;font-size:11px;line-height:1.45">
+            🎁 註冊後立即免費啟用：自選 2 組雲端同步、即時分時／K 線、15 項挖寶排行與基礎策略。<span class="sub">（VIP 商用功能待上架後開放）</span>
+          </div>
+          ${mode === "register" ? `<input id="auth-name" class="input" placeholder="顯示暱稱（選填）" />` : ""}
+          <input id="auth-email" class="input" type="email" autocomplete="email" placeholder="電子信箱（Email）" />
+          <input id="auth-pass" class="input" type="password" autocomplete="${mode === "register" ? "new-password" : "current-password"}" placeholder="密碼（至少 6 碼）" />
+          <div id="auth-err" class="up" style="font-size:12px;display:none"></div>
+          <button id="auth-submit" class="btn-primary">${mode === "register" ? "建立免費帳號並登入" : "登入帳號"}</button>
+
+          <div style="display:flex;align-items:center;gap:8px;margin:2px 0">
+            <div style="flex:1;height:1px;background:var(--border)"></div>
+            <span class="sub" style="font-size:11px">或使用第三方認證</span>
+            <div style="flex:1;height:1px;background:var(--border)"></div>
+          </div>
+
+          <div id="google-signin-slot" style="display:flex;justify-content:center;min-height:40px">
+            <button id="btn-google-fallback" class="btn-ghost" style="width:100%;padding:10px;font-weight:700">G 使用 Google 帳號登入</button>
+          </div>
+
+          <button id="btn-guest-continue" class="gold-link" style="padding:4px 0;font-size:12px;color:var(--text-sub)">先以免費訪客身分體驗</button>
+        </div>
+      `);
+
+      $("#modal-body").querySelectorAll("[data-auth-m]").forEach((b) => {
+        b.onclick = () => { mode = b.dataset.authM; draw(); };
+      });
+      $("#btn-guest-continue").onclick = () => {
+        sessionStorage.setItem("chip_guest_ok", "1");
+        closeModal();
+      };
+      $("#auth-submit").onclick = async () => {
+        const email = ($("#auth-email")?.value || "").trim();
+        const password = $("#auth-pass")?.value || "";
+        const display_name = ($("#auth-name")?.value || "").trim();
+        const errEl = $("#auth-err");
+        errEl.style.display = "none";
+        try {
+          const ep = mode === "register" ? "/auth/register" : "/auth/login";
+          const res = await apiFetch(ep, { method: "POST", body: JSON.stringify({ email, password, display_name }) });
+          setAuthSession(res.access_token, res.user);
+          closeModal();
+          showToast(`歡迎 ${res.user.display_name}！（免費版已啟用）`);
+          switchTab(state.tab);
+        } catch (err) {
+          errEl.textContent = err.message || "登入失敗";
+          errEl.style.display = "block";
+        }
+      };
+
+      // Google Identity Services 官方登入按鈕整合
+      const fbBtn = $("#btn-google-fallback");
+      if (auth.googleEnabled && auth.googleClientId && window.google?.accounts?.id) {
+        const slot = $("#google-signin-slot");
+        slot.innerHTML = "";
+        window.google.accounts.id.initialize({
+          client_id: auth.googleClientId,
+          callback: async (resp) => {
+            try {
+              const res = await apiFetch("/auth/google", { method: "POST", body: JSON.stringify({ id_token: resp.credential }) });
+              setAuthSession(res.access_token, res.user);
+              closeModal();
+              showToast(`Google 登入成功：${res.user.display_name}（免費版）`);
+              switchTab(state.tab);
+            } catch (err) {
+              showToast(`Google 登入失敗：${err.message}`);
+            }
+          }
+        });
+        window.google.accounts.id.renderButton(slot, { theme: "filled_black", size: "large", width: 300, text: "continue_with" });
+      } else if (fbBtn) {
+        fbBtn.onclick = () => {
+          showToast("請於 Render 環境變數填入 CHIP_GOOGLE_CLIENT_ID 即可啟用 Google 一鍵登入，目前可先用 Email 註冊！");
+        };
+      }
+    };
+    draw();
   }
 
   /**
@@ -361,7 +508,7 @@
       state.groups[idx].stockIds.push(sid);
       showToast(`已加入「${state.groups[idx].name}」：${name || sid}`);
     }
-    saveJSON("chip_groups_v1", state.groups);
+    syncWatchlistToCloud();
   }
 
   function openStock(sid, section = "kline", listContext = null) {
@@ -638,9 +785,9 @@
           if (!name) return;
           state.groups.push({ id: `g${Date.now()}`, name, category: $("#new-grp-cat").value, stockIds: [] });
           state.selectedGroupIdx = state.groups.length - 1;
-          saveJSON("chip_groups_v1", state.groups);
+          syncWatchlistToCloud();
           closeModal();
-          renderWatchlist();
+          renderWatchlist(mySeq);
         };
       };
       $("#btn-edit-group").onclick = () => {
@@ -659,7 +806,7 @@
             `).join("") || '<div class="sub">無標的</div>'}
           </div>
         `);
-        const saveAndReopen = () => { saveJSON("chip_groups_v1", state.groups); closeModal(); renderWatchlist(); };
+        const saveAndReopen = () => { syncWatchlistToCloud(); closeModal(); renderWatchlist(mySeq); };
         $("#modal-body").querySelectorAll("[data-mv-up]").forEach((b) => {
           b.onclick = () => { const i = Number(b.dataset.mvUp); [grp.stockIds[i - 1], grp.stockIds[i]] = [grp.stockIds[i], grp.stockIds[i - 1]]; saveAndReopen(); };
         });
@@ -1313,7 +1460,7 @@
     const minorOpts = [10, 20, 30, 40, 50, 100];
 
     const [aligned, chips] = await Promise.all([
-      apiFetch(`/stocks/${sid}/charts/aligned?major_threshold_lots=${thr.major}&minor_threshold_lots=${thr.minor}&days=90`),
+      apiFetch(`/stocks/${sid}/charts/aligned?major_threshold_lots=${thr.major}&minor_threshold_lots=${thr.minor}&days=180`),
       apiFetch(`/stocks/${sid}/chips?major_threshold_lots=${thr.major}&minor_threshold_lots=${thr.minor}`)
     ]);
 
@@ -1507,7 +1654,7 @@
 
   // ---- 4-6. 三大法人（外資／投信／自營商聯動十字標線） ----
   async function renderSubInstitutional(body, sid) {
-    const res = await apiFetch(`/stocks/${sid}/chips-series?days=80`);
+    const res = await apiFetch(`/stocks/${sid}/chips-series?days=120`);
     body.innerHTML = `
       <div class="card">
         <div id="inst-header" style="margin-bottom:8px;min-height:32px"></div>
@@ -1542,7 +1689,7 @@
 
   // ---- 4-7. 資券（融資／融券／券資比聯動十字標線） ----
   async function renderSubMargin(body, sid) {
-    const res = await apiFetch(`/stocks/${sid}/chips-series?days=80`);
+    const res = await apiFetch(`/stocks/${sid}/chips-series?days=120`);
     body.innerHTML = `
       <div class="card">
         <div id="margin-header" style="margin-bottom:8px;min-height:32px"></div>
@@ -1578,7 +1725,7 @@
 
   // ---- 4-7b. 當沖（張數／當沖率／當沖損益聯動十字標線） ----
   async function renderSubDayTrade(body, sid) {
-    const res = await apiFetch(`/stocks/${sid}/chips-series?days=80`);
+    const res = await apiFetch(`/stocks/${sid}/chips-series?days=120`);
     body.innerHTML = `
       <div class="card">
         <div id="dt-header" style="margin-bottom:8px;min-height:32px"></div>
@@ -1614,7 +1761,7 @@
 
   // ---- 4-7c. 借券（借券變動／借券賣出餘額聯動十字標線） ----
   async function renderSubSBL(body, sid) {
-    const res = await apiFetch(`/stocks/${sid}/chips-series?days=80`);
+    const res = await apiFetch(`/stocks/${sid}/chips-series?days=120`);
     body.innerHTML = `
       <div class="card">
         <div id="sbl-header" style="margin-bottom:8px;min-height:32px"></div>
@@ -1710,15 +1857,21 @@
     `;
   }
 
-  // ---- 4-8b. 營收（月／年雙軸圖 ＋ 月增／年增／累計年增表格） ----
+  // ---- 4-8b. 營收（近 36 月雙軸圖 ＋ 今年與前兩年年度明細切換） ----
   async function renderSubRevenue(body, sid) {
     const mode = state.fundUI.revMode;
     const res = await apiFetch(`/stocks/${sid}/fundamentals/revenue?mode=${mode}`);
     const fmtPct = (v) => (v == null ? "-" : `<span class="${colorCls(v)}">${fmtSigned(v, 1, "%")}</span>`);
+    const years = res.years?.length ? res.years : [res.latest_year];
+    if (!state.fundUI.revYear || !years.includes(state.fundUI.revYear)) {
+      state.fundUI.revYear = years[0];
+    }
+    const selYear = state.fundUI.revYear;
+    const activeRows = (res.tables_by_year && res.tables_by_year[String(selYear)]) || res.table || [];
 
     body.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
-        <span style="font-size:12px"><span class="up">■ 股價</span>　<span class="gold">■ ${mode === "year" ? "年營收(億)" : "月營收(億)"}</span></span>
+        <span style="font-size:12px"><span class="up">■ 股價</span>　<span class="gold">■ ${mode === "year" ? "年營收(億)" : "近36月營收(億)"}</span></span>
         <div class="seg-bar" style="width:110px">
           <button class="seg-btn ${mode === "month" ? "active" : ""}" data-rev-m="month">月</button>
           <button class="seg-btn ${mode === "year" ? "active" : ""}" data-rev-m="year">年</button>
@@ -1730,11 +1883,16 @@
       </div>
 
       <div class="card">
-        <div style="font-weight:700;margin-bottom:8px;text-align:center">${res.latest_year} 年度月營收明細</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+          <strong>${selYear} 年度月營收明細</strong>
+          <div style="display:flex;gap:4px">
+            ${years.map((y) => `<button class="zoom-btn ${selYear === y ? "active" : ""}" data-rev-yr="${y}">${y}</button>`).join("")}
+          </div>
+        </div>
         <div style="display:grid;grid-template-columns:36px 1fr 1fr 1fr 1fr;font-size:11px;padding-bottom:6px;border-bottom:1px solid var(--border)" class="sub">
           <span>月</span><span style="text-align:right">營收(億)</span><span style="text-align:right">月增</span><span style="text-align:right">年增</span><span style="text-align:right">累計年增</span>
         </div>
-        ${(res.table || []).map((r) => `
+        ${activeRows.map((r) => `
           <div style="display:grid;grid-template-columns:36px 1fr 1fr 1fr 1fr;padding:7px 0;border-bottom:1px solid var(--border);font-size:12px" class="mono">
             <span>${r.month}</span>
             <strong style="text-align:right">${r.revenue_billion.toFixed(2)}</strong>
@@ -1748,6 +1906,9 @@
 
     body.querySelectorAll("[data-rev-m]").forEach((b) => {
       b.onclick = () => { state.fundUI.revMode = b.dataset.revM; renderSubRevenue(body, sid); };
+    });
+    body.querySelectorAll("[data-rev-yr]").forEach((b) => {
+      b.onclick = () => { state.fundUI.revYear = Number(b.dataset.revYr); renderSubRevenue(body, sid); };
     });
 
     ChipCharts.mountBarLineDualChart($("#rev-dual-canvas"), res.points || [], {
@@ -1803,6 +1964,23 @@
           </div>
         `).join("")}
       </div>
+
+      ${(res.quarterly_table || []).length ? `
+        <div class="card" style="margin-top:12px">
+          <div style="font-weight:700;margin-bottom:8px">近 3 年各季三率與 EPS 明細</div>
+          <div style="display:grid;grid-template-columns:56px 1fr 1fr 1fr 1fr;font-size:11px;padding-bottom:6px;border-bottom:1px solid var(--border)" class="sub">
+            <span>季別</span><span style="text-align:right">EPS</span><span style="text-align:right">毛利率</span><span style="text-align:right">營益率</span><span style="text-align:right">淨利率</span>
+          </div>
+          ${res.quarterly_table.map((q) => `
+            <div style="display:grid;grid-template-columns:56px 1fr 1fr 1fr 1fr;padding:7px 0;border-bottom:1px solid var(--border);font-size:12px" class="mono">
+              <strong>${esc(q.label)}</strong>
+              <span style="text-align:right" class="${colorCls(q.eps)}">${q.eps.toFixed(2)}</span>
+              <span style="text-align:right">${q.gross_margin_pct.toFixed(1)}%</span>
+              <span style="text-align:right">${q.operating_margin_pct.toFixed(1)}%</span>
+              <span style="text-align:right">${q.net_margin_pct.toFixed(1)}%</span>
+            </div>
+          `).join("")}
+        </div>` : ""}
     `;
 
     body.querySelectorAll("[data-em]").forEach((b) => { b.onclick = () => { state.fundUI.earnMetric = b.dataset.em; renderSubEarnings(body, sid); }; });
@@ -1937,11 +2115,31 @@
           </div>` : ""}
 
         <div class="card">
-          <div style="font-weight:700;margin-bottom:10px">👑 會員方案與外觀（Feature Flag）</div>
-          <label style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid var(--border);font-size:13px">
-            <div><div>啟用 VIP 訂閱權限</div><div class="sub" style="font-size:11px">解鎖無限自選群組、VIP 進階策略與無廣告</div></div>
-            <input id="chk-vip" type="checkbox" ${state.isVIP ? "checked" : ""} />
-          </label>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+            <strong>👤 會員帳號與方案</strong>
+            <span class="badge ${state.isVIP ? "badge-warn" : "badge-twse"}">${state.isVIP ? "👑 VIP" : "免費版 Free"}</span>
+          </div>
+          ${auth.user ? `
+            <div style="display:flex;justify-content:space-between;align-items:center;padding-bottom:10px;border-bottom:1px solid var(--border)">
+              <div>
+                <div style="font-weight:700;font-size:14px">${esc(auth.user.display_name)}</div>
+                <div class="sub mono" style="font-size:11px">${esc(auth.user.email)}・${auth.user.auth_provider === "google" ? "Google 認證" : "Email 帳號"}</div>
+              </div>
+              <button id="btn-logout" class="btn-danger">登出</button>
+            </div>
+          ` : `
+            <div style="padding-bottom:10px;border-bottom:1px solid var(--border)">
+              <div class="sub" style="font-size:12px;margin-bottom:8px">尚未登入帳號（目前為訪客免費模式，登入後可雲端同步自選清單）</div>
+              <div class="grid-2">
+                <button id="btn-open-login" class="btn-primary">會員登入</button>
+                <button id="btn-open-reg" class="btn-ghost" style="font-weight:700">首次註冊 / Google</button>
+              </div>
+            </div>
+          `}
+          <div style="padding:8px 0;border-bottom:1px solid var(--border);font-size:12px">
+            <div>目前權限：<strong>${state.isVIP ? "VIP 專業版" : "免費版（預設）"}</strong></div>
+            <div class="sub" style="font-size:11px;margin-top:2px">VIP 進階策略與無限群組將於正式商用上架時開放訂閱認證</div>
+          </div>
           <label style="display:flex;justify-content:space-between;align-items:center;padding:8px 0 2px;font-size:13px">
             <span>深色模式（護眼看盤）</span>
             <input id="chk-dark" type="checkbox" ${state.theme === "dark" ? "checked" : ""} />
@@ -2008,7 +2206,12 @@
       </div>
     `;
 
-    $("#chk-vip").onchange = (e) => { state.isVIP = e.target.checked; saveJSON("chip_vip", state.isVIP); applyThemeAndVIP(); showToast(state.isVIP ? "已開啟 VIP 權限！" : "已切回免費版"); };
+    const btnLogout = $("#btn-logout");
+    if (btnLogout) btnLogout.onclick = logoutUser;
+    const btnOpenLogin = $("#btn-open-login");
+    if (btnOpenLogin) btnOpenLogin.onclick = () => openAuthModal("login");
+    const btnOpenReg = $("#btn-open-reg");
+    if (btnOpenReg) btnOpenReg.onclick = () => openAuthModal("register");
     $("#chk-dark").onchange = (e) => { state.theme = e.target.checked ? "dark" : "light"; saveJSON("chip_theme", state.theme); applyThemeAndVIP(); };
     const btnForceUpdate = $("#btn-force-update");
     if (btnForceUpdate) {
@@ -2203,10 +2406,11 @@
   }
 
   document.querySelectorAll(".tab-btn").forEach((b) => { b.onclick = () => switchTab(b.dataset.tab); });
+  $("#btn-auth-account").onclick = () => (auth.user ? switchTab("settings") : openAuthModal("login"));
   $("#btn-market-pill").onclick = showMarketDetailModal;
   $("#btn-search-global").onclick = openSearchModal;
   $("#btn-refresh").onclick = () => { showToast("更新最新資料中..."); refreshMarketPill(); switchTab(state.tab); };
-  $("#btn-go-vip").onclick = () => switchTab("settings");
+  $("#btn-go-vip").onclick = () => (auth.user ? showToast("VIP 訂閱將於商用上架後開放！") : openAuthModal("register"));
   $("#modal-close").onclick = closeModal;
   $("#modal-backdrop").onclick = (e) => { if (e.target.id === "modal-backdrop") closeModal(); };
 
@@ -2222,7 +2426,27 @@
     }).catch(() => {});
   }
 
-  applyThemeAndVIP();
+  async function initAuthAndBoot() {
+    updateAuthUI();
+    try {
+      const cfg = await apiFetch("/auth/config");
+      auth.googleEnabled = Boolean(cfg.google_enabled);
+      auth.googleClientId = cfg.google_client_id || "";
+    } catch {}
+    if (auth.token) {
+      try {
+        const me = await apiFetch("/auth/me");
+        if (me?.user) setAuthSession(auth.token, me.user);
+      } catch {
+        setAuthSession("", null);
+      }
+    } else if (!sessionStorage.getItem("chip_guest_ok")) {
+      // 首次開啟引導註冊／登入（亦可點「先以免費訪客身分體驗」）
+      setTimeout(() => { if (!auth.user) openAuthModal("register"); }, 450);
+    }
+  }
+
+  initAuthAndBoot();
   refreshMarketPill();
   apiFetch("/alerts").then((a) => { state.settings.alerts = a; }).catch(() => {});
   pollLiveQuotes();

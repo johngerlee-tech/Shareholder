@@ -59,6 +59,13 @@ from scrapers.twse_tpex_scraper import (
 )
 from seed_data import seed_sample_database
 from services.apns_service import apns_service
+from services.auth_service import (
+    get_user_from_bearer,
+    login_local_user,
+    login_with_google_id_token,
+    register_local_user,
+    serialize_user,
+)
 from services.auto_sync import maybe_trigger_daily_catchup, warm_ranking_cache
 from services.cache import cache_service
 from services.chip_engine import (
@@ -103,6 +110,69 @@ def health_check(db: Session = Depends(get_db)):
         latest_tdcc_date=latest_tdcc,
         stock_count=db.query(Stock).count(),
     )
+
+
+@router.get("/auth/config", tags=["Auth"])
+def get_auth_config():
+    settings = get_settings()
+    return {
+        "google_enabled": bool(settings.google_client_id),
+        "google_client_id": settings.google_client_id,
+        "default_plan": "free",
+        "vip_commerce_enabled": False,
+    }
+
+
+@router.post("/auth/register", tags=["Auth"])
+def auth_register(payload: dict, db: Session = Depends(get_db)):
+    return register_local_user(
+        db,
+        email=str(payload.get("email") or ""),
+        password=str(payload.get("password") or ""),
+        display_name=str(payload.get("display_name") or ""),
+    )
+
+
+@router.post("/auth/login", tags=["Auth"])
+def auth_login(payload: dict, db: Session = Depends(get_db)):
+    return login_local_user(
+        db,
+        email=str(payload.get("email") or ""),
+        password=str(payload.get("password") or ""),
+    )
+
+
+@router.post("/auth/google", tags=["Auth"])
+def auth_google_login(payload: dict, db: Session = Depends(get_db)):
+    return login_with_google_id_token(db, id_token=str(payload.get("id_token") or ""))
+
+
+@router.get("/auth/me", tags=["Auth"])
+def auth_me(
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    db: Session = Depends(get_db),
+):
+    user = get_user_from_bearer(db, authorization)
+    return {"user": serialize_user(user)}
+
+
+@router.put("/auth/watchlist", tags=["Auth"])
+def auth_sync_watchlist(
+    payload: dict,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    db: Session = Depends(get_db),
+):
+    import json
+    user = get_user_from_bearer(db, authorization)
+    groups = payload.get("groups")
+    if not isinstance(groups, list):
+        raise HTTPException(status_code=400, detail="groups 必須為陣列")
+    # 免費版群組上限 2 組；VIP 解鎖無限組
+    if user.plan != "vip" and len(groups) > 2:
+        raise HTTPException(status_code=403, detail="免費版自選群組上限為 2 組（VIP 商用功能尚未開放）")
+    user.watchlist_json = json.dumps(groups, ensure_ascii=False)
+    db.commit()
+    return {"status": "saved", "count": len(groups)}
 
 
 @router.get("/quotes/batch", tags=["Realtime"])
@@ -430,7 +500,7 @@ def get_stock_aligned_chart(
 ):
     if not db.query(Stock).filter_by(stock_id=stock_id).first():
         raise HTTPException(status_code=404, detail=f"找不到股票代號 {stock_id}")
-    ensure_real_stock_history(db, stock_id, min_days=40)
+    ensure_real_stock_history(db, stock_id, min_days=max(160, days), include_full_chips=True)
     return compute_aligned_chart(db, stock_id, major_threshold_lots, minor_threshold_lots, days=days)
 
 
@@ -443,6 +513,7 @@ def get_stock_chips(
 ):
     if not db.query(Stock).filter_by(stock_id=stock_id).first():
         raise HTTPException(status_code=404, detail=f"找不到股票代號 {stock_id}")
+    ensure_real_stock_history(db, stock_id, min_days=160, include_full_chips=True)
     return compute_chip_detail(db, stock_id, major_threshold_lots, minor_threshold_lots)
 
 
@@ -538,9 +609,10 @@ def get_broker_main_force(
 @router.get("/stocks/{stock_id}/chips-series", tags=["Chips"])
 def get_stock_inst_and_margin_series(
     stock_id: str,
-    days: int = Query(80, ge=20, le=180),
+    days: int = Query(120, ge=20, le=180),
     db: Session = Depends(get_db),
 ):
+    ensure_real_stock_history(db, stock_id, min_days=max(160, days), include_full_chips=True)
     kline = fetch_multi_interval_kline(db, stock_id, interval="1d", adjusted=False, limit=days)
     return compute_inst_and_margin_series(db, stock_id, kline["bars"])
 

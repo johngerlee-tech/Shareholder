@@ -407,7 +407,7 @@ def fetch_multi_interval_kline(
 
     if interval == "1d":
         # 要求至少 160 根日 K，讓顯示近 100 根時從最左側第 1 根就有完整的 60MA！
-        ensure_real_stock_history(db, stock_id, min_days=160)
+        ensure_real_stock_history(db, stock_id, min_days=160, include_full_chips=False)
         db_rows = (
             db.query(DailyPrice)
             .filter_by(stock_id=stock_id)

@@ -25,8 +25,8 @@ TWSE_STOCK_DAY_URL = "https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY"
 CNYES_HISTORY_URL = "https://ws.api.cnyes.com/ws/api/v1/charting/history"
 TAIPEI_TZ = timezone(timedelta(hours=8))
 
-# 記錄每檔個股上次完成真實歷史回補的 timestamp（只有成功補齊才冷卻 6 小時；失敗只冷卻 15 秒）
-_HISTORY_SYNCED_AT: dict[str, tuple[float, bool]] = {}
+# 記錄每檔個股上次完成真實歷史回補的 timestamp（區分僅價格 vs 全籌碼；成功冷卻 6 小時，失敗 15 秒可重試）
+_HISTORY_SYNCED_AT: dict[tuple[str, bool], tuple[float, bool]] = {}
 _HISTORY_COOLDOWN_OK_SEC = 6 * 3600
 _HISTORY_COOLDOWN_FAIL_SEC = 15
 
@@ -273,31 +273,84 @@ def ensure_real_stock_history(
     stock_id: str,
     min_days: int = 40,
     force: bool = False,
+    include_full_chips: bool = True,
 ) -> dict[str, int]:
     """
-    按需真實歷史回補（On-Demand Real History Sync）：
-    當個股資料庫中的真實日 K 筆數不足 min_days（或尚未同步近一年歷史）時，
-    透過不擋雲端 IP 的 FinMind 公開端點一次拉回：
-    - 近 450 天真實日 K (TaiwanStockPrice)
-    - 近 120 天真實三大法人 (TaiwanStockInstitutionalInvestorsBuySell)
-    - 近 120 天真實融資融券 (TaiwanStockMarginPurchaseShortSale)
-    並永久寫入 PostgreSQL，之後查詢直接走資料庫 < 20ms！
+    全系列按需官方真實歷史回補引擎（On-Demand Full Official History Sync）：
+    獨立檢查每一項歷史序列的完整度，缺哪一項就補哪一項，徹底消除前段斷層／全 0 問題：
+    - 近 550 天真實日 K (FinMind -> Cnyes -> TWSE STOCK_DAY)
+    - 近 240 天真實三大法人：外資、投信、自營商 (TaiwanStockInstitutionalInvestorsBuySell)
+    - 近 240 天真實資券：融資、融券餘額與增減 (TaiwanStockMarginPurchaseShortSale)
+    - 近 240 天真實現股當沖：當沖張數、當沖率、當沖損益 (TaiwanStockDayTrading)
+    - 近 240 天真實借券：借券賣出餘額與日變動 (TaiwanDailyShortSaleBalances)
+    - 近 400 天（~52 週）真實集保大股東 1~15 級距 (TaiwanStockHoldingSharesPer，需 CHIP_FINMIND_TOKEN)
     """
     now = time.time()
-    prev_entry = _HISTORY_SYNCED_AT.get(stock_id)
+    cache_key = (stock_id, bool(include_full_chips))
+    prev_entry = _HISTORY_SYNCED_AT.get(cache_key)
     if not force and prev_entry:
         prev_ts, prev_ok = prev_entry
         cd = _HISTORY_COOLDOWN_OK_SEC if prev_ok else _HISTORY_COOLDOWN_FAIL_SEC
         if (now - prev_ts) < cd:
-            return {"skipped": 1, "prices": 0, "inst": 0, "tdcc": 0}
+            return {"skipped": 1, "prices": 0, "inst": 0, "day_trade": 0, "sbl": 0, "tdcc": 0}
 
     existing_count = db.query(DailyPrice).filter_by(stock_id=stock_id).count()
-    need_tdcc = bool(get_settings().finmind_token) and (
-        db.query(WeeklyTDCCChip.data_date).filter_by(stock_id=stock_id).distinct().count() < 8
-    )
-    if not force and existing_count >= min_days and not need_tdcc:
-        _HISTORY_SYNCED_AT[stock_id] = (now, True)
-        return {"skipped": 1, "prices": 0, "inst": 0, "tdcc": 0}
+    need_prices = force or existing_count < min_days
+
+    need_inst = False
+    need_margin = False
+    need_day_trade = False
+    need_sbl = False
+    need_tdcc = False
+
+    if include_full_chips:
+        inst_cnt = (
+            db.query(DailyInstitutional)
+            .filter(
+                DailyInstitutional.stock_id == stock_id,
+                (DailyInstitutional.foreign_net != 0)
+                | (DailyInstitutional.trust_net != 0)
+                | (DailyInstitutional.dealer_net != 0),
+            )
+            .count()
+        )
+        margin_cnt = (
+            db.query(DailyInstitutional)
+            .filter(
+                DailyInstitutional.stock_id == stock_id,
+                (DailyInstitutional.margin_balance > 0) | (DailyInstitutional.short_balance > 0),
+            )
+            .count()
+        )
+        dt_cnt = (
+            db.query(DailyPrice)
+            .filter(DailyPrice.stock_id == stock_id, DailyPrice.day_trade_volume > 0)
+            .count()
+        )
+        sbl_cnt = (
+            db.query(DailyInstitutional)
+            .filter(
+                DailyInstitutional.stock_id == stock_id,
+                (DailyInstitutional.sbl_balance > 0) | (DailyInstitutional.sbl_change != 0),
+            )
+            .count()
+        )
+        need_inst = force or inst_cnt < 50
+        need_margin = force or margin_cnt < 40
+        need_day_trade = force or dt_cnt < 40
+        need_sbl = force or sbl_cnt < 40
+        if get_settings().finmind_token:
+            tdcc_weeks = (
+                db.query(WeeklyTDCCChip.data_date)
+                .filter_by(stock_id=stock_id)
+                .distinct()
+                .count()
+            )
+            need_tdcc = force or tdcc_weeks < 24
+
+    if not (need_prices or need_inst or need_margin or need_day_trade or need_sbl or need_tdcc):
+        _HISTORY_SYNCED_AT[cache_key] = (now, True)
+        return {"skipped": 1, "prices": 0, "inst": 0, "day_trade": 0, "sbl": 0, "tdcc": 0}
 
     # 確保 Stock 主表存在
     if not db.query(Stock).filter_by(stock_id=stock_id).first():
@@ -305,46 +358,44 @@ def ensure_real_stock_history(
         db.flush()
 
     today_tw = datetime.now(TAIPEI_TZ).date()
-    # 拉足 550 天（~360 交易日），確保顯示近 100 根日 K 時，最左邊第 1 根就有完整 60MA！
     price_start = (today_tw - timedelta(days=550)).isoformat()
-    inst_start = (today_tw - timedelta(days=120)).isoformat()
+    chip_start = (today_tw - timedelta(days=240)).isoformat()
 
-    # 1. 真實歷史日 K 三重備援鏈（上市／上櫃全支援）：
-    #    (1) FinMind -> (2) 鉅亨網 Cnyes res=D (400根上市櫃通吃) -> (3) 證交所官方 STOCK_DAY (7個月)
-    price_rows = _finmind_query("TaiwanStockPrice", stock_id, price_start)
-    if len(price_rows) < min_days:
-        cnyes_rows = fetch_cnyes_chart_bars(stock_id, resolution="D", span_seconds=86400 * 600)
-        if len(cnyes_rows) > len(price_rows):
-            price_rows = cnyes_rows
-    if len(price_rows) < min_days:
-        twse_rows = fetch_twse_stock_day_fallback(stock_id, months=7)
-        if len(twse_rows) > len(price_rows):
-            price_rows = twse_rows
-    existing_dates = {
-        r[0] for r in db.query(DailyPrice.trade_date).filter_by(stock_id=stock_id).all()
-    }
+    # 1. 真實歷史日 K 三重備援鏈
     added_prices = 0
-    for row in price_rows:
-        try:
-            td = date.fromisoformat(str(row["date"])[:10])
-        except Exception:
-            continue
-        if td in existing_dates:
-            continue
-        close_p = float(row.get("close") or 0.0)
-        if close_p <= 0:
-            continue
-        open_p = float(row.get("open") or close_p)
-        high_p = float(row.get("max") or close_p)
-        low_p = float(row.get("min") or close_p)
-        spread = float(row.get("spread") or 0.0)
-        prev_c = close_p - spread
-        chg_pct = round((spread / prev_c) * 100.0, 2) if prev_c > 0 else 0.0
-        vol_lots = int(round(float(row.get("Trading_Volume") or 0) / 1000.0))
-        turnover_10k = round(float(row.get("Trading_money") or 0) / 10000.0, 2)
+    existing_price_map: dict[date, DailyPrice] = {
+        r.trade_date: r for r in db.query(DailyPrice).filter_by(stock_id=stock_id).all()
+    }
+    if need_prices:
+        price_rows = _finmind_query("TaiwanStockPrice", stock_id, price_start)
+        if len(price_rows) < min_days:
+            cnyes_rows = fetch_cnyes_chart_bars(stock_id, resolution="D", span_seconds=86400 * 600)
+            if len(cnyes_rows) > len(price_rows):
+                price_rows = cnyes_rows
+        if len(price_rows) < min_days:
+            twse_rows = fetch_twse_stock_day_fallback(stock_id, months=7)
+            if len(twse_rows) > len(price_rows):
+                price_rows = twse_rows
+        for row in price_rows:
+            try:
+                td = date.fromisoformat(str(row["date"])[:10])
+            except Exception:
+                continue
+            if td in existing_price_map:
+                continue
+            close_p = float(row.get("close") or 0.0)
+            if close_p <= 0:
+                continue
+            open_p = float(row.get("open") or close_p)
+            high_p = float(row.get("max") or close_p)
+            low_p = float(row.get("min") or close_p)
+            spread = float(row.get("spread") or 0.0)
+            prev_c = close_p - spread
+            chg_pct = round((spread / prev_c) * 100.0, 2) if prev_c > 0 else 0.0
+            vol_lots = int(round(float(row.get("Trading_Volume") or 0) / 1000.0))
+            turnover_10k = round(float(row.get("Trading_money") or 0) / 10000.0, 2)
 
-        db.add(
-            DailyPrice(
+            p_obj = DailyPrice(
                 stock_id=stock_id,
                 trade_date=td,
                 open=open_p,
@@ -356,129 +407,184 @@ def ensure_real_stock_history(
                 volume=vol_lots,
                 turnover=turnover_10k,
             )
-        )
-        existing_dates.add(td)
-        added_prices += 1
+            db.add(p_obj)
+            existing_price_map[td] = p_obj
+            added_prices += 1
 
-    # 2. 真實歷史三大法人 + 融資融券
-    inst_raw = _finmind_query("TaiwanStockInstitutionalInvestorsBuySell", stock_id, inst_start)
-    margin_raw = _finmind_query("TaiwanStockMarginPurchaseShortSale", stock_id, inst_start)
-
+    # 2. 真實歷史三大法人 + 融資融券 + 借券賣出餘額（240 天 ≈ 160 個交易日）
     inst_by_date: dict[date, dict[str, int]] = defaultdict(lambda: {"f": 0, "t": 0, "d": 0})
-    for row in inst_raw:
-        try:
-            td = date.fromisoformat(str(row["date"])[:10])
-        except Exception:
-            continue
-        name = str(row.get("name") or "")
-        net_lots = int(round((float(row.get("buy") or 0) - float(row.get("sell") or 0)) / 1000.0))
-        if "Foreign" in name:
-            inst_by_date[td]["f"] += net_lots
-        elif "Investment_Trust" in name:
-            inst_by_date[td]["t"] += net_lots
-        elif "Dealer" in name:
-            inst_by_date[td]["d"] += net_lots
-
     margin_by_date: dict[date, tuple[int, int, int, int]] = {}
-    for row in margin_raw:
-        try:
-            td = date.fromisoformat(str(row["date"])[:10])
-        except Exception:
-            continue
-        m_curr = int(row.get("MarginPurchaseTodayBalance") or 0)
-        m_prev = int(row.get("MarginPurchaseYesterdayBalance") or m_curr)
-        s_curr = int(row.get("ShortSaleTodayBalance") or 0)
-        s_prev = int(row.get("ShortSaleYesterdayBalance") or s_curr)
-        margin_by_date[td] = (m_curr, m_curr - m_prev, s_curr, s_curr - s_prev)
+    sbl_by_date: dict[date, tuple[int, int]] = {}
 
-    all_chip_dates = sorted(set(inst_by_date.keys()) | set(margin_by_date.keys()))
-    existing_inst_map = {
-        r.trade_date: r
-        for r in db.query(DailyInstitutional).filter_by(stock_id=stock_id).all()
-    }
+    if need_inst:
+        inst_raw = _finmind_query("TaiwanStockInstitutionalInvestorsBuySell", stock_id, chip_start)
+        for row in inst_raw:
+            try:
+                td = date.fromisoformat(str(row["date"])[:10])
+            except Exception:
+                continue
+            name = str(row.get("name") or "")
+            net_lots = int(round((float(row.get("buy") or 0) - float(row.get("sell") or 0)) / 1000.0))
+            if "Foreign" in name:
+                inst_by_date[td]["f"] += net_lots
+            elif "Investment_Trust" in name:
+                inst_by_date[td]["t"] += net_lots
+            elif "Dealer" in name:
+                inst_by_date[td]["d"] += net_lots
+
+    if need_margin:
+        margin_raw = _finmind_query("TaiwanStockMarginPurchaseShortSale", stock_id, chip_start)
+        for row in margin_raw:
+            try:
+                td = date.fromisoformat(str(row["date"])[:10])
+            except Exception:
+                continue
+            m_curr = int(row.get("MarginPurchaseTodayBalance") or 0)
+            m_prev = int(row.get("MarginPurchaseYesterdayBalance") or m_curr)
+            s_curr = int(row.get("ShortSaleTodayBalance") or 0)
+            s_prev = int(row.get("ShortSaleYesterdayBalance") or s_curr)
+            margin_by_date[td] = (m_curr, m_curr - m_prev, s_curr, s_curr - s_prev)
+
+    updated_sbl = 0
+    if need_sbl:
+        sbl_raw = _finmind_query("TaiwanDailyShortSaleBalances", stock_id, chip_start)
+        for row in sbl_raw:
+            try:
+                td = date.fromisoformat(str(row["date"])[:10])
+            except Exception:
+                continue
+            curr_shares = float(row.get("SBLShortSalesCurrentDayBalance") or 0)
+            prev_shares = float(row.get("SBLShortSalesPreviousDayBalance") or curr_shares)
+            curr_lots = int(round(curr_shares / 1000.0))
+            prev_lots = int(round(prev_shares / 1000.0))
+            sbl_by_date[td] = (curr_lots, curr_lots - prev_lots)
+
+    all_chip_dates = sorted(set(inst_by_date.keys()) | set(margin_by_date.keys()) | set(sbl_by_date.keys()))
     added_inst = 0
-    for td in all_chip_dates:
-        iv = inst_by_date.get(td)
-        mv = margin_by_date.get(td)
-        rec = existing_inst_map.get(td)
-        if rec:
-            if iv:
-                rec.foreign_net = iv["f"]
-                rec.trust_net = iv["t"]
-                rec.dealer_net = iv["d"]
-                rec.total_inst_net = iv["f"] + iv["t"] + iv["d"]
-            if mv:
-                rec.margin_balance, rec.margin_change, rec.short_balance, rec.short_change = mv
-        else:
-            f_n = iv["f"] if iv else 0
-            t_n = iv["t"] if iv else 0
-            d_n = iv["d"] if iv else 0
-            m_b, m_c, s_b, s_c = mv if mv else (0, 0, 0, 0)
-            db.add(
-                DailyInstitutional(
-                    stock_id=stock_id,
-                    trade_date=td,
-                    foreign_net=f_n,
-                    trust_net=t_n,
-                    dealer_net=d_n,
-                    total_inst_net=f_n + t_n + d_n,
-                    margin_balance=m_b,
-                    margin_change=m_c,
-                    short_balance=s_b,
-                    short_change=s_c,
-                )
-            )
-            added_inst += 1
-
-    # 3. 若已設定 CHIP_FINMIND_TOKEN，順便補齊近 26 週真實 TDCC 1~15 級距集保歷史
-    added_tdcc = 0
-    if get_settings().finmind_token:
-        existing_tdcc_weeks = (
-            db.query(WeeklyTDCCChip.data_date)
-            .filter_by(stock_id=stock_id)
-            .distinct()
-            .count()
-        )
-        if existing_tdcc_weeks < 8:
-            tdcc_start = (today_tw - timedelta(days=190)).isoformat()
-            tdcc_rows = _finmind_query("TaiwanStockHoldingSharesPer", stock_id, tdcc_start)
-            existing_tdcc_keys = {
-                (r[0], r[1])
-                for r in db.query(WeeklyTDCCChip.data_date, WeeklyTDCCChip.level)
-                .filter_by(stock_id=stock_id)
-                .all()
-            }
-            for row in tdcc_rows:
-                lvl = _FINMIND_TDCC_LEVEL_MAP.get(str(row.get("HoldingSharesLevel") or "").strip())
-                if not lvl:
-                    continue
-                try:
-                    dd = date.fromisoformat(str(row["date"])[:10])
-                except Exception:
-                    continue
-                if (dd, lvl) in existing_tdcc_keys:
-                    continue
+    if all_chip_dates:
+        existing_inst_map = {
+            r.trade_date: r
+            for r in db.query(DailyInstitutional).filter_by(stock_id=stock_id).all()
+        }
+        for td in all_chip_dates:
+            iv = inst_by_date.get(td)
+            mv = margin_by_date.get(td)
+            sv = sbl_by_date.get(td)
+            rec = existing_inst_map.get(td)
+            if rec:
+                if iv:
+                    rec.foreign_net = iv["f"]
+                    rec.trust_net = iv["t"]
+                    rec.dealer_net = iv["d"]
+                    rec.total_inst_net = iv["f"] + iv["t"] + iv["d"]
+                if mv:
+                    rec.margin_balance, rec.margin_change, rec.short_balance, rec.short_change = mv
+                if sv:
+                    rec.sbl_balance, rec.sbl_change = sv
+                    updated_sbl += 1
+            else:
+                f_n = iv["f"] if iv else 0
+                t_n = iv["t"] if iv else 0
+                d_n = iv["d"] if iv else 0
+                m_b, m_c, s_b, s_c = mv if mv else (0, 0, 0, 0)
+                sbl_b, sbl_c = sv if sv else (0, 0)
                 db.add(
-                    WeeklyTDCCChip(
+                    DailyInstitutional(
                         stock_id=stock_id,
-                        data_date=dd,
-                        level=lvl,
-                        holders=int(row.get("people") or 0),
-                        shares=int(row.get("unit") or 0),
-                        ratio_pct=round(float(row.get("percent") or 0.0), 2),
+                        trade_date=td,
+                        foreign_net=f_n,
+                        trust_net=t_n,
+                        dealer_net=d_n,
+                        total_inst_net=f_n + t_n + d_n,
+                        margin_balance=m_b,
+                        margin_change=m_c,
+                        short_balance=s_b,
+                        short_change=s_c,
+                        sbl_balance=sbl_b,
+                        sbl_change=sbl_c,
                     )
                 )
-                existing_tdcc_keys.add((dd, lvl))
-                added_tdcc += 1
+                added_inst += 1
+                if sv:
+                    updated_sbl += 1
 
-    if added_prices or added_inst or all_chip_dates or added_tdcc:
+    # 3. 真實歷史現股當沖（TaiwanStockDayTrading：張數／當沖率／當沖損益萬元，240 天 ≈ 160 交易日）
+    updated_dt = 0
+    if need_day_trade and existing_price_map:
+        dt_raw = _finmind_query("TaiwanStockDayTrading", stock_id, chip_start)
+        for row in dt_raw:
+            try:
+                td = date.fromisoformat(str(row["date"])[:10])
+            except Exception:
+                continue
+            p = existing_price_map.get(td)
+            if not p:
+                continue
+            dt_lots = int(round(float(row.get("Volume") or 0) / 1000.0))
+            buy_amt = float(row.get("BuyAmount") or 0.0)
+            sell_amt = float(row.get("SellAmount") or 0.0)
+            pnl_10k = round((sell_amt - buy_amt) / 10000.0, 2)
+            ratio = round(min(100.0, (dt_lots / max(1, p.volume)) * 100.0), 1) if p.volume > 0 else 0.0
+            if dt_lots > 0 or p.day_trade_volume == 0:
+                p.day_trade_volume = dt_lots
+                p.day_trade_ratio = ratio
+                p.day_trade_pnl_10k = pnl_10k
+                updated_dt += 1
+
+    # 4. 若已設定 CHIP_FINMIND_TOKEN，補齊近 400 天（~52 週 = 整整 1 年）真實 TDCC 1~15 級距集保歷史
+    added_tdcc = 0
+    if need_tdcc:
+        tdcc_start = (today_tw - timedelta(days=400)).isoformat()
+        tdcc_rows = _finmind_query("TaiwanStockHoldingSharesPer", stock_id, tdcc_start)
+        existing_tdcc_keys = {
+            (r[0], r[1])
+            for r in db.query(WeeklyTDCCChip.data_date, WeeklyTDCCChip.level)
+            .filter_by(stock_id=stock_id)
+            .all()
+        }
+        to_add_tdcc: list[WeeklyTDCCChip] = []
+        for row in tdcc_rows:
+            lvl = _FINMIND_TDCC_LEVEL_MAP.get(str(row.get("HoldingSharesLevel") or "").strip())
+            if not lvl:
+                continue
+            try:
+                dd = date.fromisoformat(str(row["date"])[:10])
+            except Exception:
+                continue
+            if (dd, lvl) in existing_tdcc_keys:
+                continue
+            to_add_tdcc.append(
+                WeeklyTDCCChip(
+                    stock_id=stock_id,
+                    data_date=dd,
+                    level=lvl,
+                    holders=int(row.get("people") or 0),
+                    shares=int(row.get("unit") or 0),
+                    ratio_pct=round(float(row.get("percent") or 0.0), 2),
+                )
+            )
+            existing_tdcc_keys.add((dd, lvl))
+            added_tdcc += 1
+        if to_add_tdcc:
+            db.bulk_save_objects(to_add_tdcc)
+
+    if added_prices or added_inst or all_chip_dates or updated_dt or added_tdcc:
         db.commit()
 
     final_count = existing_count + added_prices
-    succeeded = final_count >= min_days
-    _HISTORY_SYNCED_AT[stock_id] = (now, succeeded)
-    logger.info(
-        "Backfilled real history for %s (ok=%s, total=%d): +%d prices, +%d inst, +%d tdcc",
-        stock_id, succeeded, final_count, added_prices, added_inst, added_tdcc,
+    succeeded = final_count >= min_days and (
+        not include_full_chips or (not need_inst or bool(inst_by_date))
     )
-    return {"skipped": 0, "prices": added_prices, "inst": added_inst, "tdcc": added_tdcc}
+    _HISTORY_SYNCED_AT[cache_key] = (now, succeeded)
+    logger.info(
+        "Backfilled full real history for %s (ok=%s, prices=%d): +%d prices, +%d inst, +%d dt, +%d sbl, +%d tdcc",
+        stock_id, succeeded, final_count, added_prices, added_inst, updated_dt, updated_sbl, added_tdcc,
+    )
+    return {
+        "skipped": 0,
+        "prices": added_prices,
+        "inst": added_inst,
+        "day_trade": updated_dt,
+        "sbl": updated_sbl,
+        "tdcc": added_tdcc,
+    }

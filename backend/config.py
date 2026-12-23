@@ -45,6 +45,10 @@ class Settings(BaseSettings):
     line_user_id: str = ""
     push_webhook_url: str = ""
 
+    # 會員認證與 Google OAuth 登入設定（商用 VIP 金流留待上架時補齊）
+    auth_jwt_secret: str = ""
+    google_client_id: str = ""
+
     @property
     def resolved_database_url(self) -> str:
         """優先支援 CHIP_DATABASE_URL 或 Render 注入之 DATABASE_URL，並自動轉換為 psycopg v3 格式"""

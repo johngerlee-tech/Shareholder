@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Generator
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from config import get_settings
+
+logger = logging.getLogger(__name__)
 
 
 class Base(DeclarativeBase):
@@ -34,7 +37,12 @@ def init_db() -> None:
 
     Base.metadata.create_all(bind=engine)
 
-    # PostgreSQL / SQLite 平滑升級既有資料表欄位（不影響既有資料）
+    # PostgreSQL / SQLite 平滑升級既有資料表欄位（僅在欄位型別／存在性確實不同時才執行 ALTER，避免滾動部署死鎖！）
+    bigint_targets = [
+        ("stocks", "issued_shares"),
+        ("weekly_tdcc_chips", "shares"),
+        ("daily_prices", "volume"),
+    ]
     new_columns = [
         ("stocks", "disposition_period", "VARCHAR(64) DEFAULT ''"),
         ("stocks", "foreign_holding_pct", "DOUBLE PRECISION DEFAULT 0"),
@@ -45,12 +53,36 @@ def init_db() -> None:
         ("daily_institutional", "foreign_holding_pct", "DOUBLE PRECISION DEFAULT 0"),
     ]
     if engine.dialect.name == "postgresql":
-        with engine.begin() as conn:
-            conn.execute(text("ALTER TABLE stocks ALTER COLUMN issued_shares TYPE BIGINT"))
-            conn.execute(text("ALTER TABLE weekly_tdcc_chips ALTER COLUMN shares TYPE BIGINT"))
-            conn.execute(text("ALTER TABLE daily_prices ALTER COLUMN volume TYPE BIGINT"))
-            for tbl, col, col_def in new_columns:
-                conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS {col} {col_def}"))
+        # 先以唯讀查詢 information_schema 檢查目前結構（不取得任何表級排他鎖）
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    "SELECT table_name, column_name, data_type "
+                    "FROM information_schema.columns "
+                    "WHERE table_schema = 'public'"
+                )
+            ).fetchall()
+        col_types = {(r[0], r[1]): str(r[2]).lower() for r in rows}
+
+        # 每條真正需要的 DDL 獨立短交易＋lock_timeout，徹底杜絕零停機滾動部署 AccessExclusiveLock Deadlock
+        for tbl, col in bigint_targets:
+            cur_type = col_types.get((tbl, col))
+            if cur_type and cur_type != "bigint":
+                try:
+                    with engine.begin() as conn:
+                        conn.execute(text("SET LOCAL lock_timeout = '4s'"))
+                        conn.execute(text(f"ALTER TABLE {tbl} ALTER COLUMN {col} TYPE BIGINT"))
+                except Exception as exc:
+                    logger.warning("Skipped non-fatal BIGINT alter on %s.%s: %s", tbl, col, exc)
+
+        for tbl, col, col_def in new_columns:
+            if (tbl, col) not in col_types:
+                try:
+                    with engine.begin() as conn:
+                        conn.execute(text("SET LOCAL lock_timeout = '4s'"))
+                        conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS {col} {col_def}"))
+                except Exception as exc:
+                    logger.warning("Skipped non-fatal ADD COLUMN %s.%s: %s", tbl, col, exc)
     elif engine.dialect.name == "sqlite":
         with engine.begin() as conn:
             for tbl, col, col_def in new_columns:

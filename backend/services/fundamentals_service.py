@@ -71,7 +71,7 @@ def fetch_revenue_series(db: Session, stock_id: str, mode: str = "month") -> dic
     if cached:
         return cached
 
-    rows = _finmind_get("TaiwanStockMonthRevenue", stock_id, start_date="2022-01-01")
+    rows = _finmind_get("TaiwanStockMonthRevenue", stock_id, start_date="2021-01-01")
     month_prices = _monthly_close_map(db, stock_id)
     fallback_p = _latest_stock_price(db, stock_id)
 
@@ -149,20 +149,28 @@ def fetch_revenue_series(db: Session, stock_id: str, mode: str = "month") -> dic
                 }
             )
     else:
-        chart_points = monthly_points[-24:]
+        # 顯示近 36 個月（今年＋前兩年完整月營收雙軸走勢）
+        chart_points = monthly_points[-36:]
 
-    # 表格顯示最新年度的各月紀錄（由最新往舊）
-    latest_year = monthly_points[-1]["year"] if monthly_points else date.today().year
-    table_rows = [p for p in monthly_points if p["year"] == latest_year]
-    table_rows.reverse()
+    # 提供今年＋前兩年完整各年度月營收明細表（供前端年度切換檢視，消除前兩年缺漏）
+    all_years = sorted({p["year"] for p in monthly_points}, reverse=True)
+    latest_year = all_years[0] if all_years else date.today().year
+    years_3 = all_years[:3]
+    tables_by_year = {
+        str(y): list(reversed([p for p in monthly_points if p["year"] == y]))
+        for y in years_3
+    }
+    table_rows = tables_by_year.get(str(latest_year), [])
 
     result = {
         "stock_id": stock_id,
         "mode": mode,
         "source": source,
         "latest_year": latest_year,
+        "years": years_3,
         "points": chart_points,
         "table": table_rows,
+        "tables_by_year": tables_by_year,
     }
     cache_service.set_json(cache_key, result, ttl_seconds=1800 if source == "finmind" else 60)
     return result
@@ -179,7 +187,7 @@ def fetch_earnings_series(db: Session, stock_id: str, mode: str = "quarter") -> 
     if cached:
         return cached
 
-    rows = _finmind_get("TaiwanStockFinancialStatements", stock_id, start_date="2022-01-01")
+    rows = _finmind_get("TaiwanStockFinancialStatements", stock_id, start_date="2021-01-01")
     month_prices = _monthly_close_map(db, stock_id)
     fallback_p = _latest_stock_price(db, stock_id)
 
@@ -297,6 +305,7 @@ def fetch_earnings_series(db: Session, stock_id: str, mode: str = "quarter") -> 
         "years": top3_years,
         "points": points,
         "cross_year_table": cross_year_table,
+        "quarterly_table": list(reversed(quarterly[-12:])),
     }
     cache_service.set_json(cache_key, result, ttl_seconds=1800 if source == "finmind" else 60)
     return result

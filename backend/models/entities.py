@@ -254,3 +254,22 @@ class TrackedBroker(Base):
     broker_name: Mapped[str] = mapped_column(String(64), nullable=False)
     note: Mapped[str] = mapped_column(String(128), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
+class User(Base):
+    """會員帳號表（支援 Email 註冊登入與 Google OAuth，新註冊一律預設 free 免費版）"""
+
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
+    display_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    password_hash: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    auth_provider: Mapped[str] = mapped_column(String(32), default="local")  # local / google
+    google_sub: Mapped[str | None] = mapped_column(String(128), unique=True, nullable=True, index=True)
+    avatar_url: Mapped[str] = mapped_column(String(512), default="")
+    plan: Mapped[str] = mapped_column(String(16), default="free")  # free（預設）/ vip（商用上架後由金流核發）
+    watchlist_json: Mapped[str] = mapped_column(Text, default="")
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    last_login_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)

@@ -419,7 +419,8 @@ def test_phase2_scrapers_and_new_ranking_dimensions(client: TestClient):
             },
         )
         assert dt_cnt == 1
-        p = db.query(DailyPrice).filter_by(stock_id="2330").order_by(DailyPrice.trade_date.desc()).first()
+        from datetime import date as _d
+        p = db.query(DailyPrice).filter_by(stock_id="2330", trade_date=_d(2026, 12, 21)).first()
         assert p is not None and p.day_trade_volume == 5000 and p.day_trade_pnl_10k == 5000.0
 
         # 驗證 TWT93U 借券賣出餘額
@@ -432,7 +433,7 @@ def test_phase2_scrapers_and_new_ranking_dimensions(client: TestClient):
             },
         )
         assert sbl_cnt == 1
-        inst = db.query(DailyInstitutional).filter_by(stock_id="2330").order_by(DailyInstitutional.trade_date.desc()).first()
+        inst = db.query(DailyInstitutional).filter_by(stock_id="2330", trade_date=_d(2026, 12, 21)).first()
         assert inst is not None and inst.sbl_balance == 10500 and inst.sbl_change == 500
 
         # 驗證 MI_QFIIS 外資持股比與發行股本
@@ -770,6 +771,86 @@ def test_route1_official_scrapers_and_route2_push_swipe_charts(client: TestClien
     charts_js = client.get("/app/charts.js").text
     assert "swipe-row" in app_js and "push-tg-token" in app_js and "alerts/test-push" in app_js
     assert "timeToTradingRatio" in charts_js and "kl-pan-left" in charts_js and "chart-zoom-bar" in charts_js
+
+
+def test_auth_register_login_google_free_plan_and_watchlist_sync(client: TestClient):
+    from database import SessionLocal
+    from services.auth_service import login_with_google_id_token
+
+    # 1. 認證設定端點
+    cfg = client.get("/api/v1/auth/config")
+    assert cfg.status_code == 200
+    assert cfg.json()["default_plan"] == "free"
+    assert cfg.json()["vip_commerce_enabled"] is False
+
+    # 2. 首次 Email 註冊 -> 預設一律免費版 (free, is_vip=False)
+    reg = client.post(
+        "/api/v1/auth/register",
+        json={"email": "investor@example.com", "password": "secret123", "display_name": "波段大戶"},
+    )
+    assert reg.status_code == 200
+    body = reg.json()
+    token = body["access_token"]
+    assert body["user"]["plan"] == "free"
+    assert body["user"]["is_vip"] is False
+    assert body["user"]["display_name"] == "波段大戶"
+
+    # 重複註冊阻擋 (409)
+    dup = client.post("/api/v1/auth/register", json={"email": "investor@example.com", "password": "secret123"})
+    assert dup.status_code == 409
+
+    # 3. Email 登入 + /auth/me 驗證
+    login = client.post("/api/v1/auth/login", json={"email": "investor@example.com", "password": "secret123"})
+    assert login.status_code == 200
+    assert login.json()["user"]["plan"] == "free"
+
+    bad = client.post("/api/v1/auth/login", json={"email": "investor@example.com", "password": "wrongpass"})
+    assert bad.status_code == 401
+
+    me = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {token}"})
+    assert me.status_code == 200 and me.json()["user"]["email"] == "investor@example.com"
+
+    # 4. 雲端自選同步：免費版允許 2 組、超過 2 組回 403
+    ok_wl = client.put(
+        "/api/v1/auth/watchlist",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"groups": [{"id": "g1", "name": "核心", "stockIds": ["2330"]}, {"id": "g2", "name": "AI", "stockIds": ["2317"]}]},
+    )
+    assert ok_wl.status_code == 200
+
+    over_wl = client.put(
+        "/api/v1/auth/watchlist",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"groups": [{"id": "g1"}, {"id": "g2"}, {"id": "g3"}]},
+    )
+    assert over_wl.status_code == 403
+
+    # 5. Google 帳號首次登入 -> 自動建立帳號且預設為免費版 (free)
+    db = SessionLocal()
+    try:
+        g_res = login_with_google_id_token(
+            db,
+            id_token="mock-token",
+            tokeninfo_override={
+                "sub": "google-sub-999888",
+                "email": "googleuser@gmail.com",
+                "email_verified": "true",
+                "name": "Google看盤手",
+                "picture": "https://example.com/a.png",
+            },
+        )
+        assert g_res["user"]["auth_provider"] == "google"
+        assert g_res["user"]["plan"] == "free"
+        assert g_res["user"]["is_vip"] is False
+    finally:
+        db.close()
+
+    # 6. 確認前端已載入 Google Identity Services 與註冊登入彈窗
+    idx_html = client.get("/app").text
+    app_js = client.get("/app/app.js").text
+    assert "accounts.google.com/gsi/client" in idx_html
+    assert "openAuthModal" in app_js and "/auth/register" in app_js and "/auth/google" in app_js
+
 
 
 
