@@ -85,7 +85,7 @@
   let lastMarketOpen = false;
   let tabRenderSeq = 0; // 全域分頁切換序號，徹底杜絕慢回應覆蓋新分頁
 
-  const PWA_VERSION = "v12";
+  const PWA_VERSION = "v13";
   const AUTH_TOKEN_KEY = "chip_auth_token_v1";
   const AUTH_USER_KEY = "chip_auth_user_v1";
   const DEFAULT_PERMS = {
@@ -692,6 +692,7 @@
         <div class="section-pad">
           <div class="h-scroll" style="margin-bottom:10px">
             ${groupPills}
+            <button id="btn-wl-search-add" class="pill" style="border-color:rgba(245,181,46,0.45);color:var(--gold)">+ 搜股加入</button>
             <button id="btn-add-group" class="pill">+ 新增群組</button>
             <button id="btn-edit-group" class="pill">✎ 編輯清單</button>
           </div>
@@ -797,6 +798,8 @@
           });
         };
       });
+      const btnWlSearchAdd = $("#btn-wl-search-add");
+      if (btnWlSearchAdd) btnWlSearchAdd.onclick = () => openSearchModal();
       $("#btn-add-group").onclick = () => {
         const freeMax = Number(auth.permissions.free_watchlist_max_groups || 2);
         const limit = state.isVIP ? 99 : freeMax;
@@ -2594,16 +2597,83 @@
     };
   }
 
-  // ==================== 全域個股搜尋（防抖 + AbortController + 序號防競態覆蓋） ====================
+  // ==================== 全域個股搜尋（防抖 + AbortController + 一鍵加入指定自選清單） ====================
 
   async function openSearchModal() {
+    state.groups = normalizeGroups(state.groups);
+    let targetGroupIdx = Math.min(Math.max(0, state.selectedGroupIdx), state.groups.length - 1);
+
     openModal("搜尋台股標的", `
-      <input id="global-q" class="input" placeholder="輸入代號、名稱或產業（如 2330、台積電、6191）" style="margin-bottom:10px" />
+      <input id="global-q" class="input" placeholder="輸入代號、名稱或產業（如 2330、台積電、6191）" style="margin-bottom:8px" />
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;font-size:12px">
+        <span class="sub" style="white-space:nowrap">一鍵加入清單：</span>
+        <select id="search-target-grp" class="select" style="padding:6px 10px;font-size:12px">
+          ${state.groups.map((g, idx) => `<option value="${idx}" ${idx === targetGroupIdx ? "selected" : ""}>${esc(g.name)} (${g.stockIds.length}檔)</option>`).join("")}
+        </select>
+      </div>
       <div id="global-q-list" style="display:grid;gap:6px"></div>
     `);
+
     let searchSeq = 0;
     let activeController = null;
     let debounceTimer = null;
+    let lastList = [];
+
+    const renderList = () => {
+      const box = $("#global-q-list");
+      if (!box) return;
+      const tgtGrp = state.groups[targetGroupIdx] || state.groups[0];
+      const ids = lastList.map((x) => x.stock_id);
+      box.innerHTML = lastList.map((s) => {
+        const inTarget = tgtGrp ? tgtGrp.stockIds.includes(s.stock_id) : false;
+        return `
+          <div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:10px;cursor:pointer" data-pick-sid="${s.stock_id}">
+            <div style="min-width:0;flex:1">
+              <div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis"><strong>${esc(s.name)}</strong> <span class="sub mono">${s.stock_id}</span> ${marketBadge(s.market)}</div>
+              <div class="sub" style="font-size:11px;margin-top:2px">${esc(s.industry)}</div>
+            </div>
+            <div style="text-align:right;flex-shrink:0">
+              <div style="font-weight:700">${fmtPriceBox(s.price, s.change_pct)}</div>
+              <div class="mono ${colorCls(s.change)}" style="font-size:11px">${fmtSigned(s.change_pct, 2, "%")}</div>
+            </div>
+            <button class="btn-ghost" data-search-watch="${s.stock_id}" data-stock-name="${esc(s.name)}" style="flex-shrink:0;padding:6px 10px;font-size:12px;font-weight:700;${inTarget ? "border-color:var(--gold);color:var(--gold);background:rgba(245,181,46,0.16)" : ""}">
+              ${inTarget ? "★ 已加入" : "+ 自選"}
+            </button>
+          </div>
+        `;
+      }).join("") || '<div class="sub" style="text-align:center;padding:16px">查無符合標的</div>';
+
+      box.querySelectorAll("[data-pick-sid]").forEach((el) => {
+        el.onclick = () => { closeModal(); openStock(el.dataset.pickSid, "kline", ids); };
+      });
+      box.querySelectorAll("[data-search-watch]").forEach((btn) => {
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          const sid = btn.dataset.searchWatch;
+          const sname = btn.dataset.stockName;
+          const grpObj = state.groups[targetGroupIdx];
+          if (!grpObj) return;
+          const exists = grpObj.stockIds.includes(sid);
+          if (exists) {
+            grpObj.stockIds = grpObj.stockIds.filter((x) => x !== sid);
+            showToast(`已自「${grpObj.name}」移除：${sname || sid}`);
+          } else {
+            grpObj.stockIds.push(sid);
+            const found = lastList.find((x) => x.stock_id === sid);
+            if (found) stocksMap[sid] = found;
+            showToast(`✅ 已加入「${grpObj.name}」：${sname || sid}`);
+          }
+          syncWatchlistToCloud();
+          // 更新下拉選單檔數、按鈕狀態，並同步背景自選頁（不關閉搜尋窗方便繼續加股！）
+          const sel = $("#search-target-grp");
+          if (sel && sel.options[targetGroupIdx]) {
+            sel.options[targetGroupIdx].textContent = `${grpObj.name} (${grpObj.stockIds.length}檔)`;
+          }
+          renderList();
+          if (state.tab === "watchlist") renderWatchlist(tabRenderSeq);
+        };
+      });
+    };
 
     const run = async (q) => {
       const mySeq = ++searchSeq;
@@ -2620,16 +2690,8 @@
         const list = await res.json();
         // 丟棄過期回應（杜絕慢回來的 "61" 覆蓋快回來的 "6191"！）
         if (mySeq !== searchSeq || !$("#global-q-list")) return;
-        const ids = list.map((x) => x.stock_id);
-        box.innerHTML = list.map((s) => `
-          <div class="card" style="display:flex;justify-content:space-between;align-items:center;padding:10px;cursor:pointer" data-pick-sid="${s.stock_id}">
-            <div><strong>${esc(s.name)}</strong> <span class="sub mono">${s.stock_id}</span> ${marketBadge(s.market)}<div class="sub" style="font-size:11px">${esc(s.industry)}</div></div>
-            <div style="text-align:right"><div style="font-weight:700">${fmtPriceBox(s.price, s.change_pct)}</div><div class="mono ${colorCls(s.change)}" style="font-size:11px">${fmtSigned(s.change_pct, 2, "%")}</div></div>
-          </div>
-        `).join("") || '<div class="sub" style="text-align:center;padding:16px">查無符合標的</div>';
-        box.querySelectorAll("[data-pick-sid]").forEach((el) => {
-          el.onclick = () => { closeModal(); openStock(el.dataset.pickSid, "kline", ids); };
-        });
+        lastList = list;
+        renderList();
       } catch (err) {
         if (err && err.name === "AbortError") return;
         if (mySeq === searchSeq && $("#global-q-list")) {
@@ -2637,6 +2699,15 @@
         }
       }
     };
+
+    const selGrp = $("#search-target-grp");
+    if (selGrp) {
+      selGrp.onchange = () => {
+        targetGroupIdx = Number(selGrp.value);
+        state.selectedGroupIdx = targetGroupIdx;
+        renderList();
+      };
+    }
 
     const inp = $("#global-q");
     inp.oninput = (e) => {
