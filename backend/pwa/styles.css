@@ -164,6 +164,12 @@ html, body {
   font-size: 10px;
   cursor: pointer;
   padding: 4px 0;
+  touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.tab-btn > * {
+  pointer-events: none;
 }
 
 .tab-btn.active {

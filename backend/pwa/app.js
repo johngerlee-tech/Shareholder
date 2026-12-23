@@ -85,6 +85,20 @@
   let lastMarketOpen = false;
   let tabRenderSeq = 0; // 全域分頁切換序號，徹底杜絕慢回應覆蓋新分頁
 
+  const PWA_VERSION = "v8";
+  const normalizeGroups = (raw) => {
+    if (!Array.isArray(raw) || !raw.length) return DEFAULT_GROUPS.map((g) => ({ ...g, stockIds: [...g.stockIds] }));
+    const cleaned = raw
+      .filter((g) => g && typeof g === "object" && g.name)
+      .map((g, i) => ({
+        id: String(g.id || `g${i + 1}`),
+        name: String(g.name),
+        category: String(g.category || "自訂"),
+        stockIds: Array.isArray(g.stockIds) ? g.stockIds.map((x) => String(x).trim()).filter(Boolean) : []
+      }));
+    return cleaned.length ? cleaned : DEFAULT_GROUPS.map((g) => ({ ...g, stockIds: [...g.stockIds] }));
+  };
+
   const state = {
     tab: "ranking",
     activeStockId: "2330",
@@ -92,7 +106,7 @@
     detailSection: "kline",
     isVIP: loadJSON("chip_vip", false),
     theme: loadJSON("chip_theme", "dark"),
-    groups: loadJSON("chip_groups_v1", DEFAULT_GROUPS),
+    groups: normalizeGroups(loadJSON("chip_groups_v1", DEFAULT_GROUPS)),
     selectedGroupIdx: 0,
     showFundamentals: false,
     thresholds: loadJSON("chip_thresholds_v2", { "2330": { major: 1000, minor: 10 } }),
@@ -379,9 +393,14 @@
   async function renderWatchlist(mySeq = tabRenderSeq) {
     $("#nav-title").textContent = "自選股";
     const main = $("#main-content");
-    const grp = state.groups[Math.min(state.selectedGroupIdx, state.groups.length - 1)];
+    state.groups = normalizeGroups(state.groups);
+    if (state.selectedGroupIdx < 0 || state.selectedGroupIdx >= state.groups.length) {
+      state.selectedGroupIdx = 0;
+    }
+    const grp = state.groups[state.selectedGroupIdx];
     const renderView = () => {
       if (mySeq !== tabRenderSeq || state.tab !== "watchlist") return;
+      try {
       const groupPills = state.groups.map((g, idx) => `
         <button class="pill ${idx === state.selectedGroupIdx ? "active" : ""}" data-group-idx="${idx}">${esc(g.name)} (${g.stockIds.length})</button>
       `).join("");
@@ -530,6 +549,11 @@
           b.onclick = () => { grp.stockIds = grp.stockIds.filter((x) => x !== b.dataset.rmSid); saveAndReopen(); };
         });
       };
+      } catch (renderErr) {
+        main.innerHTML = `<div class="loading-box">自選股畫面渲染異常：${esc(renderErr?.message || renderErr)}<br/><button class="btn-ghost" style="margin-top:10px" id="btn-wl-retry">重新載入自選股</button></div>`;
+        const retryBtn = $("#btn-wl-retry");
+        if (retryBtn) retryBtn.onclick = () => renderWatchlist(mySeq);
+      }
     };
 
     // SWR：若本地有快取先 0.05 秒秒顯畫面，再背景拉最新資料更新
@@ -1830,15 +1854,35 @@
         </div>
 
         <div class="card" style="font-size:12px">
-          <div style="font-weight:700;margin-bottom:6px">☁️ 《籌碼追追追》雲端狀態（v${esc(health?.version || "2.0.0")}）</div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+            <strong>☁️ 《籌碼追追追》雲端狀態（API v${esc(health?.version || "2.0.0")}・PWA ${PWA_VERSION}）</strong>
+          </div>
           <div class="sub mono">狀態：${health?.status === "ok" ? "🟢 連線正常" : "🔴 離線"}・收錄檔數：${health?.stock_count || 0} 檔</div>
           <div class="sub mono">行情基準：${health?.latest_trade_date || "-"}・集保基準：${health?.latest_tdcc_date || "-"}</div>
+          <button id="btn-force-update" class="btn-ghost" style="margin-top:10px;width:100%">🔄 清除快取並強制更新至最新版</button>
         </div>
       </div>
     `;
 
     $("#chk-vip").onchange = (e) => { state.isVIP = e.target.checked; saveJSON("chip_vip", state.isVIP); applyThemeAndVIP(); showToast(state.isVIP ? "已開啟 VIP 權限！" : "已切回免費版"); };
     $("#chk-dark").onchange = (e) => { state.theme = e.target.checked ? "dark" : "light"; saveJSON("chip_theme", state.theme); applyThemeAndVIP(); };
+    const btnForceUpdate = $("#btn-force-update");
+    if (btnForceUpdate) {
+      btnForceUpdate.onclick = async () => {
+        showToast("正在清除快取並更新...");
+        try {
+          if ("caches" in window) {
+            const keys = await caches.keys();
+            await Promise.all(keys.map((k) => caches.delete(k)));
+          }
+          if ("serviceWorker" in navigator) {
+            const regs = await navigator.serviceWorker.getRegistrations();
+            await Promise.all(regs.map((r) => r.unregister()));
+          }
+        } catch {}
+        window.location.replace(`/app?reload=${Date.now()}`);
+      };
+    }
     main.querySelectorAll("[data-del-alert]").forEach((b) => { b.onclick = async () => { await apiFetch(`/alerts/${b.dataset.delAlert}`, { method: "DELETE" }); showToast("已刪除通知"); renderSettings(); }; });
     main.querySelectorAll("[data-del-broker]").forEach((b) => { b.onclick = async () => { await apiFetch(`/tracked-brokers/${b.dataset.delBroker}`, { method: "DELETE" }); showToast("已移除分點"); renderSettings(); }; });
 
@@ -1937,7 +1981,7 @@
     const mySeq = ++tabRenderSeq;
     state.tab = tab;
     document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
-    window.scrollTo({ top: 0, behavior: "instant" });
+    try { window.scrollTo(0, 0); } catch {}
     if (tab === "watchlist") renderWatchlist(mySeq);
     else if (tab === "ranking") renderRanking(mySeq);
     else if (tab === "strategy") renderStrategy(mySeq);
@@ -1954,7 +1998,15 @@
   $("#modal-backdrop").onclick = (e) => { if (e.target.id === "modal-backdrop") closeModal(); };
 
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("/app/sw.js").catch(() => {});
+    let swReloaded = false;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (swReloaded) return;
+      swReloaded = true;
+      window.location.reload();
+    });
+    navigator.serviceWorker.register("/app/sw.js", { updateViaCache: "none" }).then((reg) => {
+      reg.update().catch(() => {});
+    }).catch(() => {});
   }
 
   applyThemeAndVIP();

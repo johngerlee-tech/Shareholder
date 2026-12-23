@@ -67,9 +67,21 @@ def create_app() -> FastAPI:
 
     pwa_dir = Path(__file__).resolve().parent / "pwa"
     if pwa_dir.exists():
-        @app.get("/app", include_in_schema=False)
+        no_cache_headers = {
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        }
+
+        @app.api_route("/app", methods=["GET", "HEAD"], include_in_schema=False)
+        @app.api_route("/app/", methods=["GET", "HEAD"], include_in_schema=False)
+        @app.api_route("/app/index.html", methods=["GET", "HEAD"], include_in_schema=False)
         def pwa_index():
-            return FileResponse(pwa_dir / "index.html")
+            return FileResponse(pwa_dir / "index.html", headers=no_cache_headers)
+
+        @app.api_route("/app/sw.js", methods=["GET", "HEAD"], include_in_schema=False)
+        def pwa_sw():
+            return FileResponse(pwa_dir / "sw.js", media_type="application/javascript", headers=no_cache_headers)
 
         app.mount("/app", StaticFiles(directory=str(pwa_dir), html=True), name="pwa")
 

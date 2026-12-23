@@ -1,9 +1,8 @@
-const CACHE_NAME = "chip-chaser-pwa-v7";
+const CACHE_NAME = "chip-chaser-pwa-v8";
 const SHELL_ASSETS = [
-  "/app",
-  "/app/styles.css?v=7",
-  "/app/charts.js?v=7",
-  "/app/app.js?v=7",
+  "/app/styles.css?v=8",
+  "/app/charts.js?v=8",
+  "/app/app.js?v=8",
   "/app/manifest.webmanifest",
   "/app/icons/apple-touch-icon.png",
   "/app/icons/icon-192.png"
@@ -29,7 +28,13 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(fetch(event.request));
     return;
   }
-  // Network-first for shell so updates appear immediately on iPhone
+  // HTML 與首頁強制 no-store 直連伺服器，杜絕 iPhone PWA 卡住舊版 JS
+  if (event.request.mode === "navigate" || url.pathname === "/app" || url.pathname === "/app/" || url.pathname.endsWith(".html")) {
+    event.respondWith(
+      fetch(event.request, { cache: "no-store" }).catch(() => caches.match("/app"))
+    );
+    return;
+  }
   event.respondWith(
     fetch(event.request).catch(() => caches.match(event.request))
   );
