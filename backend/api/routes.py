@@ -15,6 +15,7 @@ from models.entities import (
     Stock,
     StockNews,
     TrackedBroker,
+    User,
 )
 from models.schemas import (
     AlertRuleCreate,
@@ -60,11 +61,16 @@ from scrapers.twse_tpex_scraper import (
 from seed_data import seed_sample_database
 from services.apns_service import apns_service
 from services.auth_service import (
+    admin_update_member,
+    get_free_permissions,
     get_user_from_bearer,
+    is_super_admin_email,
     login_local_user,
     login_with_google_id_token,
     register_local_user,
+    require_super_admin,
     serialize_user,
+    update_free_permissions,
 )
 from services.auto_sync import maybe_trigger_daily_catchup, warm_ranking_cache
 from services.cache import cache_service
@@ -113,13 +119,14 @@ def health_check(db: Session = Depends(get_db)):
 
 
 @router.get("/auth/config", tags=["Auth"])
-def get_auth_config():
+def get_auth_config(db: Session = Depends(get_db)):
     settings = get_settings()
     return {
         "google_enabled": bool(settings.google_client_id),
         "google_client_id": settings.google_client_id,
         "default_plan": "free",
         "vip_commerce_enabled": False,
+        "free_permissions": get_free_permissions(db),
     }
 
 
@@ -167,12 +174,137 @@ def auth_sync_watchlist(
     groups = payload.get("groups")
     if not isinstance(groups, list):
         raise HTTPException(status_code=400, detail="groups 必須為陣列")
-    # 免費版群組上限 2 組；VIP 解鎖無限組
-    if user.plan != "vip" and len(groups) > 2:
-        raise HTTPException(status_code=403, detail="免費版自選群組上限為 2 組（VIP 商用功能尚未開放）")
+    # 依後台設定的免費版群組上限檢查；VIP 或超級總管解鎖無限組
+    perms = get_free_permissions(db)
+    free_max = int(perms.get("free_watchlist_max_groups", 2))
+    if user.plan != "vip" and not is_super_admin_email(user.email) and len(groups) > free_max:
+        raise HTTPException(status_code=403, detail=f"免費版自選群組上限為 {free_max} 組")
     user.watchlist_json = json.dumps(groups, ensure_ascii=False)
     db.commit()
     return {"status": "saved", "count": len(groups)}
+
+
+# ==================== 超級總管專屬管理後台 API（僅限 johngerlee@gmail.com） ====================
+
+
+@router.get("/admin/users", tags=["Admin"])
+def admin_list_users(
+    q: str = Query("", description="搜尋 Email 或暱稱"),
+    plan: str = Query("ALL", pattern="^(ALL|free|vip)$"),
+    status: str = Query("ALL", pattern="^(ALL|pending|approved|rejected)$"),
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    db: Session = Depends(get_db),
+):
+    admin_user = require_super_admin(db, authorization)
+    all_users = db.query(User).order_by(User.created_at.desc()).all()
+    serialized_all = [serialize_user(u, include_admin_fields=True) for u in all_users]
+
+    stats = {
+        "total_users": len(serialized_all),
+        "vip_users": sum(1 for u in serialized_all if u["is_vip"]),
+        "free_users": sum(1 for u in serialized_all if not u["is_vip"]),
+        "pending_users": sum(1 for u in serialized_all if u["approval_status"] == "pending"),
+        "approved_users": sum(1 for u in serialized_all if u["approval_status"] == "approved"),
+    }
+
+    q_clean = q.strip().lower()
+    filtered = []
+    for u in serialized_all:
+        if plan != "ALL" and u["plan"] != plan:
+            continue
+        if status != "ALL" and u["approval_status"] != status:
+            continue
+        if q_clean and (q_clean not in u["email"].lower() and q_clean not in u["display_name"].lower()):
+            continue
+        filtered.append(u)
+
+    return {
+        "admin": admin_user.email,
+        "stats": stats,
+        "items": filtered,
+    }
+
+
+@router.patch("/admin/users/{user_id}", tags=["Admin"])
+def admin_patch_user(
+    user_id: int,
+    payload: dict,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    db: Session = Depends(get_db),
+):
+    admin_user = require_super_admin(db, authorization)
+    updated = admin_update_member(
+        db,
+        admin_user,
+        user_id,
+        plan=payload.get("plan"),
+        approval_status=payload.get("approval_status"),
+        is_active=payload.get("is_active"),
+        admin_note=payload.get("admin_note"),
+    )
+    return {"user": updated}
+
+
+@router.post("/admin/users/{user_id}/approve-vip", tags=["Admin"])
+def admin_approve_vip(
+    user_id: int,
+    payload: dict | None = None,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    db: Session = Depends(get_db),
+):
+    """一鍵審批註冊會員於未參加商用繳費下直接升級 VIP"""
+    admin_user = require_super_admin(db, authorization)
+    note = (payload or {}).get("admin_note")
+    updated = admin_update_member(
+        db,
+        admin_user,
+        user_id,
+        plan="vip",
+        approval_status="approved",
+        admin_note=note,
+    )
+    return {"status": "approved_vip", "user": updated}
+
+
+@router.post("/admin/users/{user_id}/revoke-vip", tags=["Admin"])
+def admin_revoke_vip(
+    user_id: int,
+    payload: dict | None = None,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    db: Session = Depends(get_db),
+):
+    """降回免費版會員"""
+    admin_user = require_super_admin(db, authorization)
+    note = (payload or {}).get("admin_note")
+    updated = admin_update_member(
+        db,
+        admin_user,
+        user_id,
+        plan="free",
+        approval_status=(payload or {}).get("approval_status", "approved"),
+        admin_note=note,
+    )
+    return {"status": "revoked_vip", "user": updated}
+
+
+@router.get("/admin/permissions", tags=["Admin"])
+def admin_get_permissions(
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    db: Session = Depends(get_db),
+):
+    admin_user = require_super_admin(db, authorization)
+    return {"admin": admin_user.email, "free_permissions": get_free_permissions(db)}
+
+
+@router.put("/admin/permissions", tags=["Admin"])
+def admin_put_permissions(
+    payload: dict,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    db: Session = Depends(get_db),
+):
+    admin_user = require_super_admin(db, authorization)
+    updated = update_free_permissions(db, admin_user, payload or {})
+    return {"status": "saved", "admin": admin_user.email, "free_permissions": updated}
 
 
 @router.get("/quotes/batch", tags=["Realtime"])

@@ -15,7 +15,7 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from config import get_settings
-from models.entities import User
+from models.entities import SystemConfig, User
 
 logger = logging.getLogger(__name__)
 
@@ -103,24 +103,49 @@ def decode_access_token(token: str) -> dict[str, Any]:
         raise HTTPException(status_code=401, detail="登入憑證無效或已過期，請重新登入") from exc
 
 
-def serialize_user(user: User) -> dict[str, Any]:
+def get_super_admin_emails() -> set[str]:
+    raw = get_settings().super_admin_emails or ""
+    return {e.strip().lower() for e in raw.split(",") if e.strip()}
+
+
+def is_super_admin_email(email: str | None) -> bool:
+    return bool(email) and email.strip().lower() in get_super_admin_emails()
+
+
+def serialize_user(user: User, include_admin_fields: bool = False) -> dict[str, Any]:
     groups = None
     if user.watchlist_json:
         try:
             groups = json.loads(user.watchlist_json)
         except Exception:
             groups = None
-    return {
+    super_admin = is_super_admin_email(user.email)
+    effective_plan = "vip" if (super_admin or user.plan == "vip") else "free"
+    data = {
         "id": user.id,
         "email": user.email,
         "display_name": user.display_name,
         "auth_provider": user.auth_provider,
         "avatar_url": user.avatar_url or "",
-        "plan": user.plan or "free",
-        "is_vip": (user.plan == "vip"),
+        "plan": effective_plan,
+        "is_vip": (effective_plan == "vip"),
+        "is_super_admin": super_admin,
+        "approval_status": "approved" if super_admin else (user.approval_status or "pending"),
+        "vip_source": "super_admin" if super_admin else (user.vip_source or ""),
         "watchlist_groups": groups,
         "created_at": user.created_at.isoformat() if user.created_at else None,
+        "last_login_at": user.last_login_at.isoformat() if user.last_login_at else None,
     }
+    if include_admin_fields:
+        data.update(
+            {
+                "is_active": bool(user.is_active),
+                "vip_approved_by": user.vip_approved_by or "",
+                "vip_approved_at": user.vip_approved_at.isoformat() if user.vip_approved_at else None,
+                "admin_note": user.admin_note or "",
+            }
+        )
+    return data
 
 
 def register_local_user(db: Session, email: str, password: str, display_name: str = "") -> dict[str, Any]:
@@ -134,12 +159,15 @@ def register_local_user(db: Session, email: str, password: str, display_name: st
         raise HTTPException(status_code=409, detail="此 Email 已經註冊過，請直接登入或使用 Google 登入")
 
     name = display_name.strip() or clean_email.split("@")[0]
+    super_admin = is_super_admin_email(clean_email)
     user = User(
         email=clean_email,
         display_name=name[:100],
         password_hash=hash_password(password),
         auth_provider="local",
-        plan="free",  # 預設一律為免費版；VIP 留待商用上架時補齊付費驗證
+        plan="vip" if super_admin else "free",  # 一般會員預設免費版；超級總管自動具備完整權限
+        approval_status="approved" if super_admin else "pending",
+        vip_source="super_admin" if super_admin else "",
     )
     db.add(user)
     db.commit()
@@ -212,6 +240,7 @@ def login_with_google_id_token(
             user.avatar_url = avatar
         user.last_login_at = _utcnow_naive()
     else:
+        super_admin = is_super_admin_email(email)
         user = User(
             email=email,
             display_name=name,
@@ -219,7 +248,9 @@ def login_with_google_id_token(
             auth_provider="google",
             google_sub=sub,
             avatar_url=avatar,
-            plan="free",  # 首次 Google 登入一律預設免費版
+            plan="vip" if super_admin else "free",  # 首次 Google 登入一般會員一律預設免費版
+            approval_status="approved" if super_admin else "pending",
+            vip_source="super_admin" if super_admin else "",
         )
         db.add(user)
 
@@ -238,3 +269,125 @@ def get_user_from_bearer(db: Session, authorization: str | None) -> User:
     if not user:
         raise HTTPException(status_code=401, detail="找不到對應會員帳號，請重新登入")
     return user
+
+
+def require_super_admin(db: Session, authorization: str | None) -> User:
+    """強制驗證超級總管身份（johngerlee@gmail.com），非超級總管一律回 403"""
+    user = get_user_from_bearer(db, authorization)
+    if not is_super_admin_email(user.email):
+        raise HTTPException(status_code=403, detail="權限不足：僅限超級總管帳號存取管理後台")
+    return user
+
+
+def admin_update_member(
+    db: Session,
+    admin_user: User,
+    target_user_id: int,
+    *,
+    plan: str | None = None,
+    approval_status: str | None = None,
+    is_active: bool | None = None,
+    admin_note: str | None = None,
+) -> dict[str, Any]:
+    """超級總管審批註冊會員：可在未參加商用繳費情況下直接核准升級為 VIP 會員或降回免費版"""
+    target = db.query(User).filter_by(id=target_user_id).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="找不到該會員帳號")
+
+    if is_super_admin_email(target.email):
+        if is_active is False or plan == "free" or approval_status == "rejected":
+            raise HTTPException(status_code=400, detail="無法停用或降級超級總管帳號")
+
+    if plan is not None:
+        if plan not in ("free", "vip"):
+            raise HTTPException(status_code=400, detail="plan 必須為 free 或 vip")
+        target.plan = plan
+        if plan == "vip":
+            target.approval_status = approval_status or "approved"
+            target.vip_source = "admin_approved"
+            target.vip_approved_by = admin_user.email
+            target.vip_approved_at = _utcnow_naive()
+        else:
+            target.vip_source = ""
+            target.vip_approved_by = ""
+            target.vip_approved_at = None
+
+    if approval_status is not None:
+        if approval_status not in ("pending", "approved", "rejected"):
+            raise HTTPException(status_code=400, detail="approval_status 無效")
+        target.approval_status = approval_status
+        if approval_status == "rejected":
+            target.plan = "free"
+            target.vip_source = ""
+
+    if is_active is not None:
+        target.is_active = bool(is_active)
+
+    if admin_note is not None:
+        target.admin_note = str(admin_note).strip()[:255]
+
+    db.commit()
+    db.refresh(target)
+    return serialize_user(target, include_admin_fields=True)
+
+
+# 預設免費會員開放權限（即時分時／K 線等基本功能預設全面開放，總管可於後台即時調整）
+DEFAULT_FREE_PERMISSIONS: dict[str, Any] = {
+    "free_intraday_kline": True,       # 即時分時走勢／多週期 K 線（基本功能開放免費會員）
+    "free_major_weekly": True,         # 大股東週報與 15 級距
+    "free_inst_margin": True,          # 三大法人／資券／當沖／借券／籌碼分布
+    "free_fundamentals": True,         # 營收／獲利／股利／基本面
+    "free_broker_reports": True,       # 分點日報與分點主力
+    "free_vip_strategies": False,      # 進階 VIP 策略（預設限 VIP，總管可隨時開放）
+    "free_show_banner": True,          # 免費版底部方案橫幅
+    "free_watchlist_max_groups": 2,    # 免費會員自選群組數量上限
+}
+
+
+def get_free_permissions(db: Session) -> dict[str, Any]:
+    merged = dict(DEFAULT_FREE_PERMISSIONS)
+    row = db.query(SystemConfig).filter_by(key="free_permissions").first()
+    if row and row.value_json:
+        try:
+            saved = json.loads(row.value_json)
+            if isinstance(saved, dict):
+                for k, default_v in DEFAULT_FREE_PERMISSIONS.items():
+                    if k in saved:
+                        if isinstance(default_v, bool):
+                            merged[k] = bool(saved[k])
+                        elif isinstance(default_v, int):
+                            merged[k] = max(1, min(99, int(saved[k])))
+        except Exception:
+            pass
+    return merged
+
+
+def update_free_permissions(db: Session, admin_user: User, patch: dict[str, Any]) -> dict[str, Any]:
+    current = get_free_permissions(db)
+    for k, default_v in DEFAULT_FREE_PERMISSIONS.items():
+        if k in patch:
+            if isinstance(default_v, bool):
+                current[k] = bool(patch[k])
+            elif isinstance(default_v, int):
+                try:
+                    current[k] = max(1, min(99, int(patch[k])))
+                except (TypeError, ValueError):
+                    pass
+
+    row = db.query(SystemConfig).filter_by(key="free_permissions").first()
+    raw_json = json.dumps(current, ensure_ascii=False)
+    if row:
+        row.value_json = raw_json
+        row.updated_by = admin_user.email
+        row.updated_at = _utcnow_naive()
+    else:
+        db.add(
+            SystemConfig(
+                key="free_permissions",
+                value_json=raw_json,
+                updated_by=admin_user.email,
+                updated_at=_utcnow_naive(),
+            )
+        )
+    db.commit()
+    return current

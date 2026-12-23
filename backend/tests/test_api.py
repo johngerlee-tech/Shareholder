@@ -852,5 +852,100 @@ def test_auth_register_login_google_free_plan_and_watchlist_sync(client: TestCli
     assert "openAuthModal" in app_js and "/auth/register" in app_js and "/auth/google" in app_js
 
 
+def test_super_admin_console_vip_approval_and_dynamic_permissions(client: TestClient):
+    # 1. 一般會員登入後嘗試存取管理後台 API -> 必須嚴格拒絕 (403)
+    normal = client.post("/api/v1/auth/login", json={"email": "investor@example.com", "password": "secret123"}).json()
+    normal_token = normal["access_token"]
+    normal_uid = normal["user"]["id"]
+    assert normal["user"]["is_super_admin"] is False
+    assert normal["user"]["approval_status"] == "pending"
+
+    assert client.get("/api/v1/admin/users", headers={"Authorization": f"Bearer {normal_token}"}).status_code == 403
+    assert client.get("/api/v1/admin/permissions", headers={"Authorization": f"Bearer {normal_token}"}).status_code == 403
+    assert client.post(
+        f"/api/v1/admin/users/{normal_uid}/approve-vip",
+        headers={"Authorization": f"Bearer {normal_token}"},
+    ).status_code == 403
+
+    # 2. 超級總管 johngerlee@gmail.com 註冊並取得總管憑證
+    admin_reg = client.post(
+        "/api/v1/auth/register",
+        json={"email": "johngerlee@gmail.com", "password": "admin-password-123", "display_name": "超級總管"},
+    )
+    assert admin_reg.status_code == 200
+    admin_body = admin_reg.json()
+    admin_token = admin_body["access_token"]
+    assert admin_body["user"]["is_super_admin"] is True
+    assert admin_body["user"]["is_vip"] is True
+
+    # 3. 總管查詢會員清單，看到待審批一般會員
+    ulist = client.get("/api/v1/admin/users", headers={"Authorization": f"Bearer {admin_token}"})
+    assert ulist.status_code == 200
+    assert ulist.json()["stats"]["total_users"] >= 2
+    assert any(u["email"] == "investor@example.com" and u["approval_status"] == "pending" for u in ulist.json()["items"])
+
+    # 4. 總管一鍵審批一般會員於免商用繳費下升級 VIP
+    up = client.post(
+        f"/api/v1/admin/users/{normal_uid}/approve-vip",
+        headers={"Authorization": f"Bearer {admin_token}"},
+        json={"admin_note": "親友團特批免繳費 VIP"},
+    )
+    assert up.status_code == 200
+    up_user = up.json()["user"]
+    assert up_user["plan"] == "vip"
+    assert up_user["is_vip"] is True
+    assert up_user["vip_source"] == "admin_approved"
+    assert up_user["vip_approved_by"] == "johngerlee@gmail.com"
+    assert up_user["admin_note"] == "親友團特批免繳費 VIP"
+
+    # 5. 一般會員升 VIP 後立即解鎖無限自選群組（3 組通過）
+    me_vip = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {normal_token}"}).json()["user"]
+    assert me_vip["is_vip"] is True and me_vip["vip_source"] == "admin_approved"
+    wl3 = client.put(
+        "/api/v1/auth/watchlist",
+        headers={"Authorization": f"Bearer {normal_token}"},
+        json={"groups": [{"id": "g1"}, {"id": "g2"}, {"id": "g3"}]},
+    )
+    assert wl3.status_code == 200
+
+    # 6. 總管調整回免費版 + 設定後台免費會員開放權限（即時分時/K線預設 True，自選群組上限改為 4）
+    rev = client.post(f"/api/v1/admin/users/{normal_uid}/revoke-vip", headers={"Authorization": f"Bearer {admin_token}"})
+    assert rev.status_code == 200 and rev.json()["user"]["plan"] == "free"
+
+    p_get = client.get("/api/v1/admin/permissions", headers={"Authorization": f"Bearer {admin_token}"})
+    assert p_get.status_code == 200
+    assert p_get.json()["free_permissions"]["free_intraday_kline"] is True
+
+    p_put = client.put(
+        "/api/v1/admin/permissions",
+        headers={"Authorization": f"Bearer {admin_token}"},
+        json={"free_intraday_kline": True, "free_vip_strategies": True, "free_watchlist_max_groups": 4},
+    )
+    assert p_put.status_code == 200
+    assert p_put.json()["free_permissions"]["free_watchlist_max_groups"] == 4
+    assert p_put.json()["free_permissions"]["free_vip_strategies"] is True
+
+    # 確認 /auth/config 即時同步後台權限，且免費會員現在可儲存 4 組自選群組
+    cfg = client.get("/api/v1/auth/config").json()
+    assert cfg["free_permissions"]["free_intraday_kline"] is True
+    assert cfg["free_permissions"]["free_watchlist_max_groups"] == 4
+    wl4 = client.put(
+        "/api/v1/auth/watchlist",
+        headers={"Authorization": f"Bearer {normal_token}"},
+        json={"groups": [{"id": "g1"}, {"id": "g2"}, {"id": "g3"}, {"id": "g4"}]},
+    )
+    assert wl4.status_code == 200
+
+    # 7. 驗證獨立 /admin 頁面可存取（帶 no-store）且主 App index.html 不含管理後台入口
+    adm_page = client.get("/admin")
+    assert adm_page.status_code == 200
+    assert "no-store" in adm_page.headers.get("cache-control", "")
+    assert "johngerlee@gmail.com" in adm_page.text
+    assert "免費會員開放權限設定" in adm_page.text
+    app_html = client.get("/app").text
+    assert "/admin" not in app_html
+
+
+
 
 

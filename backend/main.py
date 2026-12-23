@@ -83,6 +83,11 @@ def create_app() -> FastAPI:
         def pwa_sw():
             return FileResponse(pwa_dir / "sw.js", media_type="application/javascript", headers=no_cache_headers)
 
+        @app.api_route("/admin", methods=["GET", "HEAD"], include_in_schema=False)
+        @app.api_route("/admin/", methods=["GET", "HEAD"], include_in_schema=False)
+        def admin_console():
+            return FileResponse(pwa_dir / "admin.html", headers=no_cache_headers)
+
         app.mount("/app", StaticFiles(directory=str(pwa_dir), html=True), name="pwa")
 
     @app.api_route("/", methods=["GET", "HEAD"], tags=["System"])

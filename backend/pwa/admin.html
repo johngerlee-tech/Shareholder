@@ -1,0 +1,457 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>籌碼追追追｜超級總管管理後台</title>
+  <meta name="robots" content="noindex, nofollow" />
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --card: #141c2b;
+      --elev: #1c2638;
+      --border: rgba(255, 255, 255, 0.09);
+      --text: #f3f6fc;
+      --sub: #8b9bb4;
+      --gold: #f5b52e;
+      --up: #ef4444;
+      --down: #22c55e;
+      --blue: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang TC", "Noto Sans TC", sans-serif;
+      min-height: 100dvh;
+    }
+    .wrap { max-width: 980px; margin: 0 auto; padding: 16px; }
+    .topbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 12px 16px; background: var(--card); border-bottom: 1px solid var(--border);
+      position: sticky; top: 0; z-index: 20;
+    }
+    .title { font-size: 16px; font-weight: 800; display: flex; align-items: center; gap: 8px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 14px; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 14px; }
+    @media (max-width: 640px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } }
+    .kpi-val { font-size: 24px; font-weight: 800; font-variant-numeric: tabular-nums; margin-top: 4px; }
+    .sub { color: var(--sub); }
+    .gold { color: var(--gold); }
+    .input {
+      width: 100%; background: var(--elev); color: var(--text);
+      border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; font-size: 14px;
+    }
+    .btn {
+      border: 1px solid var(--border); background: var(--elev); color: var(--text);
+      border-radius: 8px; padding: 7px 12px; font-size: 12px; font-weight: 700; cursor: pointer;
+    }
+    .btn:hover { filter: brightness(1.12); }
+    .btn-gold { background: var(--gold); color: #0b0f17; border-color: var(--gold); }
+    .btn-green { background: rgba(34, 197, 94, 0.18); color: #4ade80; border-color: rgba(34, 197, 94, 0.4); }
+    .btn-red { background: rgba(239, 68, 68, 0.18); color: #f87171; border-color: rgba(239, 68, 68, 0.4); }
+    .badge {
+      display: inline-block; font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 6px;
+    }
+    .b-vip { background: rgba(245, 181, 46, 0.2); color: var(--gold); }
+    .b-free { background: rgba(56, 189, 248, 0.16); color: var(--blue); }
+    .b-pend { background: rgba(251, 146, 60, 0.22); color: #fb923c; }
+    .b-ok { background: rgba(34, 197, 94, 0.18); color: #4ade80; }
+    .b-rej { background: rgba(239, 68, 68, 0.2); color: #f87171; }
+    .filter-bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+    .chip {
+      background: var(--card); color: var(--sub); border: 1px solid var(--border);
+      border-radius: 999px; padding: 6px 12px; font-size: 12px; font-weight: 700; cursor: pointer;
+    }
+    .chip.active { background: rgba(245, 181, 46, 0.2); border-color: var(--gold); color: var(--gold); }
+    .member-row {
+      background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+      padding: 12px 14px; margin-bottom: 10px;
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px;
+    }
+    .member-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+    .hidden { display: none !important; }
+    .toast {
+      position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%);
+      background: #1e293b; color: #fff; border: 1px solid rgba(245, 181, 46, 0.45);
+      padding: 10px 18px; border-radius: 999px; font-size: 13px; font-weight: 700; z-index: 99;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="title">
+      <span>🛡️</span>
+      <span>籌碼追追追｜超級總管管理後台</span>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center">
+      <span id="admin-badge" class="sub" style="font-size:12px"></span>
+      <a href="/app" class="btn" style="text-decoration:none">← 返回看盤 App</a>
+      <button id="btn-admin-logout" class="btn btn-red hidden">登出</button>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <!-- 未登入或非超級總管驗證畫面 -->
+    <section id="login-view" class="card" style="max-width:420px;margin:40px auto">
+      <h2 style="margin:0 0 6px;font-size:18px">超級總管身份驗證</h2>
+      <p class="sub" style="font-size:12px;margin:0 0 14px;line-height:1.5">
+        此管理後台僅供超級總管帳號（<strong>johngerlee@gmail.com</strong>）存取，一般會員無法檢視或操作。
+      </p>
+      <div style="display:grid;gap:10px">
+        <input id="adm-email" class="input" type="email" value="johngerlee@gmail.com" placeholder="超級總管 Email" />
+        <input id="adm-pass" class="input" type="password" placeholder="密碼" />
+        <div id="adm-err" style="color:var(--up);font-size:12px;display:none"></div>
+        <button id="btn-adm-login" class="btn btn-gold" style="padding:11px;font-size:14px">登入管理後台</button>
+        <div id="adm-google-slot" style="display:flex;justify-content:center;margin-top:4px"></div>
+      </div>
+    </section>
+
+    <!-- 超級總管會員審批與權限設定主控台 -->
+    <section id="dashboard-view" class="hidden">
+      <div class="filter-bar" style="margin-bottom:14px">
+        <button class="chip active" data-adm-tab="members">👥 註冊會員審批與 VIP 升級</button>
+        <button class="chip" data-adm-tab="perms">⚙️ 免費會員開放權限設定</button>
+      </div>
+
+      <div id="tab-members">
+        <div class="kpi-grid">
+          <div class="card"><div class="sub" style="font-size:12px">總註冊會員</div><div id="kpi-total" class="kpi-val">0</div></div>
+          <div class="card"><div class="sub" style="font-size:12px">待審批會員</div><div id="kpi-pending" class="kpi-val" style="color:#fb923c">0</div></div>
+          <div class="card"><div class="sub" style="font-size:12px">VIP 會員（含特批）</div><div id="kpi-vip" class="kpi-val gold">0</div></div>
+          <div class="card"><div class="sub" style="font-size:12px">免費版會員</div><div id="kpi-free" class="kpi-val" style="color:var(--blue)">0</div></div>
+        </div>
+
+        <div class="card" style="margin-bottom:14px">
+          <div class="filter-bar">
+            <input id="search-member" class="input" style="max-width:300px" placeholder="搜尋會員 Email 或暱稱..." />
+            <button class="chip active" data-filter="all">全部會員</button>
+            <button class="chip" data-filter="pending">⏳ 待審批</button>
+            <button class="chip" data-filter="vip">👑 VIP 會員</button>
+            <button class="chip" data-filter="free">免費版</button>
+            <button id="btn-reload-users" class="btn" style="margin-left:auto">🔄 重新整理</button>
+          </div>
+          <div class="sub" style="font-size:11px">
+            💡 點擊「<strong>審批升級 VIP（免繳費）</strong>」可立即核准註冊會員於未參加商用繳費的情況下升級為 VIP 權限；會員重開 App 立即生效。
+          </div>
+        </div>
+
+        <div id="member-list"></div>
+      </div>
+
+      <div id="tab-perms" class="hidden">
+        <div class="card" style="max-width:640px">
+          <h3 style="margin:0 0 6px;font-size:16px">⚙️ 免費會員開放權限設定（即時生效）</h3>
+          <p class="sub" style="font-size:12px;margin:0 0 14px;line-height:1.5">
+            即時分時走勢與多週期 K 線預設為基本功能開放免費會員使用；總管可依營運階段隨時開關各項進階分頁與免費自選群組上限（VIP 與超級總管不受限制）。
+          </p>
+          <div id="perms-form" style="display:grid;gap:10px;font-size:13px">
+            <label style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--border)">
+              <div><div><strong>即時分時走勢 ／ 多週期 K 線</strong>（基本看盤功能）</div><div class="sub" style="font-size:11px">1分/5分/15分/30分/60分/日/週/月 K 線與五檔分時</div></div>
+              <input id="p-intraday-kline" type="checkbox" checked />
+            </label>
+            <label style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--border)">
+              <div><div><strong>大股東週報與集保 15 級距</strong></div><div class="sub" style="font-size:11px">週頻率大戶／散戶雙軸圖與 6×6 張數門檻切換</div></div>
+              <input id="p-major-weekly" type="checkbox" checked />
+            </label>
+            <label style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--border)">
+              <div><div><strong>三大法人／資券／當沖／借券／籌碼分布</strong></div><div class="sub" style="font-size:11px">每日外資投信自營商、融資融券、當沖損益與借券餘額</div></div>
+              <input id="p-inst-margin" type="checkbox" checked />
+            </label>
+            <label style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--border)">
+              <div><div><strong>營收／獲利／股利／基本面</strong></div><div class="sub" style="font-size:11px">近 3 年月營收、季 EPS 三率比較表與歷年股利殖利率</div></div>
+              <input id="p-fundamentals" type="checkbox" checked />
+            </label>
+            <label style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--border)">
+              <div><div><strong>券商分點日報與分點主力</strong></div><div class="sub" style="font-size:11px">多天期買賣 Top10 分點與 Top3～Top20 集中度</div></div>
+              <input id="p-broker-reports" type="checkbox" checked />
+            </label>
+            <label style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--border)">
+              <div><div><strong>開放「進階 VIP 策略模型」給免費會員</strong></div><div class="sub" style="font-size:11px">關閉時免費會員僅可使用基礎策略（預設關閉）</div></div>
+              <input id="p-vip-strategies" type="checkbox" />
+            </label>
+            <label style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--border)">
+              <div><div><strong>顯示免費版底部方案橫幅</strong></div><div class="sub" style="font-size:11px">關閉可讓免費會員介面更精簡無提示條</div></div>
+              <input id="p-show-banner" type="checkbox" checked />
+            </label>
+            <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0">
+              <div><div><strong>免費會員自選群組上限</strong></div><div class="sub" style="font-size:11px">預設 2 組（VIP 與超級總管不限組數）</div></div>
+              <input id="p-max-groups" class="input" type="number" min="1" max="99" value="2" style="width:90px;text-align:center" />
+            </div>
+            <button id="btn-save-perms" class="btn btn-gold" style="padding:11px;font-size:14px;margin-top:4px">💾 儲存全站開放權限設定</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script>
+    (() => {
+      const API = "/api/v1";
+      const TOKEN_KEY = "chip_auth_token_v1";
+      const USER_KEY = "chip_auth_user_v1";
+      const $ = (s) => document.querySelector(s);
+      const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+      let token = "";
+      try { token = JSON.parse(localStorage.getItem(TOKEN_KEY) || '""'); } catch { token = ""; }
+      let activeFilter = "all";
+      let searchQ = "";
+      let toastTimer = null;
+
+      function showToast(msg) {
+        const el = $("#toast");
+        el.textContent = msg;
+        el.classList.remove("hidden");
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => el.classList.add("hidden"), 2500);
+      }
+
+      async function api(path, opts = {}) {
+        const res = await fetch(`${API}${path}`, {
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            ...(opts.headers || {})
+          },
+          ...opts
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+        return data;
+      }
+
+      async function loadMembers() {
+        let plan = "ALL", status = "ALL";
+        if (activeFilter === "pending") status = "pending";
+        else if (activeFilter === "vip") plan = "vip";
+        else if (activeFilter === "free") plan = "free";
+
+        const qs = new URLSearchParams({ q: searchQ, plan, status }).toString();
+        const res = await api(`/admin/users?${qs}`);
+        $("#admin-badge").textContent = `總管：${res.admin}`;
+        $("#kpi-total").textContent = res.stats.total_users;
+        $("#kpi-pending").textContent = res.stats.pending_users;
+        $("#kpi-vip").textContent = res.stats.vip_users;
+        $("#kpi-free").textContent = res.stats.free_users;
+
+        const box = $("#member-list");
+        if (!res.items.length) {
+          box.innerHTML = '<div class="card sub" style="text-align:center;padding:36px">目前無符合條件的註冊會員</div>';
+          return;
+        }
+
+        box.innerHTML = res.items.map((u) => {
+          const stBadge = u.approval_status === "approved"
+            ? '<span class="badge b-ok">已審批</span>'
+            : (u.approval_status === "rejected" ? '<span class="badge b-rej">已駁回</span>' : '<span class="badge b-pend">待審批</span>');
+          const planBadge = u.is_super_admin
+            ? '<span class="badge b-vip">🛡️ 超級總管</span>'
+            : (u.is_vip ? `<span class="badge b-vip">👑 VIP${u.vip_source === "admin_approved" ? "（特批免繳費）" : ""}</span>` : '<span class="badge b-free">免費版</span>');
+          const prov = u.auth_provider === "google" ? "Google 認證" : "Email 註冊";
+          const created = (u.created_at || "").replace("T", " ").slice(0, 16);
+          const approvedInfo = u.vip_approved_by ? `・核准人：${esc(u.vip_approved_by)}` : "";
+
+          return `
+            <div class="member-row" style="opacity:${u.is_active ? 1 : 0.55}">
+              <div style="min-width:240px;flex:1">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                  <strong style="font-size:15px">${esc(u.display_name)}</strong>
+                  ${planBadge}
+                  ${stBadge}
+                  ${!u.is_active ? '<span class="badge b-rej">已停用</span>' : ""}
+                </div>
+                <div class="sub" style="font-size:12px;margin-top:4px;font-family:monospace">${esc(u.email)} ・ ${prov}</div>
+                <div class="sub" style="font-size:11px;margin-top:3px">註冊：${created}${approvedInfo}</div>
+                ${u.admin_note ? `<div class="gold" style="font-size:11px;margin-top:3px">備註：${esc(u.admin_note)}</div>` : ""}
+              </div>
+              <div class="member-actions">
+                ${u.is_super_admin ? '<span class="sub" style="font-size:11px">最高管理權限</span>' : `
+                  ${!u.is_vip
+                    ? `<button class="btn btn-gold" data-act="vip" data-id="${u.id}">👑 審批升級 VIP（免繳費）</button>`
+                    : `<button class="btn btn-red" data-act="free" data-id="${u.id}">⬇ 降回免費版</button>`}
+                  ${u.approval_status === "pending" ? `<button class="btn btn-green" data-act="approve_free" data-id="${u.id}">✓ 核准（免費）</button>` : ""}
+                  <button class="btn" data-act="note" data-id="${u.id}" data-cur-note="${esc(u.admin_note)}">✎ 備註</button>
+                  <button class="btn" data-act="toggle_active" data-id="${u.id}" data-active="${u.is_active ? "1" : "0"}">${u.is_active ? "停用" : "啟用"}</button>
+                `}
+              </div>
+            </div>
+          `;
+        }).join("");
+
+        box.querySelectorAll("[data-act]").forEach((btn) => {
+          btn.onclick = async () => {
+            const id = Number(btn.dataset.id);
+            const act = btn.dataset.act;
+            try {
+              if (act === "vip") {
+                await api(`/admin/users/${id}/approve-vip`, { method: "POST", body: JSON.stringify({}) });
+                showToast("✅ 已審批升級為 VIP 會員（免商用繳費）！");
+              } else if (act === "free") {
+                await api(`/admin/users/${id}/revoke-vip`, { method: "POST", body: JSON.stringify({}) });
+                showToast("已將會員調整回免費版");
+              } else if (act === "approve_free") {
+                await api(`/admin/users/${id}`, { method: "PATCH", body: JSON.stringify({ approval_status: "approved", plan: "free" }) });
+                showToast("已核准註冊（免費版）");
+              } else if (act === "note") {
+                const nextNote = prompt("輸入總管備註（例：親友團特批 VIP）：", btn.dataset.curNote || "");
+                if (nextNote === null) return;
+                await api(`/admin/users/${id}`, { method: "PATCH", body: JSON.stringify({ admin_note: nextNote }) });
+                showToast("已更新總管備註");
+              } else if (act === "toggle_active") {
+                const cur = btn.dataset.active === "1";
+                await api(`/admin/users/${id}`, { method: "PATCH", body: JSON.stringify({ is_active: !cur }) });
+                showToast(cur ? "已停用該帳號" : "已重新啟用該帳號");
+              }
+              await loadMembers();
+            } catch (err) {
+              showToast(`操作失敗：${err.message}`);
+            }
+          };
+        });
+      }
+
+      async function loadPermissions() {
+        const res = await api("/admin/permissions");
+        const p = res.free_permissions || {};
+        $("#p-intraday-kline").checked = p.free_intraday_kline !== false;
+        $("#p-major-weekly").checked = p.free_major_weekly !== false;
+        $("#p-inst-margin").checked = p.free_inst_margin !== false;
+        $("#p-fundamentals").checked = p.free_fundamentals !== false;
+        $("#p-broker-reports").checked = p.free_broker_reports !== false;
+        $("#p-vip-strategies").checked = Boolean(p.free_vip_strategies);
+        $("#p-show-banner").checked = p.free_show_banner !== false;
+        $("#p-max-groups").value = Number(p.free_watchlist_max_groups || 2);
+      }
+
+      document.querySelectorAll("[data-adm-tab]").forEach((btn) => {
+        btn.onclick = () => {
+          const tab = btn.dataset.admTab;
+          document.querySelectorAll("[data-adm-tab]").forEach((x) => x.classList.toggle("active", x === btn));
+          $("#tab-members").classList.toggle("hidden", tab !== "members");
+          $("#tab-perms").classList.toggle("hidden", tab !== "perms");
+          if (tab === "perms") loadPermissions().catch((e) => showToast(e.message));
+        };
+      });
+
+      $("#btn-save-perms").onclick = async () => {
+        try {
+          await api("/admin/permissions", {
+            method: "PUT",
+            body: JSON.stringify({
+              free_intraday_kline: $("#p-intraday-kline").checked,
+              free_major_weekly: $("#p-major-weekly").checked,
+              free_inst_margin: $("#p-inst-margin").checked,
+              free_fundamentals: $("#p-fundamentals").checked,
+              free_broker_reports: $("#p-broker-reports").checked,
+              free_vip_strategies: $("#p-vip-strategies").checked,
+              free_show_banner: $("#p-show-banner").checked,
+              free_watchlist_max_groups: Number($("#p-max-groups").value || 2)
+            })
+          });
+          showToast("✅ 全站免費會員開放權限已儲存並立即生效！");
+        } catch (err) {
+          showToast(`儲存失敗：${err.message}`);
+        }
+      };
+
+      function showDashboard() {
+        $("#login-view").classList.add("hidden");
+        $("#dashboard-view").classList.remove("hidden");
+        $("#btn-admin-logout").classList.remove("hidden");
+        loadMembers().catch((e) => showToast(e.message));
+        loadPermissions().catch(() => {});
+      }
+
+      function showLogin(errMsg = "") {
+        $("#dashboard-view").classList.add("hidden");
+        $("#login-view").classList.remove("hidden");
+        $("#btn-admin-logout").classList.add("hidden");
+        const err = $("#adm-err");
+        if (errMsg) { err.textContent = errMsg; err.style.display = "block"; }
+        else err.style.display = "none";
+      }
+
+      async function verifySession() {
+        if (!token) { showLogin(); return; }
+        try {
+          const me = await api("/auth/me");
+          if (me?.user?.is_super_admin) {
+            localStorage.setItem(USER_KEY, JSON.stringify(me.user));
+            showDashboard();
+          } else {
+            showLogin(`目前登入帳號（${me?.user?.email || "未知"}）並非超級總管，請切換至 johngerlee@gmail.com 登入。`);
+          }
+        } catch {
+          showLogin();
+        }
+      }
+
+      $("#btn-adm-login").onclick = async () => {
+        const email = $("#adm-email").value.trim();
+        const password = $("#adm-pass").value;
+        try {
+          const res = await api("/auth/login", { method: "POST", body: JSON.stringify({ email, password }) });
+          if (!res.user?.is_super_admin) {
+            showLogin("權限不足：僅限超級總管 johngerlee@gmail.com 登入管理後台");
+            return;
+          }
+          token = res.access_token;
+          localStorage.setItem(TOKEN_KEY, JSON.stringify(token));
+          localStorage.setItem(USER_KEY, JSON.stringify(res.user));
+          showDashboard();
+        } catch (err) {
+          showLogin(err.message);
+        }
+      };
+
+      $("#btn-admin-logout").onclick = () => {
+        token = "";
+        localStorage.removeItem(TOKEN_KEY);
+        localStorage.removeItem(USER_KEY);
+        showLogin("已登出管理後台");
+      };
+
+      document.querySelectorAll("[data-filter]").forEach((c) => {
+        c.onclick = () => {
+          activeFilter = c.dataset.filter;
+          document.querySelectorAll("[data-filter]").forEach((x) => x.classList.toggle("active", x === c));
+          loadMembers();
+        };
+      });
+      $("#search-member").oninput = (e) => { searchQ = e.target.value.trim(); loadMembers(); };
+      $("#btn-reload-users").onclick = () => loadMembers().then(() => showToast("已重新整理會員清單"));
+
+      // 若已設 Google Client ID 則自動載入總管 Google 登入按鈕
+      api("/auth/config").then((cfg) => {
+        if (cfg.google_enabled && cfg.google_client_id) {
+          const tryRender = () => {
+            if (!window.google?.accounts?.id) { setTimeout(tryRender, 300); return; }
+            window.google.accounts.id.initialize({
+              client_id: cfg.google_client_id,
+              callback: async (resp) => {
+                try {
+                  const res = await api("/auth/google", { method: "POST", body: JSON.stringify({ id_token: resp.credential }) });
+                  if (!res.user?.is_super_admin) { showLogin("僅限超級總管帳號存取管理後台"); return; }
+                  token = res.access_token;
+                  localStorage.setItem(TOKEN_KEY, JSON.stringify(token));
+                  localStorage.setItem(USER_KEY, JSON.stringify(res.user));
+                  showDashboard();
+                } catch (e) { showLogin(e.message); }
+              }
+            });
+            window.google.accounts.id.renderButton($("#adm-google-slot"), { theme: "filled_black", size: "large", width: 320 });
+          };
+          tryRender();
+        }
+      }).catch(() => {});
+
+      verifySession();
+    })();
+  </script>
+</body>
+</html>

@@ -48,6 +48,7 @@ class Settings(BaseSettings):
     # 會員認證與 Google OAuth 登入設定（商用 VIP 金流留待上架時補齊）
     auth_jwt_secret: str = ""
     google_client_id: str = ""
+    super_admin_emails: str = "johngerlee@gmail.com"
 
     @property
     def resolved_database_url(self) -> str:

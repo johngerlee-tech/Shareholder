@@ -51,6 +51,11 @@ def init_db() -> None:
         ("daily_institutional", "sbl_balance", "INTEGER DEFAULT 0"),
         ("daily_institutional", "sbl_change", "INTEGER DEFAULT 0"),
         ("daily_institutional", "foreign_holding_pct", "DOUBLE PRECISION DEFAULT 0"),
+        ("users", "approval_status", "VARCHAR(24) DEFAULT 'pending'"),
+        ("users", "vip_source", "VARCHAR(32) DEFAULT ''"),
+        ("users", "vip_approved_by", "VARCHAR(255) DEFAULT ''"),
+        ("users", "vip_approved_at", "TIMESTAMP"),
+        ("users", "admin_note", "VARCHAR(255) DEFAULT ''"),
     ]
     if engine.dialect.name == "postgresql":
         # 先以唯讀查詢 information_schema 檢查目前結構（不取得任何表級排他鎖）

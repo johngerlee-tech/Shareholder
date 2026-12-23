@@ -268,8 +268,24 @@ class User(Base):
     auth_provider: Mapped[str] = mapped_column(String(32), default="local")  # local / google
     google_sub: Mapped[str | None] = mapped_column(String(128), unique=True, nullable=True, index=True)
     avatar_url: Mapped[str] = mapped_column(String(512), default="")
-    plan: Mapped[str] = mapped_column(String(16), default="free")  # free（預設）/ vip（商用上架後由金流核發）
+    plan: Mapped[str] = mapped_column(String(16), default="free")  # free（預設）/ vip（總管審批或商用上架核發）
+    approval_status: Mapped[str] = mapped_column(String(24), default="pending")  # pending / approved / rejected
+    vip_source: Mapped[str] = mapped_column(String(32), default="")  # "" / admin_approved / paid
+    vip_approved_by: Mapped[str] = mapped_column(String(255), default="")
+    vip_approved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    admin_note: Mapped[str] = mapped_column(String(255), default="")
     watchlist_json: Mapped[str] = mapped_column(Text, default="")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     last_login_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
+class SystemConfig(Base):
+    """全站可調系統設定（例如超級總管後台配置的免費會員開放權限）"""
+
+    __tablename__ = "system_configs"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value_json: Mapped[str] = mapped_column(Text, default="{}")
+    updated_by: Mapped[str] = mapped_column(String(255), default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)

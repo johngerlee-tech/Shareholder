@@ -85,14 +85,25 @@
   let lastMarketOpen = false;
   let tabRenderSeq = 0; // 全域分頁切換序號，徹底杜絕慢回應覆蓋新分頁
 
-  const PWA_VERSION = "v10";
+  const PWA_VERSION = "v11";
   const AUTH_TOKEN_KEY = "chip_auth_token_v1";
   const AUTH_USER_KEY = "chip_auth_user_v1";
+  const DEFAULT_PERMS = {
+    free_intraday_kline: true,
+    free_major_weekly: true,
+    free_inst_margin: true,
+    free_fundamentals: true,
+    free_broker_reports: true,
+    free_vip_strategies: false,
+    free_show_banner: true,
+    free_watchlist_max_groups: 2
+  };
   const auth = {
     token: loadJSON(AUTH_TOKEN_KEY, ""),
     user: loadJSON(AUTH_USER_KEY, null),
     googleEnabled: false,
-    googleClientId: ""
+    googleClientId: "",
+    permissions: { ...DEFAULT_PERMS, ...loadJSON("chip_free_perms_v1", {}) }
   };
   const defaultPushConfig = () => ({
     telegram_bot_token: "",
@@ -495,7 +506,23 @@
 
   function applyThemeAndVIP() {
     document.body.classList.toggle("light-theme", state.theme === "light");
-    $("#freemium-banner").classList.toggle("hidden", state.isVIP);
+    const banner = $("#freemium-banner");
+    const showBanner = !state.isVIP && auth.permissions.free_show_banner !== false;
+    banner.classList.toggle("hidden", !showBanner);
+    const maxG = Number(auth.permissions.free_watchlist_max_groups || 2);
+    const span = banner.querySelector("span");
+    if (span) span.textContent = `👑 籌碼追追追免費版：${maxG} 組自選群組・即時分時/K線免費看`;
+  }
+
+  function canAccessDetailSection(sec) {
+    if (state.isVIP || auth.user?.is_super_admin) return true;
+    const p = auth.permissions || DEFAULT_PERMS;
+    if (sec === "intraday" || sec === "kline") return p.free_intraday_kline !== false;
+    if (sec === "major") return p.free_major_weekly !== false;
+    if (sec === "broker_daily" || sec === "broker_mf") return p.free_broker_reports !== false;
+    if (sec === "inst" || sec === "margin" || sec === "day_trade" || sec === "sbl" || sec === "dist") return p.free_inst_margin !== false;
+    if (sec === "revenue" || sec === "earnings" || sec === "dividend" || sec === "fundamental") return p.free_fundamentals !== false;
+    return true;
   }
 
   function toggleWatch(sid, name = "") {
@@ -771,8 +798,9 @@
         };
       });
       $("#btn-add-group").onclick = () => {
-        const limit = state.isVIP ? 99 : 2;
-        if (state.groups.length >= limit) { showToast("免費版上限 2 組群組，至「設定通知」開啟 VIP 即可解鎖！"); return; }
+        const freeMax = Number(auth.permissions.free_watchlist_max_groups || 2);
+        const limit = state.isVIP ? 99 : freeMax;
+        if (state.groups.length >= limit) { showToast(`免費版上限 ${freeMax} 組群組（升級 VIP 可解鎖無限組）`); return; }
         openModal("新增自選群組", `
           <div style="display:grid;gap:10px">
             <input id="new-grp-name" class="input" placeholder="群組名稱（例：波段強勢股）" />
@@ -1099,7 +1127,7 @@
     if (mySeq !== tabRenderSeq || state.tab !== "strategy") return;
 
     const presetsHtml = st.presets.map((p) => {
-      const locked = p.is_vip_only && !state.isVIP;
+      const locked = p.is_vip_only && !state.isVIP && !auth.permissions.free_vip_strategies;
       const active = !st.customMode && st.selectedPresetId === p.id;
       return `
         <div class="strategy-card ${active ? "active" : ""}" style="opacity:${locked ? 0.68 : 1}" data-preset-id="${p.id}" data-locked="${locked ? "1" : "0"}">
@@ -1296,6 +1324,19 @@
     if (!body) return;
     const sid = state.activeStockId;
     const sec = state.detailSection;
+    if (!canAccessDetailSection(sec)) {
+      body.innerHTML = `
+        <div class="card" style="text-align:center;padding:28px 16px">
+          <div style="font-size:28px;margin-bottom:8px">🔒</div>
+          <div style="font-weight:700;font-size:15px;margin-bottom:6px">此進階分析功能目前限 VIP 會員使用</div>
+          <div class="sub" style="font-size:12px;line-height:1.5;margin-bottom:12px">即時分時走勢與多週期 K 線為免費基本功能，您可以自由切換檢視；如需開通 VIP 權限請洽管理員審批升級。</div>
+          <button class="btn-primary" style="max-width:200px" id="btn-back-kline">返回 K 線看盤</button>
+        </div>
+      `;
+      const bk = $("#btn-back-kline");
+      if (bk) bk.onclick = () => { state.detailSection = "kline"; renderDetailBody(info, mySeq); };
+      return;
+    }
     body.innerHTML = `<div class="loading-box"><div class="spinner"></div>載入資料與繪製圖表中...</div>`;
 
     try {
@@ -2137,9 +2178,14 @@
             </div>
           `}
           <div style="padding:8px 0;border-bottom:1px solid var(--border);font-size:12px">
-            <div>目前權限：<strong>${state.isVIP ? "VIP 專業版" : "免費版（預設）"}</strong></div>
-            <div class="sub" style="font-size:11px;margin-top:2px">VIP 進階策略與無限群組將於正式商用上架時開放訂閱認證</div>
+            <div>目前權限：<strong>${auth.user?.is_super_admin ? "🛡️ 超級總管（完整權限）" : (state.isVIP ? (auth.user?.vip_source === "admin_approved" ? "👑 VIP 會員（總管審批特准免繳費）" : "👑 VIP 專業版") : "免費版（預設）")}</strong></div>
+            <div class="sub" style="font-size:11px;margin-top:2px">${state.isVIP ? "已解鎖無限自選群組、VIP 進階策略與無廣告介面" : "VIP 進階策略與無限群組可由管理員審批升級，或於商用上架後訂閱"}</div>
           </div>
+          ${auth.user?.is_super_admin ? `
+            <div style="padding:10px 0;border-bottom:1px solid var(--border)">
+              <a href="/admin" class="btn-primary" style="display:block;text-align:center;text-decoration:none">🛡️ 開啟超級總管管理後台（會員審批／VIP升級） ↗</a>
+            </div>
+          ` : ""}
           <label style="display:flex;justify-content:space-between;align-items:center;padding:8px 0 2px;font-size:13px">
             <span>深色模式（護眼看盤）</span>
             <input id="chk-dark" type="checkbox" ${state.theme === "dark" ? "checked" : ""} />
@@ -2432,6 +2478,11 @@
       const cfg = await apiFetch("/auth/config");
       auth.googleEnabled = Boolean(cfg.google_enabled);
       auth.googleClientId = cfg.google_client_id || "";
+      if (cfg.free_permissions) {
+        auth.permissions = { ...DEFAULT_PERMS, ...cfg.free_permissions };
+        saveJSON("chip_free_perms_v1", auth.permissions);
+        applyThemeAndVIP();
+      }
     } catch {}
     if (auth.token) {
       try {
