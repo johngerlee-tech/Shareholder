@@ -539,3 +539,128 @@ def sync_tpex_daily_prices(db: Session, trade_date: date | None = None, payload_
     db.commit()
     logger.info("Synced %d TPEx daily prices for %s", updated, target_date)
     return updated
+
+
+TPEX_3INSTI_URL = "https://www.tpex.org.tw/openapi/v1/tpex_3insti_daily_trading"
+TPEX_MARGIN_URL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_margin_balance"
+
+
+def sync_tpex_institutional(db: Session, payload_override: list[dict] | None = None) -> int:
+    """抓取櫃買中心 OpenAPI 每日上櫃三大法人買賣超（讓上櫃股也能完整呈現於法人排行）"""
+    if payload_override is not None:
+        records = payload_override
+    else:
+        with httpx.Client(timeout=30.0, headers=HTTP_HEADERS) as client:
+            resp = client.get(TPEX_3INSTI_URL)
+            resp.raise_for_status()
+            records = resp.json()
+
+    if not records:
+        return 0
+
+    target_date = _parse_tw_date(records[0].get("Date"))
+    existing_stocks = {s[0] for s in db.query(Stock.stock_id).all()}
+    existing_inst = {
+        r.stock_id: r
+        for r in db.query(DailyInstitutional).filter(DailyInstitutional.trade_date == target_date).all()
+    }
+    updated = 0
+
+    for row in records:
+        stock_id = str(row.get("SecuritiesCompanyCode") or "").strip()
+        if not stock_id or stock_id not in existing_stocks:
+            continue
+
+        # 欄位鍵名可能含空白，統一模糊擷取外資／投信／自營商／合計差額（單位：股 -> 張）
+        f_val = (
+            row.get("ForeignInvestorsIncludeMainlandAreaInvestors-Difference")
+            or row.get("ForeignInvestorsInclude MainlandAreaInvestors-Difference")
+            or row.get("Foreign Investors include Mainland Area Investors (Foreign Dealers excluded)-Difference")
+            or 0
+        )
+        t_val = row.get("SecuritiesInvestmentTrustCompanies-Difference") or 0
+        d_val = row.get("Dealers-Difference") or 0
+        tot_val = row.get("TotalDifference")
+
+        foreign_net = _to_int(f_val) // 1000
+        trust_net = _to_int(t_val) // 1000
+        dealer_net = _to_int(d_val) // 1000
+        total_net = (_to_int(tot_val) // 1000) if tot_val is not None else (foreign_net + trust_net + dealer_net)
+
+        rec = existing_inst.get(stock_id)
+        if rec:
+            rec.foreign_net = foreign_net
+            rec.trust_net = trust_net
+            rec.dealer_net = dealer_net
+            rec.total_inst_net = total_net
+        else:
+            db.add(
+                DailyInstitutional(
+                    stock_id=stock_id,
+                    trade_date=target_date,
+                    foreign_net=foreign_net,
+                    trust_net=trust_net,
+                    dealer_net=dealer_net,
+                    total_inst_net=total_net,
+                )
+            )
+        updated += 1
+
+    db.commit()
+    logger.info("Synced %d TPEx institutional rows for %s", updated, target_date)
+    return updated
+
+
+def sync_tpex_margin_trading(db: Session, payload_override: list[dict] | None = None) -> int:
+    """抓取櫃買中心 OpenAPI 每日上櫃融資融券餘額與增減（單位已為張）"""
+    if payload_override is not None:
+        records = payload_override
+    else:
+        with httpx.Client(timeout=30.0, headers=HTTP_HEADERS) as client:
+            resp = client.get(TPEX_MARGIN_URL)
+            resp.raise_for_status()
+            records = resp.json()
+
+    if not records:
+        return 0
+
+    target_date = _parse_tw_date(records[0].get("Date"))
+    existing_stocks = {s[0] for s in db.query(Stock.stock_id).all()}
+    existing_inst = {
+        r.stock_id: r
+        for r in db.query(DailyInstitutional).filter(DailyInstitutional.trade_date == target_date).all()
+    }
+    updated = 0
+
+    for row in records:
+        stock_id = str(row.get("SecuritiesCompanyCode") or "").strip()
+        if not stock_id or stock_id not in existing_stocks:
+            continue
+
+        m_prev = _to_int(row.get("MarginPurchaseBalancePreviousDay"))
+        m_curr = _to_int(row.get("MarginPurchaseBalance"))
+        s_prev = _to_int(row.get("ShortSaleBalancePreviousDay"))
+        s_curr = _to_int(row.get("ShortSaleBalance"))
+
+        rec = existing_inst.get(stock_id)
+        if rec:
+            rec.margin_balance = m_curr
+            rec.margin_change = m_curr - m_prev
+            rec.short_balance = s_curr
+            rec.short_change = s_curr - s_prev
+        else:
+            db.add(
+                DailyInstitutional(
+                    stock_id=stock_id,
+                    trade_date=target_date,
+                    margin_balance=m_curr,
+                    margin_change=m_curr - m_prev,
+                    short_balance=s_curr,
+                    short_change=s_curr - s_prev,
+                )
+            )
+        updated += 1
+
+    db.commit()
+    logger.info("Synced %d TPEx margin trading rows for %s", updated, target_date)
+    return updated

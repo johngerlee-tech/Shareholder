@@ -419,26 +419,52 @@ def _batch_tdcc_summaries(
 
 
 def _batch_institutional_recent(
-    db: Session, stock_ids: list[str], period_days: int
-) -> dict[str, list[DailyInstitutional]]:
-    """批次取得最近 N 個交易日的三大法人與融資融券紀錄"""
+    db: Session,
+    stock_ids: list[str],
+    period_days: int,
+    require_margin: bool = False,
+) -> tuple[dict[str, list[DailyInstitutional]], date | None]:
+    """
+    批次取得最近 N 個「完整全市場交易日」的三大法人與融資融券紀錄。
+    關鍵修正：過濾掉因個股按需回補（如單日僅 2 檔 FinMind 紀錄）造成的不完整日期，
+    杜絕「1日排行只剩 1-2 筆」的嚴重異常！
+    """
     if not stock_ids:
-        return {}
-    recent_dates = [
-        r[0]
-        for r in db.query(DailyInstitutional.trade_date)
-        .distinct()
+        return {}, None
+
+    q = db.query(
+        DailyInstitutional.trade_date,
+        func.count(DailyInstitutional.stock_id).label("cnt"),
+    )
+    if require_margin:
+        q = q.filter(
+            (DailyInstitutional.margin_balance > 0)
+            | (DailyInstitutional.margin_change != 0)
+            | (DailyInstitutional.short_balance > 0)
+            | (DailyInstitutional.short_change != 0)
+        )
+    date_counts = (
+        q.group_by(DailyInstitutional.trade_date)
         .order_by(DailyInstitutional.trade_date.desc())
-        .limit(max(1, period_days))
+        .limit(max(25, period_days * 2))
         .all()
-    ]
-    if not recent_dates:
-        return {}
+    )
+    if not date_counts:
+        return {}, None
+
+    # 正式庫有完整盤後資料（單日 >= 50 檔）時，排除僅有零星 1~20 檔的不完整日期；
+    # 小型測試庫（總檔數 < 50）則保留全部有效日期。
+    max_cnt = max(c for _, c in date_counts)
+    min_complete = 50 if max_cnt >= 50 else 1
+    complete_dates = [d for d, c in date_counts if c >= min_complete][: max(1, period_days)]
+    if not complete_dates:
+        complete_dates = [d for d, _ in date_counts[: max(1, period_days)]]
+
     rows = (
         db.query(DailyInstitutional)
         .filter(
             DailyInstitutional.stock_id.in_(stock_ids),
-            DailyInstitutional.trade_date.in_(recent_dates),
+            DailyInstitutional.trade_date.in_(complete_dates),
         )
         .order_by(DailyInstitutional.trade_date.desc())
         .all()
@@ -446,7 +472,36 @@ def _batch_institutional_recent(
     grouped: dict[str, list[DailyInstitutional]] = defaultdict(list)
     for r in rows:
         grouped[r.stock_id].append(r)
-    return grouped
+    return grouped, complete_dates[0]
+
+
+def _batch_latest_day_trade(db: Session, stock_ids: list[str]) -> tuple[dict[str, DailyPrice], date | None]:
+    """取得最近一個有完整現股當沖資料（TWTB4U）的交易日行情，避免 15:30 前當沖排行變 0 筆"""
+    if not stock_ids:
+        return {}, None
+    date_counts = (
+        db.query(DailyPrice.trade_date, func.count(DailyPrice.stock_id))
+        .filter(DailyPrice.day_trade_ratio > 0)
+        .group_by(DailyPrice.trade_date)
+        .order_by(DailyPrice.trade_date.desc())
+        .limit(10)
+        .all()
+    )
+    if not date_counts:
+        return {}, None
+    max_cnt = max(c for _, c in date_counts)
+    min_complete = 20 if max_cnt >= 20 else 1
+    target_d = next((d for d, c in date_counts if c >= min_complete), date_counts[0][0])
+    rows = (
+        db.query(DailyPrice)
+        .filter(
+            DailyPrice.stock_id.in_(stock_ids),
+            DailyPrice.trade_date == target_d,
+            DailyPrice.day_trade_ratio > 0,
+        )
+        .all()
+    )
+    return {r.stock_id: r for r in rows}, target_d
 
 
 def compute_rankings(
@@ -498,11 +553,20 @@ def compute_rankings(
         "margin_change", "short_change",
     }
     fetch_days = 20 if dimension in ("foreign_streak", "trust_streak") else (1 if dimension in ("margin_change", "short_change") else period_days)
-    inst_map = (
-        _batch_institutional_recent(db, eligible_ids, period_days=fetch_days)
-        if dimension in inst_dims
-        else {}
-    )
+    inst_map: dict[str, list[DailyInstitutional]] = {}
+    effective_inst_date: date | None = None
+    if dimension in inst_dims:
+        inst_map, effective_inst_date = _batch_institutional_recent(
+            db,
+            eligible_ids,
+            period_days=fetch_days,
+            require_margin=dimension in ("margin_change", "short_change"),
+        )
+
+    day_trade_map: dict[str, DailyPrice] = {}
+    effective_dt_date: date | None = None
+    if dimension == "day_trade":
+        day_trade_map, effective_dt_date = _batch_latest_day_trade(db, eligible_ids)
 
     # 成交爆大量：批次取近 6 日成交量算 5 日均量倍數
     vol_avg_map: dict[str, float] = {}
@@ -552,11 +616,13 @@ def compute_rankings(
                 continue
             primary_val = chip.major_ratio_wow
             secondary_val = chip.major_ratio_pct
+            # 排序鍵以週增減為主、大戶持股比例為次（首次僅有 1 週資料時亦能依大戶集中度有序呈現）
+            sort_val = (primary_val, secondary_val if want_buy else -secondary_val)
             candidates.append(
                 {
                     "stock": s,
                     "price": latest_price,
-                    "sort_key": primary_val,
+                    "sort_key": sort_val,
                     "primary_label": f"{major_threshold_lots}張週增減",
                     "primary_value": primary_val,
                     "primary_display": f"{primary_val:+.2f}%",
@@ -678,19 +744,20 @@ def compute_rankings(
                 }
             )
         elif dimension == "day_trade":
-            if latest_price.day_trade_ratio <= 0:
+            dt_p = day_trade_map.get(s.stock_id) or latest_price
+            if dt_p.day_trade_ratio <= 0:
                 continue
             candidates.append(
                 {
                     "stock": s,
                     "price": latest_price,
-                    "sort_key": latest_price.day_trade_ratio,
+                    "sort_key": dt_p.day_trade_ratio,
                     "primary_label": "現股當沖率",
-                    "primary_value": latest_price.day_trade_ratio,
-                    "primary_display": f"{latest_price.day_trade_ratio:.1f}%",
+                    "primary_value": dt_p.day_trade_ratio,
+                    "primary_display": f"{dt_p.day_trade_ratio:.1f}%",
                     "secondary_label": "當沖量",
-                    "secondary_value": float(latest_price.day_trade_volume),
-                    "secondary_display": f"{latest_price.day_trade_volume:,d}張",
+                    "secondary_value": float(dt_p.day_trade_volume),
+                    "secondary_display": f"{dt_p.day_trade_volume:,d}張",
                     "target_tab": "technical",
                 }
             )
@@ -808,7 +875,14 @@ def compute_rankings(
     ]
 
     is_weekly = dimension == "tdcc_major"
-    ref_date = latest_tdcc if is_weekly else latest_trade
+    if is_weekly:
+        ref_date = latest_tdcc
+    elif dimension in inst_dims and effective_inst_date:
+        ref_date = effective_inst_date
+    elif dimension == "day_trade" and effective_dt_date:
+        ref_date = effective_dt_date
+    else:
+        ref_date = latest_trade
     date_label = (
         f"集保週更基準日：{ref_date.isoformat()}" if (is_weekly and ref_date)
         else (f"盤後日更基準日：{ref_date.isoformat()}" if ref_date else "尚無資料")
@@ -916,7 +990,8 @@ def run_strategy_screen(db: Session, req: StrategyScreenRequest) -> StrategyScre
     eligible_ids = [s.stock_id for s in eligible]
 
     tdcc_map = _batch_tdcc_summaries(db, eligible_ids, major_threshold_lots=effective.major_threshold_lots, weeks=6)
-    inst_map = _batch_institutional_recent(db, eligible_ids, period_days=5)
+    inst_map, _ = _batch_institutional_recent(db, eligible_ids, period_days=5)
+    tdcc_weeks_available = db.query(WeeklyTDCCChip.data_date).distinct().count()
     fund_rows = (
         db.query(Fundamental)
         .filter(Fundamental.stock_id.in_(eligible_ids))
@@ -954,13 +1029,18 @@ def run_strategy_screen(db: Session, req: StrategyScreenRequest) -> StrategyScre
         insider_pct = fund.insider_holding_pct if fund else 0.0
         insider_chg = fund.insider_change_pct if fund else 0.0
 
-        # 條件交集檢查
-        if chip.major_ratio_wow < effective.min_major_wow_pct:
-            continue
-        if chip.consecutive_major_up_weeks < effective.min_major_up_weeks:
-            continue
-        if effective.require_minor_down and chip.minor_ratio_wow >= 0:
-            continue
+        # 條件交集檢查（若資料庫首次同步尚僅有 1 週 TDCC，改以大戶高持股比例 >= 45% 取代週變動門檻，待下週五滿 2 週自動切換嚴格週增減）
+        single_week_tdcc = tdcc_weeks_available < 2
+        if single_week_tdcc:
+            if chip.major_ratio_pct < 45.0:
+                continue
+        else:
+            if chip.major_ratio_wow < effective.min_major_wow_pct:
+                continue
+            if chip.consecutive_major_up_weeks < effective.min_major_up_weeks:
+                continue
+            if effective.require_minor_down and chip.minor_ratio_wow >= 0:
+                continue
         if effective.require_insider_stable and insider_chg < -0.5:
             continue
         if insider_pct < effective.min_insider_pct:
@@ -972,7 +1052,11 @@ def run_strategy_screen(db: Session, req: StrategyScreenRequest) -> StrategyScre
         if effective.require_margin_up and margin_5d_chg <= 0:
             continue
 
-        reasons: list[str] = [f"{effective.major_threshold_lots}張大戶週變動 {chip.major_ratio_wow:+.2f}%"]
+        reasons: list[str] = (
+            [f"{effective.major_threshold_lots}張大戶集中 {chip.major_ratio_pct:.1f}%"]
+            if single_week_tdcc
+            else [f"{effective.major_threshold_lots}張大戶週變動 {chip.major_ratio_wow:+.2f}%"]
+        )
         if chip.consecutive_major_up_weeks >= 2:
             reasons.append(f"大戶連 {chip.consecutive_major_up_weeks} 週增持")
         if chip.minor_ratio_wow < 0:

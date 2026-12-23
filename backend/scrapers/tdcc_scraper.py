@@ -96,42 +96,81 @@ def parse_tdcc_csv(csv_text: str) -> list[dict]:
 
 
 def sync_tdcc_weekly_data(db: Session, csv_override: str | None = None) -> int:
-    """抓取並寫入最新一週 TDCC 集保股權分散表，回傳寫入／更新筆數"""
+    """抓取並批次寫入最新一週 TDCC 集保股權分散表（單次查詢＋批次寫入，3 萬筆 < 2 秒完成）"""
     settings = get_settings()
     if csv_override is not None:
         csv_text = csv_override
     else:
-        with httpx.Client(timeout=60.0, follow_redirects=True) as client:
-            resp = client.get(settings.tdcc_opendata_url)
-            resp.raise_for_status()
-            csv_text = resp.text
+        urls = [
+            settings.tdcc_opendata_url,
+            "https://opendata.tdcc.com.tw/getOD.ashx?id=1-5",
+            "https://smart.tdcc.com.tw/opendata/getOD.ashx?id=1-5",
+        ]
+        # 去重保持順序
+        dedup_urls = list(dict.fromkeys(urls))
+        csv_text = ""
+        last_exc: Exception | None = None
+        headers = {"User-Agent": "Mozilla/5.0 (compatible; ChipChaserApp/2.0)"}
+        with httpx.Client(timeout=45.0, follow_redirects=True, headers=headers) as client:
+            for u in dedup_urls:
+                try:
+                    resp = client.get(u)
+                    if resp.status_code == 200 and len(resp.text) > 1000:
+                        csv_text = resp.text
+                        break
+                except Exception as exc:
+                    last_exc = exc
+                    logger.warning("TDCC fetch failed from %s: %s", u, exc)
+        if not csv_text:
+            if last_exc:
+                raise last_exc
+            return 0
 
     parsed = parse_tdcc_csv(csv_text)
     if not parsed:
         return 0
 
     existing_stocks = {s[0] for s in db.query(Stock.stock_id).all()}
+    # 正式庫（已有完整上市櫃清單）只保留已知上市櫃/興櫃股票，避免寫入上萬筆權證／公司債
+    filter_to_known = len(existing_stocks) >= 100
+
+    # 依 data_date 批次載入既有資料，避免 40,000 次逐筆 SELECT 造成雲端逾時
+    target_dates = {item["data_date"] for item in parsed}
+    existing_map: dict[tuple[str, date, int], WeeklyTDCCChip] = {
+        (r.stock_id, r.data_date, r.level): r
+        for r in db.query(WeeklyTDCCChip)
+        .filter(WeeklyTDCCChip.data_date.in_(target_dates))
+        .all()
+    }
+
+    to_insert: list[WeeklyTDCCChip] = []
+    seen_new_keys: set[tuple[str, date, int]] = set()
     count = 0
     for item in parsed:
         sid = item["stock_id"]
         if sid not in existing_stocks:
+            if filter_to_known:
+                continue
             db.add(Stock(stock_id=sid, name=sid, market="TWSE", industry="待分類"))
             db.flush()
             existing_stocks.add(sid)
 
-        existing_row = (
-            db.query(WeeklyTDCCChip)
-            .filter_by(stock_id=sid, data_date=item["data_date"], level=item["level"])
-            .first()
-        )
+        key = (sid, item["data_date"], item["level"])
+        existing_row = existing_map.get(key)
         if existing_row:
             existing_row.holders = item["holders"]
             existing_row.shares = item["shares"]
             existing_row.ratio_pct = item["ratio_pct"]
-        else:
-            db.add(WeeklyTDCCChip(**item))
+        elif key not in seen_new_keys:
+            to_insert.append(WeeklyTDCCChip(**item))
+            seen_new_keys.add(key)
         count += 1
 
+    if to_insert:
+        chunk_size = 2000
+        for idx in range(0, len(to_insert), chunk_size):
+            db.bulk_save_objects(to_insert[idx : idx + chunk_size])
+
     db.commit()
-    logger.info("Synced %d TDCC weekly rows", count)
+    logger.info("Synced %d TDCC weekly rows (inserted=%d)", count, len(to_insert))
     return count

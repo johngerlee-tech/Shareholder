@@ -18,7 +18,7 @@ class Settings(BaseSettings):
     cache_ttl_seconds: int = 300
 
     # 外部 Open Data 端點
-    tdcc_opendata_url: str = "https://smart.tdcc.com.tw/opendata/getOD.ashx?id=1-5"
+    tdcc_opendata_url: str = "https://opendata.tdcc.com.tw/getOD.ashx?id=1-5"
     twse_stock_day_all_url: str = "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL"
     twse_t86_url: str = "https://www.twse.com.tw/rwd/zh/fund/T86?response=json&selectType=ALLBUT0999"
     tpex_daily_quotes_url: str = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_quotes"

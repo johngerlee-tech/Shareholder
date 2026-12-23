@@ -47,6 +47,8 @@ from scrapers.tdcc_scraper import sync_tdcc_weekly_data
 from scrapers.twse_tpex_scraper import (
     sync_market_overview,
     sync_tpex_daily_prices,
+    sync_tpex_institutional,
+    sync_tpex_margin_trading,
     sync_twse_daily_prices,
     sync_twse_institutional,
 )
@@ -109,7 +111,9 @@ def get_batch_realtime_quotes(
 
 @router.get("/market/overview", response_model=MarketOverviewDTO, tags=["Market"])
 def get_market_overview(db: Session = Depends(get_db)):
-    cached = cache_service.get_json("market:overview")
+    is_pg = engine.dialect.name == "postgresql"
+    cache_key = "market:overview:live" if is_pg else "market:overview"
+    cached = cache_service.get_json(cache_key)
     if cached:
         return MarketOverviewDTO(**cached)
 
@@ -118,16 +122,49 @@ def get_market_overview(db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="尚無大盤總覽資料")
     _, latest_tdcc = get_latest_dates(db)
 
+    trade_date = row.trade_date
+    taiex_close = row.taiex_close
+    taiex_change = row.taiex_change
+    taiex_change_pct = row.taiex_change_pct
+    tpex_close = row.tpex_close
+    tpex_change = row.tpex_change
+    tpex_change_pct = row.tpex_change_pct
+
+    # 雲端正式環境：即時覆寫官方 TWSE MIS 大盤／櫃買即時點數與日期，早上開盤一打開就是今天最新即時狀態！
+    if is_pg:
+        try:
+            from datetime import date as _date
+            live = fetch_batch_realtime_quotes(db, [])
+            tx = live.get("taiex")
+            tp = live.get("tpex")
+            if tx and tx.get("price", 0) > 0:
+                taiex_close = tx["price"]
+                taiex_change = tx["change"]
+                taiex_change_pct = tx["change_pct"]
+                if tx.get("trade_date"):
+                    try:
+                        live_d = _date.fromisoformat(tx["trade_date"])
+                        if live_d > trade_date:
+                            trade_date = live_d
+                    except ValueError:
+                        pass
+            if tp and tp.get("price", 0) > 0:
+                tpex_close = tp["price"]
+                tpex_change = tp["change"]
+                tpex_change_pct = tp["change_pct"]
+        except Exception:
+            pass
+
     dto = MarketOverviewDTO(
-        trade_date=row.trade_date,
+        trade_date=trade_date,
         tdcc_data_date=latest_tdcc,
-        taiex_close=row.taiex_close,
-        taiex_change=row.taiex_change,
-        taiex_change_pct=row.taiex_change_pct,
+        taiex_close=taiex_close,
+        taiex_change=taiex_change,
+        taiex_change_pct=taiex_change_pct,
         taiex_volume_billion=row.taiex_volume_billion,
-        tpex_close=row.tpex_close,
-        tpex_change=row.tpex_change,
-        tpex_change_pct=row.tpex_change_pct,
+        tpex_close=tpex_close,
+        tpex_change=tpex_change,
+        tpex_change_pct=tpex_change_pct,
         tpex_volume_billion=row.tpex_volume_billion,
         advancing_count=row.advancing_count,
         declining_count=row.declining_count,
@@ -143,7 +180,7 @@ def get_market_overview(db: Session = Depends(get_db)):
         tx_foreign_oi_change=row.tx_foreign_oi_change,
         mtx_retail_ratio_pct=row.mtx_retail_ratio_pct,
     )
-    cache_service.set_json("market:overview", dto.model_dump(mode="json"), ttl_seconds=120)
+    cache_service.set_json(cache_key, dto.model_dump(mode="json"), ttl_seconds=8 if is_pg else 120)
     return dto
 
 
@@ -162,7 +199,7 @@ def get_rankings(
     limit: int = Query(50, ge=1, le=200),
     db: Session = Depends(get_db),
 ):
-    return compute_rankings(
+    res = compute_rankings(
         db=db,
         market=market,
         dimension=dimension,
@@ -173,6 +210,21 @@ def get_rankings(
         major_threshold_lots=major_threshold_lots,
         limit=limit,
     )
+    if engine.dialect.name == "postgresql" and res.items:
+        try:
+            live = fetch_batch_realtime_quotes(db, [x.stock_id for x in res.items[:50]])
+            qmap = live.get("quotes") or {}
+            for item in res.items:
+                q = qmap.get(item.stock_id)
+                if q and q.get("price", 0) > 0:
+                    item.price = q["price"]
+                    item.change = q["change"]
+                    item.change_pct = q["change_pct"]
+                    if q.get("volume", 0) > 0:
+                        item.volume = q["volume"]
+        except Exception:
+            pass
+    return res
 
 
 @router.get("/stocks", response_model=list[StockSummaryDTO], tags=["Stocks"])
@@ -216,7 +268,7 @@ def search_stocks(
                     s.stock_id,
                 )
             )
-    return [
+    summaries = [
         build_stock_summary(
             db,
             s,
@@ -225,6 +277,21 @@ def search_stocks(
         )
         for s in stocks
     ]
+    if engine.dialect.name == "postgresql" and summaries and (ids or len(summaries) <= 25):
+        try:
+            live = fetch_batch_realtime_quotes(db, [x.stock_id for x in summaries[:50]])
+            qmap = live.get("quotes") or {}
+            for item in summaries:
+                q = qmap.get(item.stock_id)
+                if q and q.get("price", 0) > 0:
+                    item.price = q["price"]
+                    item.change = q["change"]
+                    item.change_pct = q["change_pct"]
+                    if q.get("volume", 0) > 0:
+                        item.volume = q["volume"]
+        except Exception:
+            pass
+    return summaries
 
 
 @router.get("/stocks/{stock_id}", response_model=StockDetailResponseDTO, tags=["Stocks"])
@@ -244,6 +311,18 @@ def get_stock_detail(
         major_threshold_lots=major_threshold_lots,
         minor_threshold_lots=minor_threshold_lots,
     )
+    if engine.dialect.name == "postgresql":
+        try:
+            live = fetch_batch_realtime_quotes(db, [stock_id])
+            q = (live.get("quotes") or {}).get(stock_id)
+            if q and q.get("price", 0) > 0:
+                summary.price = q["price"]
+                summary.change = q["change"]
+                summary.change_pct = q["change_pct"]
+                if q.get("volume", 0) > 0:
+                    summary.volume = q["volume"]
+        except Exception:
+            pass
     aligned = compute_aligned_chart(db, stock_id, major_threshold_lots, minor_threshold_lots, days=20)
 
     latest_inst = (
@@ -500,7 +579,21 @@ def get_strategy_presets(db: Session = Depends(get_db)):
 
 @router.post("/strategies/screen", response_model=StrategyScreenResponseDTO, tags=["Strategies"])
 def screen_strategies(payload: StrategyScreenRequest, db: Session = Depends(get_db)):
-    return run_strategy_screen(db, payload)
+    res = run_strategy_screen(db, payload)
+    if engine.dialect.name == "postgresql" and res.items:
+        try:
+            live = fetch_batch_realtime_quotes(db, [x.stock_id for x in res.items[:50]])
+            qmap = live.get("quotes") or {}
+            for item in res.items:
+                q = qmap.get(item.stock_id)
+                if q and q.get("price", 0) > 0:
+                    item.price = q["price"]
+                    item.change_pct = q["change_pct"]
+                    if q.get("volume", 0) > 0:
+                        item.volume = q["volume"]
+        except Exception:
+            pass
+    return res
 
 
 @router.get("/alerts", response_model=list[AlertRuleDTO], tags=["Alerts"])
@@ -649,9 +742,17 @@ def trigger_etl(
     if source == "tpex":
         return {"source": "tpex", "updated": sync_tpex_daily_prices(db)}
     if source == "twse_inst":
-        return {"source": "twse_inst", "updated": sync_twse_institutional(db)}
+        return {
+            "source": "twse_inst",
+            "twse": sync_twse_institutional(db),
+            "tpex": sync_tpex_institutional(db),
+        }
     if source == "margin":
-        return {"source": "margin", "updated": sync_twse_margin_trading(db)}
+        return {
+            "source": "margin",
+            "twse": sync_twse_margin_trading(db),
+            "tpex": sync_tpex_margin_trading(db),
+        }
     if source == "day_trade":
         return {"source": "day_trade", "updated": sync_twse_day_trading(db)}
     if source == "sbl":
@@ -660,14 +761,18 @@ def trigger_etl(
         return {"source": "qfiis", "updated": sync_twse_foreign_holdings(db)}
     if source == "warnings":
         return {"source": "warnings", "stats": sync_warnings_and_dispositions(db)}
-    # all_phase2: 一次執行全部官方進階籌碼（融資融券、當沖、借券、外資持股、注意/處置）並預熱排行快取
+    # all_phase2: 一次執行全部官方進階籌碼（含上市櫃法人、融資融券、當沖、借券、外資持股、注意/處置、TDCC 集保）並預熱排行快取
     res = {
         "source": "all_phase2",
+        "twse_inst": sync_twse_institutional(db),
+        "tpex_inst": sync_tpex_institutional(db),
         "margin": sync_twse_margin_trading(db),
+        "tpex_margin": sync_tpex_margin_trading(db),
         "day_trade": sync_twse_day_trading(db),
         "sbl": sync_twse_sbl(db),
         "qfiis": sync_twse_foreign_holdings(db),
         "warnings": sync_warnings_and_dispositions(db),
+        "tdcc": sync_tdcc_weekly_data(db),
     }
     res["warmed_rankings"] = warm_ranking_cache()
     return res

@@ -598,3 +598,86 @@ def test_cnyes_parser_numeric_search_and_full_ma60(client: TestClient):
     assert len(kbars) >= 60
     assert kbars[0]["ma60"] is not None and kbars[-1]["ma60"] is not None
 
+
+def test_tpex_inst_margin_tdcc_bulk_and_complete_date_filter(client: TestClient):
+    from datetime import date
+    from database import SessionLocal
+    from models.entities import DailyInstitutional, Stock
+    from scrapers.tdcc_scraper import sync_tdcc_weekly_data
+    from scrapers.twse_tpex_scraper import sync_tpex_institutional, sync_tpex_margin_trading
+    from services.cache import cache_service
+    from services.chip_engine import _batch_institutional_recent
+
+    db = SessionLocal()
+    try:
+        # 1. 上櫃三大法人與融資融券同步解析（使用樣本庫既有的 8069 元太）
+        inst_cnt = sync_tpex_institutional(
+            db,
+            payload_override=[
+                {
+                    "Date": "1151223",
+                    "SecuritiesCompanyCode": "8069",
+                    "ForeignInvestorsInclude MainlandAreaInvestors-Difference": "1500000",
+                    "SecuritiesInvestmentTrustCompanies-Difference": "300000",
+                    "Dealers-Difference": "-100000",
+                    "TotalDifference": "1700000",
+                }
+            ],
+        )
+        assert inst_cnt == 1
+        rec = db.query(DailyInstitutional).filter_by(stock_id="8069", trade_date=date(2026, 12, 23)).first()
+        assert rec is not None and rec.foreign_net == 1500 and rec.trust_net == 300 and rec.total_inst_net == 1700
+
+        m_cnt = sync_tpex_margin_trading(
+            db,
+            payload_override=[
+                {
+                    "Date": "1151223",
+                    "SecuritiesCompanyCode": "8069",
+                    "MarginPurchaseBalancePreviousDay": "10000",
+                    "MarginPurchaseBalance": "10450",
+                    "ShortSaleBalancePreviousDay": "500",
+                    "ShortSaleBalance": "460",
+                }
+            ],
+        )
+        assert m_cnt == 1
+        db.refresh(rec)
+        assert rec.margin_balance == 10450 and rec.margin_change == 450 and rec.short_change == -40
+
+        # 2. TDCC 批次 upsert 測試
+        csv_text = "\n".join(
+            [
+                "資料日期,證券代號,持股分級,人數,股數,占集保庫存數比例%",
+                "20261225,8069,1,12000,5000000,1.25",
+                "20261225,8069,15,120,650000000,68.40",
+            ]
+        )
+        assert sync_tdcc_weekly_data(db, csv_override=csv_text) == 2
+
+        # 3. 完整交易日過濾測試：模擬完整日有 60 筆，但新的一天只有 1 筆零星回補 -> 1日排行自動跳過不完整日期！
+        dummy_ids = [f"T{i:03d}" for i in range(60)]
+        for sid in dummy_ids:
+            if not db.query(Stock).filter_by(stock_id=sid).first():
+                db.add(Stock(stock_id=sid, name=sid, market="TWSE", industry="測試"))
+        db.flush()
+        for sid in dummy_ids:
+            db.add(DailyInstitutional(stock_id=sid, trade_date=date(2026, 12, 24), foreign_net=100, total_inst_net=100))
+        db.add(DailyInstitutional(stock_id="T000", trade_date=date(2026, 12, 25), foreign_net=999, total_inst_net=999))
+        db.commit()
+
+        grouped, used_d = _batch_institutional_recent(db, dummy_ids, period_days=1)
+        assert used_d == date(2026, 12, 24)
+        assert len(grouped) == 60
+        cache_service.clear()
+    finally:
+        db.close()
+
+    # 4. 驗證前端 app.js 已宣告 stocksMap、免橫滑排行分類與策略 2 欄網格
+    app_js = client.get("/app/app.js").text
+    assert "const stocksMap = {};" in app_js
+    assert "RANKING_CATEGORIES" in app_js
+    assert "strategy-grid" in app_js
+    assert "tabRenderSeq" in app_js
+
+

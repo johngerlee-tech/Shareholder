@@ -49,12 +49,19 @@ def _record_live_tick(stock_id: str, trade_date_str: str, time_str: str, price: 
     _LIVE_INTRADAY_TICKS[stock_id] = (trade_date_str, pts)
 
 
+def _parse_mis_date_iso(d_str: str | None) -> str:
+    s = str(d_str or "").strip()
+    if len(s) == 8 and s.isdigit():
+        return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
+    return ""
+
+
 def fetch_batch_realtime_quotes(db: Session, stock_ids: list[str]) -> dict:
     """
-    透過官方 TWSE MIS 單次批次抓取大盤（加權 t00、櫃買 o00）＋ 最多 40 檔個股即時報價！
-    附 4 秒快取避免高頻重複打交易所，供前端盤中每 5 秒動態跳動更新。
+    透過官方 TWSE MIS 單次批次抓取大盤（加權 t00、櫃買 o00）＋ 最多 50 檔個股即時報價！
+    附 4 秒快取避免高頻重複打交易所，供前端盤中每 5 秒動態跳動與後端即時覆寫使用。
     """
-    clean_ids = [s.strip() for s in stock_ids if s.strip()][:40]
+    clean_ids = list(dict.fromkeys(s.strip() for s in stock_ids if s.strip()))[:50]
     cache_key = f"mis:batch:{','.join(sorted(clean_ids))}"
     cached = cache_service.get_json(cache_key)
     if cached:
@@ -80,17 +87,29 @@ def fetch_batch_realtime_quotes(db: Session, stock_ids: list[str]) -> dict:
     }
 
     try:
-        url = f"https://mis.twse.com.tw/stock/api/getStockInfo.jsp?ex_ch={'|'.join(channels)}&json=1&delay=0"
+        # 每次請求最多送 30 檔避免 URL 過長或 MIS 忽略後段
+        idx_channels = ["tse_t00.tw", "otc_o00.tw"]
+        stock_channels = channels[2:]
+        batches: list[list[str]] = [idx_channels + stock_channels[:28]]
+        if len(stock_channels) > 28:
+            batches.append(stock_channels[28:50])
+
         with httpx.Client(timeout=6.0, headers=HTTP_HEADERS) as client:
-            r = client.get(url)
-            if r.status_code == 200:
+            for ch_group in batches:
+                if not ch_group:
+                    continue
+                url = f"https://mis.twse.com.tw/stock/api/getStockInfo.jsp?ex_ch={'|'.join(ch_group)}&json=1&delay=0"
+                r = client.get(url)
+                if r.status_code != 200:
+                    continue
                 for m in r.json().get("msgArray") or []:
                     code = str(m.get("c") or "").strip()
                     prev_c = _safe_float(m.get("y"))
                     last_p = _safe_float(m.get("z"))
                     if last_p <= 0:
                         bids = _split_mis_levels(m.get("b"), m.get("g"))
-                        last_p = bids[0]["price"] if bids else prev_c
+                        asks = _split_mis_levels(m.get("a"), m.get("f"))
+                        last_p = bids[0]["price"] if bids else (asks[0]["price"] if asks else prev_c)
                     if last_p <= 0:
                         continue
                     chg = round(last_p - prev_c, 2) if prev_c > 0 else 0.0
@@ -109,6 +128,7 @@ def fetch_batch_realtime_quotes(db: Session, stock_ids: list[str]) -> dict:
                         "open": round(_safe_float(m.get("o"), last_p), 2),
                         "high": round(_safe_float(m.get("h"), last_p), 2),
                         "low": round(_safe_float(m.get("l"), last_p), 2),
+                        "trade_date": _parse_mis_date_iso(d_str),
                         "updated_time": f"{d_str} {t_str}".strip(),
                     }
                     if code == "t00":

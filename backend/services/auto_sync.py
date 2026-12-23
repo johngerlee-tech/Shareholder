@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import func
 
 from database import SessionLocal
-from models.entities import DailyPrice
+from models.entities import DailyInstitutional, DailyPrice, WeeklyTDCCChip
 from scrapers.phase2_scraper import (
     sync_twse_day_trading,
     sync_twse_foreign_holdings,
@@ -18,6 +18,8 @@ from scrapers.phase2_scraper import (
 from scrapers.tdcc_scraper import sync_tdcc_weekly_data
 from scrapers.twse_tpex_scraper import (
     sync_tpex_daily_prices,
+    sync_tpex_institutional,
+    sync_tpex_margin_trading,
     sync_twse_daily_prices,
     sync_twse_institutional,
 )
@@ -30,7 +32,7 @@ TAIPEI_TZ = timezone(timedelta(hours=8))
 _CATCHUP_LOCK = threading.Lock()
 _CATCHUP_RUNNING = False
 _LAST_CATCHUP_ATTEMPT = 0.0
-_CATCHUP_COOLDOWN_SEC = 900  # 15 分鐘內不重複自動補更
+_CATCHUP_COOLDOWN_SEC = 600  # 10 分鐘內不重複自動補更
 
 
 def warm_ranking_cache() -> int:
@@ -49,22 +51,43 @@ def warm_ranking_cache() -> int:
     return warmed
 
 
-def _run_catchup_worker(include_tdcc: bool = False) -> None:
+def _safe_run(label: str, fn, *args, **kwargs) -> None:
+    try:
+        res = fn(*args, **kwargs)
+        logger.info("Auto-catchup [%s] -> %s", label, res)
+    except Exception:
+        logger.exception("Auto-catchup [%s] failed", label)
+
+
+def _run_catchup_worker(
+    sync_prices: bool = True,
+    sync_inst: bool = True,
+    sync_margin: bool = True,
+    include_tdcc: bool = False,
+) -> None:
     global _CATCHUP_RUNNING
     try:
         db = SessionLocal()
         try:
-            logger.info("Auto-catchup ETL started (include_tdcc=%s)", include_tdcc)
-            sync_twse_daily_prices(db)
-            sync_tpex_daily_prices(db)
-            sync_twse_institutional(db)
-            sync_twse_margin_trading(db)
-            sync_twse_day_trading(db)
-            sync_twse_sbl(db)
-            sync_twse_foreign_holdings(db)
-            sync_warnings_and_dispositions(db)
+            logger.info(
+                "Auto-catchup ETL started (prices=%s, inst=%s, margin=%s, tdcc=%s)",
+                sync_prices, sync_inst, sync_margin, include_tdcc,
+            )
+            if sync_prices:
+                _safe_run("twse_prices", sync_twse_daily_prices, db)
+                _safe_run("tpex_prices", sync_tpex_daily_prices, db)
+            if sync_inst:
+                _safe_run("twse_inst", sync_twse_institutional, db)
+                _safe_run("tpex_inst", sync_tpex_institutional, db)
+                _safe_run("day_trade", sync_twse_day_trading, db)
+                _safe_run("qfiis", sync_twse_foreign_holdings, db)
+                _safe_run("warnings", sync_warnings_and_dispositions, db)
+            if sync_margin:
+                _safe_run("twse_margin", sync_twse_margin_trading, db)
+                _safe_run("tpex_margin", sync_tpex_margin_trading, db)
+                _safe_run("sbl", sync_twse_sbl, db)
             if include_tdcc:
-                sync_tdcc_weekly_data(db)
+                _safe_run("tdcc", sync_tdcc_weekly_data, db)
             cache_service.clear()
         finally:
             db.close()
@@ -79,13 +102,17 @@ def _run_catchup_worker(include_tdcc: bool = False) -> None:
 
 def maybe_trigger_daily_catchup(include_tdcc: bool = False, force: bool = False) -> bool:
     """
-    盤後智慧過期自動補更（Auto-Catchup）：
-    若已過台北時間週一～五 14:45，且資料庫 latest_trade_date 仍落後今日（或資料庫全空），
-    自動於背景非同步執行一次當日盤後全量同步，避免因排程未跑而停留在昨天！
+    分階段智慧過期自動補更（Auto-Catchup）：
+    針對交易所不同資料公布時段獨立檢查完整性，杜絕「14:45 抓完收盤價後就不再抓三大法人／當沖／融資融券／集保」的問題：
+    1) 收盤行情（MI_INDEX + TPEx）：週一～五 14:35 後若落後今日（或資料庫空）即補抓
+    2) 三大法人＋當沖＋外資持股＋注意處置：週一～五 15:35 後若最新交易日法人筆數 < 200 或當沖筆數 < 50 即補抓
+    3) 融資融券＋借券：週一～五 21:00 後若最新交易日融資筆數 < 200 即補抓
+    4) TDCC 週集保：只要資料庫無集保資料，或距離上次集保日期 >= 7 天（含週末），立即補抓！
     """
     global _CATCHUP_RUNNING, _LAST_CATCHUP_ATTEMPT
     now_ts = time.time()
     now_tw = datetime.now(TAIPEI_TZ)
+    hm = now_tw.hour * 100 + now_tw.minute
 
     with _CATCHUP_LOCK:
         if _CATCHUP_RUNNING:
@@ -93,28 +120,74 @@ def maybe_trigger_daily_catchup(include_tdcc: bool = False, force: bool = False)
         if not force and (now_ts - _LAST_CATCHUP_ATTEMPT) < _CATCHUP_COOLDOWN_SEC:
             return False
 
-        # 檢查是否需要補更
-        need_sync = force
-        if not need_sync:
+        need_prices = force
+        need_inst = force
+        need_margin = force
+        need_tdcc = include_tdcc or force
+
+        if not force:
             db = SessionLocal()
             try:
-                latest_d = db.query(func.max(DailyPrice.trade_date)).scalar()
+                latest_price_d = db.query(func.max(DailyPrice.trade_date)).scalar()
+                latest_tdcc_d = db.query(func.max(WeeklyTDCCChip.data_date)).scalar()
+
+                if latest_price_d is None:
+                    need_prices = True
+                    need_inst = True
+                    need_margin = True
+                else:
+                    if now_tw.weekday() < 5 and hm >= 1435 and latest_price_d < now_tw.date():
+                        need_prices = True
+
+                    # 檢查最新收盤日是否已完整同步三大法人／當沖／融資融券
+                    is_today_price = latest_price_d == now_tw.date()
+                    inst_cnt = (
+                        db.query(DailyInstitutional)
+                        .filter(DailyInstitutional.trade_date == latest_price_d)
+                        .count()
+                    )
+                    dt_cnt = (
+                        db.query(DailyPrice)
+                        .filter(DailyPrice.trade_date == latest_price_d, DailyPrice.day_trade_ratio > 0)
+                        .count()
+                    )
+                    margin_cnt = (
+                        db.query(DailyInstitutional)
+                        .filter(
+                            DailyInstitutional.trade_date == latest_price_d,
+                            DailyInstitutional.margin_balance > 0,
+                        )
+                        .count()
+                    )
+
+                    # 若為今天行情，需待 15:35 後才要求三大法人／當沖、21:00 後才要求融資；
+                    # 若是過去交易日仍缺資料，隨時直接補齊！
+                    if (not is_today_price or hm >= 1535) and (inst_cnt < 200 or dt_cnt < 50):
+                        need_inst = True
+                    if (not is_today_price or hm >= 2100) and margin_cnt < 200:
+                        need_margin = True
+
+                # TDCC 集保表若全空或超過 7 天沒更新，隨時背景補齊
+                if latest_tdcc_d is None or (now_tw.date() - latest_tdcc_d).days >= 7:
+                    need_tdcc = True
             finally:
                 db.close()
 
-            if latest_d is None:
-                need_sync = True
-            elif now_tw.weekday() < 5:
-                after_close = (now_tw.hour > 14) or (now_tw.hour == 14 and now_tw.minute >= 45)
-                if after_close and latest_d < now_tw.date():
-                    need_sync = True
-
-        if not need_sync:
+        if not (need_prices or need_inst or need_margin or need_tdcc):
             return False
 
         _CATCHUP_RUNNING = True
         _LAST_CATCHUP_ATTEMPT = now_ts
 
-    t = threading.Thread(target=_run_catchup_worker, kwargs={"include_tdcc": include_tdcc}, daemon=True)
+    t = threading.Thread(
+        target=_run_catchup_worker,
+        kwargs={
+            "sync_prices": need_prices,
+            "sync_inst": need_inst,
+            "sync_margin": need_margin,
+            "include_tdcc": need_tdcc,
+        },
+        daemon=True,
+    )
     t.start()
     return True

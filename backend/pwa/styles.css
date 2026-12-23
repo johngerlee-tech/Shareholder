@@ -610,6 +610,57 @@ html, body {
   box-shadow: 0 0 6px #22c55e;
 }
 
+/* 排行分類維度雙層免橫滑選擇器 */
+.dim-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.dim-chip {
+  background: var(--bg-card);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  transition: border-color 0.15s, background-color 0.15s;
+}
+.dim-chip.active {
+  background: rgba(245, 181, 46, 0.2);
+  border-color: var(--gold);
+  color: var(--gold);
+  font-weight: 700;
+}
+
+/* 精選策略 2 欄直覺卡片網格（免橫向拖曳） */
+.strategy-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.strategy-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 11px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.strategy-card.active {
+  border-color: var(--gold);
+  background: rgba(245, 181, 46, 0.08);
+  box-shadow: 0 0 0 1px rgba(245, 181, 46, 0.28);
+}
+
 /* Loading 骨架提示 */
 .loading-box {
   text-align: center;
