@@ -946,6 +946,29 @@ def test_super_admin_console_vip_approval_and_dynamic_permissions(client: TestCl
     assert "/admin" not in app_html
 
 
+def test_tdcc_major_ranking_sparklines_and_exclude_etf(client: TestClient):
+    # 1. 千張大股東週更排行：回傳 prev_close、sparkline、且排除 00xxx ETF
+    r = client.get("/api/v1/rankings?market=ALL&dimension=tdcc_major&limit=50")
+    assert r.status_code == 200
+    items = r.json()["items"]
+    assert len(items) > 0
+    assert all(not it["stock_id"].startswith("00") for it in items)
+    assert items[0]["primary_label"] == "千張增減%"
+    assert items[0]["prev_close"] > 0
+    assert len(items[0]["sparkline"]) >= 2
+
+    # 2. 批次即時分時走勢縮圖 API (/api/v1/quotes/sparklines)
+    sp = client.get("/api/v1/quotes/sparklines?ids=2330,8069")
+    assert sp.status_code == 200
+    assert "sparklines" in sp.json()
+    assert len(sp.json()["sparklines"].get("2330", [])) >= 4
+
+    # 3. 確認前端排行版面已含即時走勢縮圖欄與千張增加%表頭
+    app_js = client.get("/app/app.js").text
+    assert "col-spark" in app_js and "loadLiveSparklines" in app_js and "千張增加%" in app_js
+
+
+
 
 
 

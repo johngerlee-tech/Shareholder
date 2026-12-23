@@ -104,6 +104,7 @@ class RankingItemDTO(BaseModel):
     name: str
     market: str
     price: float
+    prev_close: float = 0.0
     change: float
     change_pct: float
     volume: int
@@ -116,6 +117,7 @@ class RankingItemDTO(BaseModel):
     secondary_value: float
     secondary_display: str
     target_tab: Literal["chips", "technical", "fundamental"] = "chips"
+    sparkline: list[float] = Field(default_factory=list)
 
 
 class RankingResponseDTO(BaseModel):

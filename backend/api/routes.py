@@ -93,6 +93,7 @@ from services.fundamentals_service import (
 )
 from services.history_sync import ensure_real_stock_history, purge_demo_seed_data
 from services.realtime_and_news import (
+    fetch_batch_intraday_sparklines,
     fetch_batch_realtime_quotes,
     fetch_intraday_data,
     fetch_media_news,
@@ -314,6 +315,15 @@ def get_batch_realtime_quotes(
 ):
     id_list = [x.strip() for x in ids.split(",") if x.strip()]
     return fetch_batch_realtime_quotes(db, id_list)
+
+
+@router.get("/quotes/sparklines", tags=["Realtime"])
+def get_batch_intraday_sparklines(
+    ids: str = Query("", description="逗號分隔之股票代碼清單（最多 50 檔），回傳當日 5 分鐘即時走勢縮圖"),
+    db: Session = Depends(get_db),
+):
+    id_list = [x.strip() for x in ids.split(",") if x.strip()]
+    return fetch_batch_intraday_sparklines(db, id_list)
 
 
 @router.get("/market/overview", response_model=MarketOverviewDTO, tags=["Market"])

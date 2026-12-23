@@ -30,6 +30,7 @@ from scrapers.twse_tpex_scraper import (
 )
 from services.cache import cache_service
 from services.chip_engine import compute_rankings
+from services.history_sync import backfill_prev_week_tdcc_top_stocks
 
 logger = logging.getLogger(__name__)
 TAIPEI_TZ = timezone(timedelta(hours=8))
@@ -100,6 +101,7 @@ def _run_catchup_worker(
                 _safe_run("sbl", sync_twse_sbl, db)
             if include_tdcc:
                 _safe_run("tdcc", sync_tdcc_weekly_data, db)
+                _safe_run("tdcc_prev_week", backfill_prev_week_tdcc_top_stocks, db, 160)
             if sync_fundamentals:
                 _safe_run("official_fundamentals", sync_official_fundamentals, db)
             cache_service.clear()
@@ -198,6 +200,11 @@ def maybe_trigger_daily_catchup(include_tdcc: bool = False, force: bool = False)
 
                 if latest_tdcc_d is None or (now_tw.date() - latest_tdcc_d).days >= 7:
                     need_tdcc = True
+                else:
+                    # 若僅有 1 週集保（無法算出千張週增減%），觸發補抓前週集保
+                    tdcc_date_cnt = db.query(WeeklyTDCCChip.data_date).distinct().count()
+                    if tdcc_date_cnt < 2:
+                        need_tdcc = True
                 if fund_cnt < 500:
                     need_fundamentals = True
             finally:

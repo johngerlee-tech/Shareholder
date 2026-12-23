@@ -611,22 +611,25 @@ def compute_rankings(
         latest_price = latest_prices[s.stock_id]
 
         if dimension == "tdcc_major":
+            # 千張大股東週增減排行排除 00xxx ETF／債券 ETF，聚焦真實上市櫃個股籌碼流向
+            if s.stock_id.startswith("00"):
+                continue
             chip = tdcc_map.get(s.stock_id)
             if not chip:
                 continue
             primary_val = chip.major_ratio_wow
             secondary_val = chip.major_ratio_pct
-            # 排序鍵以週增減為主、大戶持股比例為次（首次僅有 1 週資料時亦能依大戶集中度有序呈現）
+            # 排序鍵：優先依「千張大股東增加(%)」排序，同值時以大戶持股比例決勝
             sort_val = (primary_val, secondary_val if want_buy else -secondary_val)
             candidates.append(
                 {
                     "stock": s,
                     "price": latest_price,
                     "sort_key": sort_val,
-                    "primary_label": f"{major_threshold_lots}張週增減",
+                    "primary_label": "千張增減%",
                     "primary_value": primary_val,
                     "primary_display": f"{primary_val:+.2f}%",
-                    "secondary_label": "大戶持股",
+                    "secondary_label": "千張持股",
                     "secondary_value": secondary_val,
                     "secondary_display": f"{secondary_val:.2f}%",
                     "target_tab": "chips",
@@ -851,6 +854,28 @@ def compute_rankings(
     candidates.sort(key=lambda x: x["sort_key"], reverse=reverse)
     sliced = candidates[:limit]
 
+    # 批次補上近 12 日收盤價作為初始縮圖基準（前端載入後會再非同步換上當日 5 分即時走勢縮圖）
+    sliced_ids = [c["stock"].stock_id for c in sliced]
+    spark_by_sid: dict[str, list[float]] = defaultdict(list)
+    if sliced_ids:
+        recent_sp_dates = [
+            r[0]
+            for r in db.query(DailyPrice.trade_date)
+            .distinct()
+            .order_by(DailyPrice.trade_date.desc())
+            .limit(12)
+            .all()
+        ]
+        if recent_sp_dates:
+            sp_rows = (
+                db.query(DailyPrice.stock_id, DailyPrice.trade_date, DailyPrice.close)
+                .filter(DailyPrice.stock_id.in_(sliced_ids), DailyPrice.trade_date.in_(recent_sp_dates))
+                .order_by(DailyPrice.trade_date.asc())
+                .all()
+            )
+            for sid, _td, close_v in sp_rows:
+                spark_by_sid[sid].append(round(float(close_v), 2))
+
     items = [
         RankingItemDTO(
             rank=idx + 1,
@@ -858,6 +883,7 @@ def compute_rankings(
             name=c["stock"].name,
             market=c["stock"].market,
             price=c["price"].close,
+            prev_close=round(c["price"].close - c["price"].change, 2),
             change=c["price"].change,
             change_pct=c["price"].change_pct,
             volume=c["price"].volume,
@@ -870,6 +896,7 @@ def compute_rankings(
             secondary_value=c["secondary_value"],
             secondary_display=c["secondary_display"],
             target_tab=c["target_tab"],
+            sparkline=spark_by_sid.get(c["stock"].stock_id, []),
         )
         for idx, c in enumerate(sliced)
     ]

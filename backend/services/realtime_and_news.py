@@ -143,6 +143,47 @@ def fetch_batch_realtime_quotes(db: Session, stock_ids: list[str]) -> dict:
 
     cache_service.set_json(cache_key, result, ttl_seconds=4)
     return result
+
+
+def fetch_batch_intraday_sparklines(db: Session, stock_ids: list[str]) -> dict:
+    """
+    批次併發抓取最多 50 檔股票之「當日 5 分鐘即時分時走勢縮圖點位」（鉅亨網 Cnyes res=5，60 秒快取）：
+    供排行清單在股價右側呈現即時走勢圖縮圖（含昨收參考價）。
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    clean_ids = list(dict.fromkeys(s.strip() for s in stock_ids if s.strip()))[:50]
+    if not clean_ids:
+        return {"sparklines": {}}
+
+    cache_key = f"sparklines:5m:{','.join(sorted(clean_ids))}"
+    cached = cache_service.get_json(cache_key)
+    if cached:
+        return cached
+
+    def _fetch_one(sid: str) -> tuple[str, list[float]]:
+        try:
+            bars = fetch_cnyes_chart_bars(sid, resolution="5", span_seconds=86400 * 5)
+            if not bars:
+                return sid, []
+            latest_day = bars[-1]["date"]
+            day_closes = [round(float(b["close"]), 2) for b in bars if b["date"] == latest_day]
+            # 若最新交易日點位過少，改取最後 24 根 5 分 K
+            if len(day_closes) < 4:
+                day_closes = [round(float(b["close"]), 2) for b in bars[-24:]]
+            return sid, day_closes
+        except Exception:
+            return sid, []
+
+    spark_map: dict[str, list[float]] = {}
+    with ThreadPoolExecutor(max_workers=10) as ex:
+        for sid, pts in ex.map(_fetch_one, clean_ids):
+            if pts:
+                spark_map[sid] = pts
+
+    result = {"sparklines": spark_map}
+    cache_service.set_json(cache_key, result, ttl_seconds=60)
+    return result
 HTTP_HEADERS = {
     "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
 }

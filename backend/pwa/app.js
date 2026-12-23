@@ -59,7 +59,7 @@
     try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : fallback; } catch { return fallback; }
   };
   const saveJSON = (k, v) => {
-    try { localStorage.setItem(k, JSON.stringify(v)); } catch {}
+    try { localStorage.setItem(k, JSON.stringify(v)); } catch { }
   };
 
   // SWR 秒開本地快取引擎（升版 v2 清除舊版空排行快取，切分頁 0.05 秒秒顯上次數據）
@@ -80,12 +80,13 @@
   }
   const stocksMap = {}; // stock_id -> StockSummaryDTO（供自選股即時查找，修正 ReferenceError）
   const liveQuotes = {}; // stock_id -> latest TWSE MIS quote
+  const liveSparklines = {}; // stock_id -> 當日 5 分即時分時走勢縮圖點位 array
   const liveMarket = { taiex: null, tpex: null, updatedTime: "" };
   let liveTickerTimer = null;
   let lastMarketOpen = false;
   let tabRenderSeq = 0; // 全域分頁切換序號，徹底杜絕慢回應覆蓋新分頁
 
-  const PWA_VERSION = "v13";
+  const PWA_VERSION = "v14";
   const AUTH_TOKEN_KEY = "chip_auth_token_v1";
   const AUTH_USER_KEY = "chip_auth_user_v1";
   const DEFAULT_PERMS = {
@@ -215,7 +216,7 @@
     });
     if (!res.ok) {
       let msg = `HTTP ${res.status}`;
-      try { const j = await res.json(); if (j?.detail) msg = j.detail; } catch {}
+      try { const j = await res.json(); if (j?.detail) msg = j.detail; } catch { }
       throw new Error(msg);
     }
     const data = await res.json();
@@ -232,7 +233,7 @@
       method: "PUT",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${auth.token}` },
       body: JSON.stringify({ groups: state.groups })
-    }).catch(() => {});
+    }).catch(() => { });
   }
 
   function updateAuthUI() {
@@ -452,9 +453,10 @@
           }
         });
         document.querySelectorAll(`[data-live-chg="${sid}"]`).forEach((el) => {
+          const dec = q.price >= 500 ? 1 : 2;
           el.textContent = el.dataset.liveFmt === "pct"
             ? fmtSigned(q.change_pct, 2, "%")
-            : `${fmtSigned(q.change)} (${fmtSigned(q.change_pct, 2, "%")})`;
+            : `${fmtSigned(q.change, dec)} (${fmtSigned(q.change_pct, 2, "%")})`;
           el.className = `mono ${colorCls(q.change)}`;
         });
         document.querySelectorAll(`[data-live-vol="${sid}"]`).forEach((el) => {
@@ -482,14 +484,14 @@
             const title = `到價警示：${rule.stock_name || rule.stock_id} (${rule.stock_id})`;
             showToast(`🔔 ${title} ${reason}`);
             if (pushConfig.web_push_enabled && "Notification" in window && Notification.permission === "granted") {
-              try { new Notification(title, { body: reason, icon: "/app/icons/icon-192.png" }); } catch {}
+              try { new Notification(title, { body: reason, icon: "/app/icons/icon-192.png" }); } catch { }
             }
             if (pushConfig.telegram_bot_token || pushConfig.line_channel_access_token || pushConfig.webhook_url) {
               fetch(`${API}/alerts/test-push`, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ ...pushConfig, title, body: reason })
-              }).catch(() => {});
+              }).catch(() => { });
             }
           }
         }
@@ -558,13 +560,46 @@
     $("#modal-backdrop").classList.add("hidden");
   }
 
-  function renderSparklineSVG(values, isUp) {
-    if (!values || values.length < 2) return "";
-    const w = 64, h = 26;
-    const min = Math.min(...values), max = Math.max(...values);
+  function renderSparklineSVG(values, isUp, prevClose = 0, w = 60, h = 28) {
+    if (!values || values.length < 2) {
+      return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}"><line x1="2" y1="${h / 2}" x2="${w - 2}" y2="${h / 2}" stroke="rgba(148,163,184,0.35)" stroke-dasharray="2,2" stroke-width="1"/></svg>`;
+    }
+    const allV = prevClose > 0 ? [...values, prevClose] : values;
+    const min = Math.min(...allV), max = Math.max(...allV);
     const span = Math.max(0.01, max - min);
-    const pts = values.map((v, i) => `${((i / (values.length - 1)) * w).toFixed(1)},${(h - 3 - ((v - min) / span) * (h - 6)).toFixed(1)}`);
-    return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}"><polyline fill="none" stroke="${isUp ? "var(--up)" : "var(--down)"}" stroke-width="1.6" points="${pts.join(" ")}" /></svg>`;
+    const yOf = (v) => h - 3 - ((v - min) / span) * (h - 6);
+    const pts = values.map((v, i) => `${((i / (values.length - 1)) * (w - 4) + 2).toFixed(1)},${yOf(v).toFixed(1)}`);
+    const stroke = isUp ? "var(--up)" : "var(--down)";
+    const fill = isUp ? "rgba(239,68,68,0.16)" : "rgba(34,197,94,0.16)";
+    const baseLineY = prevClose > 0 ? yOf(prevClose) : h - 2;
+    const areaPts = `${pts[0].split(",")[0]},${baseLineY.toFixed(1)} ${pts.join(" ")} ${pts[pts.length - 1].split(",")[0]},${baseLineY.toFixed(1)}`;
+    const refLine = prevClose > 0
+      ? `<line x1="2" y1="${baseLineY.toFixed(1)}" x2="${w - 2}" y2="${baseLineY.toFixed(1)}" stroke="rgba(148,163,184,0.48)" stroke-dasharray="2,2" stroke-width="0.9" />`
+      : "";
+    return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">${refLine}<polygon fill="${fill}" points="${areaPts}" /><polyline fill="none" stroke="${stroke}" stroke-width="1.5" stroke-linejoin="round" points="${pts.join(" ")}" /></svg>`;
+  }
+
+  async function loadLiveSparklines(items) {
+    if (!items || !items.length) return;
+    const missing = items.filter((it) => !liveSparklines[it.stock_id]?.length).map((it) => it.stock_id).slice(0, 50);
+    if (!missing.length) return;
+    try {
+      const res = await fetch(`${API}/quotes/sparklines?ids=${encodeURIComponent(missing.join(","))}`);
+      if (!res.ok) return;
+      const body = await res.json();
+      const map = body.sparklines || {};
+      Object.entries(map).forEach(([sid, pts]) => {
+        if (!Array.isArray(pts) || pts.length < 2) return;
+        liveSparklines[sid] = pts;
+        const item = items.find((x) => x.stock_id === sid);
+        const lq = liveQuotes[sid];
+        const prevC = lq?.prev_close || item?.prev_close || pts[0];
+        const isUp = (lq ? lq.change : (item?.change ?? (pts[pts.length - 1] - prevC))) >= 0;
+        document.querySelectorAll(`[data-live-spark="${sid}"]`).forEach((el) => {
+          el.innerHTML = renderSparklineSVG(pts, isUp, prevC, 56, 28);
+        });
+      });
+    } catch {}
   }
 
   // 更新頂部常駐大盤膠囊（優先使用即時 TWSE MIS，不被盤後舊快取覆蓋）
@@ -587,7 +622,7 @@
       const up = o.taiex_change >= 0;
       pill.innerHTML = `${lastMarketOpen ? '<span class="live-dot"></span>' : ""}大盤 ${up ? "▲" : "▼"}${Math.abs(o.taiex_change).toFixed(2)}`;
       pill.classList.toggle("down-pill", !up);
-    } catch {}
+    } catch { }
   }
 
   function showMarketDetailModal() {
@@ -619,23 +654,23 @@
     const renderView = () => {
       if (mySeq !== tabRenderSeq || state.tab !== "watchlist") return;
       try {
-      const groupPills = state.groups.map((g, idx) => `
+        const groupPills = state.groups.map((g, idx) => `
         <button class="pill ${idx === state.selectedGroupIdx ? "active" : ""}" data-group-idx="${idx}">${esc(g.name)} (${g.stockIds.length})</button>
       `).join("");
 
-      const rowsHtml = (grp && grp.stockIds.length) ? grp.stockIds.map((sid) => {
-        const s = stocksMap[sid];
-        if (!s) return "";
-        const lq = liveQuotes[sid];
-        const dispPrice = lq ? lq.price : s.price;
-        const dispChg = lq ? lq.change : s.change;
-        const dispPct = lq ? lq.change_pct : s.change_pct;
-        const thr = getThr(sid);
-        const chip = s.chip_summary;
-        const fund = s.fundamental;
+        const rowsHtml = (grp && grp.stockIds.length) ? grp.stockIds.map((sid) => {
+          const s = stocksMap[sid];
+          if (!s) return "";
+          const lq = liveQuotes[sid];
+          const dispPrice = lq ? lq.price : s.price;
+          const dispChg = lq ? lq.change : s.change;
+          const dispPct = lq ? lq.change_pct : s.change_pct;
+          const thr = getThr(sid);
+          const chip = s.chip_summary;
+          const fund = s.fundamental;
 
-        const bottomBlock = !state.showFundamentals
-          ? (chip ? `
+          const bottomBlock = !state.showFundamentals
+            ? (chip ? `
             <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">
               <div class="pill" style="padding:3px 8px;font-size:11px;pointer-events:none">
                 <span class="sub">大戶(&gt;${chip.major_threshold_lots}張)</span>
@@ -648,7 +683,7 @@
                 <strong class="mono ${colorCls(chip.minor_ratio_wow)}"> ${fmtSigned(chip.minor_ratio_wow, 2, "%")}</strong>
               </div>
             </div>` : "")
-          : (fund ? `
+            : (fund ? `
             <div class="grid-3" style="margin-top:8px">
               <div class="card" style="padding:6px 8px;border-radius:8px"><div class="sub" style="font-size:10px">單月營收</div><div class="mono" style="font-size:12px;font-weight:700">${fund.monthly_revenue_million.toFixed(0)}M</div></div>
               <div class="card" style="padding:6px 8px;border-radius:8px"><div class="sub" style="font-size:10px">毛利率</div><div class="mono" style="font-size:12px;font-weight:700">${fund.gross_margin_pct.toFixed(1)}%</div></div>
@@ -658,7 +693,7 @@
               <div class="card" style="padding:6px 8px;border-radius:8px"><div class="sub" style="font-size:10px">ROA</div><div class="mono" style="font-size:12px;font-weight:700">${fund.roa_pct.toFixed(1)}%</div></div>
             </div>` : "");
 
-        return `
+          return `
           <div class="swipe-row" data-swipe-sid="${s.stock_id}">
             <div class="swipe-actions">
               <button class="swipe-act-btn swipe-act-alert" data-sw-alert="${s.stock_id}" data-stock-name="${esc(s.name)}" data-cur-price="${dispPrice}"><span>🔔</span><span>通知</span></button>
@@ -686,9 +721,9 @@
             </div>
           </div>
         `;
-      }).join("") : `<div class="loading-box">此群組尚無自選股，請至「挖寶排行」點星號加入。</div>`;
+        }).join("") : `<div class="loading-box">此群組尚無自選股，請至「挖寶排行」點星號加入。</div>`;
 
-      main.innerHTML = `
+        main.innerHTML = `
         <div class="section-pad">
           <div class="h-scroll" style="margin-bottom:10px">
             ${groupPills}
@@ -708,53 +743,53 @@
         </div>
       `;
 
-      // 綁定自選卡片 iOS 左滑手勢（不干擾上下捲動，點擊空白處自動收合）
-      let swipedMoved = false;
-      main.querySelectorAll(".swipe-row").forEach((row) => {
-        let sx = 0, sy = 0, tracking = false;
-        row.addEventListener("touchstart", (e) => {
-          if (!e.touches?.length) return;
-          sx = e.touches[0].clientX;
-          sy = e.touches[0].clientY;
-          tracking = true;
-          swipedMoved = false;
-        }, { passive: true });
-        row.addEventListener("touchmove", (e) => {
-          if (!tracking || !e.touches?.length) return;
-          const dx = e.touches[0].clientX - sx;
-          const dy = e.touches[0].clientY - sy;
-          if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 18) {
-            swipedMoved = true;
-            if (dx < -28) {
-              main.querySelectorAll(".swipe-row.swiped").forEach((r) => { if (r !== row) r.classList.remove("swiped"); });
-              row.classList.add("swiped");
-            } else if (dx > 24) {
-              row.classList.remove("swiped");
+        // 綁定自選卡片 iOS 左滑手勢（不干擾上下捲動，點擊空白處自動收合）
+        let swipedMoved = false;
+        main.querySelectorAll(".swipe-row").forEach((row) => {
+          let sx = 0, sy = 0, tracking = false;
+          row.addEventListener("touchstart", (e) => {
+            if (!e.touches?.length) return;
+            sx = e.touches[0].clientX;
+            sy = e.touches[0].clientY;
+            tracking = true;
+            swipedMoved = false;
+          }, { passive: true });
+          row.addEventListener("touchmove", (e) => {
+            if (!tracking || !e.touches?.length) return;
+            const dx = e.touches[0].clientX - sx;
+            const dy = e.touches[0].clientY - sy;
+            if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 18) {
+              swipedMoved = true;
+              if (dx < -28) {
+                main.querySelectorAll(".swipe-row.swiped").forEach((r) => { if (r !== row) r.classList.remove("swiped"); });
+                row.classList.add("swiped");
+              } else if (dx > 24) {
+                row.classList.remove("swiped");
+              }
             }
-          }
-        }, { passive: true });
-        row.addEventListener("touchend", () => { tracking = false; }, { passive: true });
-      });
+          }, { passive: true });
+          row.addEventListener("touchend", () => { tracking = false; }, { passive: true });
+        });
 
-      main.querySelectorAll("[data-group-idx]").forEach((b) => { b.onclick = () => { state.selectedGroupIdx = Number(b.dataset.groupIdx); renderWatchlist(mySeq); }; });
-      main.querySelectorAll("[data-wl-mode]").forEach((b) => { b.onclick = () => { state.showFundamentals = b.dataset.wlMode === "fund"; renderWatchlist(mySeq); }; });
-      main.querySelectorAll("[data-open-stock]").forEach((c) => {
-        c.onclick = () => {
-          const parentRow = c.closest(".swipe-row");
-          if (swipedMoved) { swipedMoved = false; return; }
-          if (parentRow && parentRow.classList.contains("swiped")) {
-            parentRow.classList.remove("swiped");
-            return;
-          }
-          openStock(c.dataset.openStock, "intraday", grp?.stockIds || []);
-        };
-      });
-      main.querySelectorAll("[data-sw-alert]").forEach((b) => {
-        b.onclick = (e) => {
-          e.stopPropagation();
-          const sid = b.dataset.swAlert, sname = b.dataset.stockName, curP = Number(b.dataset.curPrice || 0);
-          const sugUp = curP > 0 ? (curP * 1.03).toFixed(curP >= 500 ? 0 : 1) : "";
-          openModal(`快速設定通知：${sname}(${sid})`, `
+        main.querySelectorAll("[data-group-idx]").forEach((b) => { b.onclick = () => { state.selectedGroupIdx = Number(b.dataset.groupIdx); renderWatchlist(mySeq); }; });
+        main.querySelectorAll("[data-wl-mode]").forEach((b) => { b.onclick = () => { state.showFundamentals = b.dataset.wlMode === "fund"; renderWatchlist(mySeq); }; });
+        main.querySelectorAll("[data-open-stock]").forEach((c) => {
+          c.onclick = () => {
+            const parentRow = c.closest(".swipe-row");
+            if (swipedMoved) { swipedMoved = false; return; }
+            if (parentRow && parentRow.classList.contains("swiped")) {
+              parentRow.classList.remove("swiped");
+              return;
+            }
+            openStock(c.dataset.openStock, "intraday", grp?.stockIds || []);
+          };
+        });
+        main.querySelectorAll("[data-sw-alert]").forEach((b) => {
+          b.onclick = (e) => {
+            e.stopPropagation();
+            const sid = b.dataset.swAlert, sname = b.dataset.stockName, curP = Number(b.dataset.curPrice || 0);
+            const sugUp = curP > 0 ? (curP * 1.03).toFixed(curP >= 500 ? 0 : 1) : "";
+            openModal(`快速設定通知：${sname}(${sid})`, `
             <div style="display:grid;gap:10px">
               <div class="sub mono" style="font-size:12px">最新參考價：${curP > 0 ? curP.toFixed(2) : "-"}</div>
               <select id="qal-type" class="select"><option value="price_above">股價突破</option><option value="price_below">股價跌破</option><option value="major_chip_jump">大戶單週增持 %</option></select>
@@ -762,129 +797,129 @@
               <button id="qal-save" class="btn-primary">儲存通知規則</button>
             </div>
           `);
-          $("#qal-save").onclick = async () => {
-            const threshold_value = Number($("#qal-val").value);
-            if (!threshold_value) return;
-            await apiFetch("/alerts", { method: "POST", body: JSON.stringify({ stock_id: sid, stock_name: sname, alert_type: $("#qal-type").value, threshold_value }) });
-            try { state.settings.alerts = await apiFetch("/alerts"); } catch {}
-            closeModal();
-            showToast(`已設定 ${sname} 通知：${threshold_value}`);
+            $("#qal-save").onclick = async () => {
+              const threshold_value = Number($("#qal-val").value);
+              if (!threshold_value) return;
+              await apiFetch("/alerts", { method: "POST", body: JSON.stringify({ stock_id: sid, stock_name: sname, alert_type: $("#qal-type").value, threshold_value }) });
+              try { state.settings.alerts = await apiFetch("/alerts"); } catch { }
+              closeModal();
+              showToast(`已設定 ${sname} 通知：${threshold_value}`);
+            };
           };
-        };
-      });
-      main.querySelectorAll("[data-sw-del]").forEach((b) => {
-        b.onclick = (e) => {
-          e.stopPropagation();
-          const sid = b.dataset.swDel, sname = b.dataset.stockName;
-          grp.stockIds = grp.stockIds.filter((x) => x !== sid);
-          syncWatchlistToCloud();
-          showToast(`已移出自選：${sname || sid}`);
-          renderView();
-        };
-      });
-      main.querySelectorAll("[data-edit-thr]").forEach((b) => {
-        b.onclick = (e) => {
-          e.stopPropagation();
-          const sid = b.dataset.editThr, sname = b.dataset.stockName, cur = getThr(sid).major;
-          openModal(`${sname}(${sid}) 大股東門檻`, `
+        });
+        main.querySelectorAll("[data-sw-del]").forEach((b) => {
+          b.onclick = (e) => {
+            e.stopPropagation();
+            const sid = b.dataset.swDel, sname = b.dataset.stockName;
+            grp.stockIds = grp.stockIds.filter((x) => x !== sid);
+            syncWatchlistToCloud();
+            showToast(`已移出自選：${sname || sid}`);
+            renderView();
+          };
+        });
+        main.querySelectorAll("[data-edit-thr]").forEach((b) => {
+          b.onclick = (e) => {
+            e.stopPropagation();
+            const sid = b.dataset.editThr, sname = b.dataset.stockName, cur = getThr(sid).major;
+            openModal(`${sname}(${sid}) 大股東門檻`, `
             <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
               ${[100, 200, 400, 600, 800, 1000].map((lots) => `
                 <button class="btn-ghost" style="padding:12px;font-weight:700;${cur === lots ? "border-color:var(--gold);color:var(--gold)" : ""}" data-pick-thr="${lots}">&gt;${lots}張</button>
               `).join("")}
             </div>
           `);
-          $("#modal-body").querySelectorAll("[data-pick-thr]").forEach((btn) => {
-            btn.onclick = () => { setThr(sid, { major: Number(btn.dataset.pickThr) }); closeModal(); renderWatchlist(); };
-          });
-        };
-      });
-      const btnWlSearchAdd = $("#btn-wl-search-add");
-      if (btnWlSearchAdd) btnWlSearchAdd.onclick = () => openSearchModal();
-      $("#btn-add-group").onclick = () => {
-        const freeMax = Number(auth.permissions.free_watchlist_max_groups || 2);
-        const limit = state.isVIP ? 99 : freeMax;
-        if (state.groups.length >= limit) { showToast(`免費版上限 ${freeMax} 組群組（升級 VIP 可解鎖無限組）`); return; }
-        openModal("新增自選群組", `
+            $("#modal-body").querySelectorAll("[data-pick-thr]").forEach((btn) => {
+              btn.onclick = () => { setThr(sid, { major: Number(btn.dataset.pickThr) }); closeModal(); renderWatchlist(); };
+            });
+          };
+        });
+        const btnWlSearchAdd = $("#btn-wl-search-add");
+        if (btnWlSearchAdd) btnWlSearchAdd.onclick = () => openSearchModal();
+        $("#btn-add-group").onclick = () => {
+          const freeMax = Number(auth.permissions.free_watchlist_max_groups || 2);
+          const limit = state.isVIP ? 99 : freeMax;
+          if (state.groups.length >= limit) { showToast(`免費版上限 ${freeMax} 組群組（升級 VIP 可解鎖無限組）`); return; }
+          openModal("新增自選群組", `
           <div style="display:grid;gap:10px">
             <input id="new-grp-name" class="input" placeholder="群組名稱（例：波段強勢股）" />
             <select id="new-grp-cat" class="select"><option>主題</option><option>產業</option><option>波段策略</option><option>持股狀態</option></select>
             <button id="confirm-add-grp" class="btn-primary">建立群組</button>
           </div>
         `);
-        $("#confirm-add-grp").onclick = () => {
-          const name = $("#new-grp-name").value.trim();
-          if (!name) return;
-          state.groups.push({ id: `g${Date.now()}`, name, category: $("#new-grp-cat").value, stockIds: [] });
-          state.selectedGroupIdx = state.groups.length - 1;
-          syncWatchlistToCloud();
-          closeModal();
-          renderWatchlist(mySeq);
+          $("#confirm-add-grp").onclick = () => {
+            const name = $("#new-grp-name").value.trim();
+            if (!name) return;
+            state.groups.push({ id: `g${Date.now()}`, name, category: $("#new-grp-cat").value, stockIds: [] });
+            state.selectedGroupIdx = state.groups.length - 1;
+            syncWatchlistToCloud();
+            closeModal();
+            renderWatchlist(mySeq);
+          };
         };
-      };
-      $("#btn-edit-group").onclick = () => {
-        if (!grp) return;
-        let editTab = "stocks"; // "stocks" | "groups"
-        let confirmDelGroupId = null;
+        $("#btn-edit-group").onclick = () => {
+          if (!grp) return;
+          let editTab = "stocks"; // "stocks" | "groups"
+          let confirmDelGroupId = null;
 
-        // 通用手機觸控／滑鼠拖曳排序引擎（透過 ☰ 手把上下拖曳即時換位，不關視窗不重載）
-        const bindDragSort = (listEl, itemsArr, onOrderChanged) => {
-          if (!listEl) return;
-          listEl.querySelectorAll(".drag-handle").forEach((handle) => {
-            handle.addEventListener("pointerdown", (e) => {
-              e.preventDefault();
-              const itemEl = handle.closest(".drag-item");
-              if (!itemEl) return;
-              const dragIdxStart = Number(itemEl.dataset.dragIdx);
-              if (Number.isNaN(dragIdxStart)) return;
-              let curIdx = dragIdxStart;
-              handle.setPointerCapture?.(e.pointerId);
-              itemEl.classList.add("dragging");
+          // 通用手機觸控／滑鼠拖曳排序引擎（透過 ☰ 手把上下拖曳即時換位，不關視窗不重載）
+          const bindDragSort = (listEl, itemsArr, onOrderChanged) => {
+            if (!listEl) return;
+            listEl.querySelectorAll(".drag-handle").forEach((handle) => {
+              handle.addEventListener("pointerdown", (e) => {
+                e.preventDefault();
+                const itemEl = handle.closest(".drag-item");
+                if (!itemEl) return;
+                const dragIdxStart = Number(itemEl.dataset.dragIdx);
+                if (Number.isNaN(dragIdxStart)) return;
+                let curIdx = dragIdxStart;
+                handle.setPointerCapture?.(e.pointerId);
+                itemEl.classList.add("dragging");
 
-              const onMove = (ev) => {
-                ev.preventDefault();
-                const rows = Array.from(listEl.querySelectorAll(".drag-item"));
-                for (let i = 0; i < rows.length; i++) {
-                  if (i === curIdx) continue;
-                  const rect = rows[i].getBoundingClientRect();
-                  const midY = rect.top + rect.height / 2;
-                  if ((i < curIdx && ev.clientY < midY) || (i > curIdx && ev.clientY > midY)) {
-                    const [moved] = itemsArr.splice(curIdx, 1);
-                    itemsArr.splice(i, 0, moved);
-                    // 即時重排 DOM 節點並更新索引
-                    if (i < curIdx) listEl.insertBefore(itemEl, rows[i]);
-                    else listEl.insertBefore(itemEl, rows[i].nextSibling);
-                    curIdx = i;
-                    Array.from(listEl.querySelectorAll(".drag-item")).forEach((el, idx2) => {
-                      el.dataset.dragIdx = String(idx2);
-                    });
-                    break;
+                const onMove = (ev) => {
+                  ev.preventDefault();
+                  const rows = Array.from(listEl.querySelectorAll(".drag-item"));
+                  for (let i = 0; i < rows.length; i++) {
+                    if (i === curIdx) continue;
+                    const rect = rows[i].getBoundingClientRect();
+                    const midY = rect.top + rect.height / 2;
+                    if ((i < curIdx && ev.clientY < midY) || (i > curIdx && ev.clientY > midY)) {
+                      const [moved] = itemsArr.splice(curIdx, 1);
+                      itemsArr.splice(i, 0, moved);
+                      // 即時重排 DOM 節點並更新索引
+                      if (i < curIdx) listEl.insertBefore(itemEl, rows[i]);
+                      else listEl.insertBefore(itemEl, rows[i].nextSibling);
+                      curIdx = i;
+                      Array.from(listEl.querySelectorAll(".drag-item")).forEach((el, idx2) => {
+                        el.dataset.dragIdx = String(idx2);
+                      });
+                      break;
+                    }
                   }
-                }
-              };
+                };
 
-              const onUp = () => {
-                itemEl.classList.remove("dragging");
-                window.removeEventListener("pointermove", onMove);
-                window.removeEventListener("pointerup", onUp);
-                window.removeEventListener("pointercancel", onUp);
-                if (curIdx !== dragIdxStart) {
-                  onOrderChanged();
-                }
-              };
+                const onUp = () => {
+                  itemEl.classList.remove("dragging");
+                  window.removeEventListener("pointermove", onMove);
+                  window.removeEventListener("pointerup", onUp);
+                  window.removeEventListener("pointercancel", onUp);
+                  if (curIdx !== dragIdxStart) {
+                    onOrderChanged();
+                  }
+                };
 
-              window.addEventListener("pointermove", onMove, { passive: false });
-              window.addEventListener("pointerup", onUp);
-              window.addEventListener("pointercancel", onUp);
+                window.addEventListener("pointermove", onMove, { passive: false });
+                window.addEventListener("pointerup", onUp);
+                window.addEventListener("pointercancel", onUp);
+              });
             });
-          });
-        };
+          };
 
-        const renderEditModal = () => {
-          if (state.selectedGroupIdx >= state.groups.length) state.selectedGroupIdx = Math.max(0, state.groups.length - 1);
-          const curGrp = state.groups[state.selectedGroupIdx];
-          if (!curGrp) { closeModal(); return; }
+          const renderEditModal = () => {
+            if (state.selectedGroupIdx >= state.groups.length) state.selectedGroupIdx = Math.max(0, state.groups.length - 1);
+            const curGrp = state.groups[state.selectedGroupIdx];
+            if (!curGrp) { closeModal(); return; }
 
-          const stocksTabHtml = `
+            const stocksTabHtml = `
             <div class="card" style="padding:10px;margin-bottom:10px;background:var(--bg-elevated)">
               <div style="display:flex;gap:6px;align-items:center">
                 <input id="edit-grp-name" class="input" style="padding:7px 10px;font-size:13px" value="${esc(curGrp.name)}" placeholder="清單名稱" />
@@ -912,7 +947,7 @@
             </div>
           `;
 
-          const groupsTabHtml = `
+            const groupsTabHtml = `
             <div class="sub" style="font-size:11px;margin-bottom:8px">💡 按住左側 <strong>☰</strong> 上下拖曳可調整自選清單頁籤順位，或直接刪除不需要的既有清單</div>
             <div id="edit-groups-drag-list" class="drag-list">
               ${state.groups.map((g, idx) => `
@@ -934,7 +969,7 @@
             </div>
           `;
 
-          openModal(`編輯清單：${curGrp.name}`, `
+            openModal(`編輯清單：${curGrp.name}`, `
             <div class="seg-bar" style="margin-bottom:10px">
               <button class="seg-btn ${editTab === "stocks" ? "active" : ""}" data-ed-tab="stocks">個股順位／移除（${curGrp.stockIds.length}）</button>
               <button class="seg-btn ${editTab === "groups" ? "active" : ""}" data-ed-tab="groups">全部清單管理（${state.groups.length}）</button>
@@ -943,122 +978,122 @@
             <button id="btn-edit-done" class="btn-primary" style="margin-top:12px">✓ 完成編輯</button>
           `);
 
-          const persistStay = (toastMsg = "") => {
-            syncWatchlistToCloud();
-            renderView(); // 靜默更新背景自選清單，不關 Modal、不整頁重載
-            renderEditModal(); // 停留在編輯視窗方便繼續操作
-            if (toastMsg) showToast(toastMsg);
+            const persistStay = (toastMsg = "") => {
+              syncWatchlistToCloud();
+              renderView(); // 靜默更新背景自選清單，不關 Modal、不整頁重載
+              renderEditModal(); // 停留在編輯視窗方便繼續操作
+              if (toastMsg) showToast(toastMsg);
+            };
+
+            const mb = $("#modal-body");
+            mb.querySelectorAll("[data-ed-tab]").forEach((b) => {
+              b.onclick = () => { editTab = b.dataset.edTab; confirmDelGroupId = null; renderEditModal(); };
+            });
+            $("#btn-edit-done").onclick = () => { closeModal(); };
+
+            if (editTab === "stocks") {
+              const btnSaveName = $("#btn-save-grp-name");
+              if (btnSaveName) {
+                btnSaveName.onclick = () => {
+                  const nm = ($("#edit-grp-name")?.value || "").trim();
+                  if (!nm) return;
+                  curGrp.name = nm;
+                  persistStay(`已將清單更名為「${nm}」`);
+                };
+              }
+              const btnDelCur = $("#btn-del-cur-grp");
+              if (btnDelCur) {
+                btnDelCur.onclick = () => {
+                  if (state.groups.length <= 1) { showToast("至少須保留 1 組自選清單"); return; }
+                  if (confirmDelGroupId !== curGrp.id) {
+                    confirmDelGroupId = curGrp.id;
+                    renderEditModal();
+                    showToast("再點一次「確定刪除？」即可刪除整組清單");
+                    return;
+                  }
+                  const delName = curGrp.name;
+                  state.groups = state.groups.filter((g) => g.id !== curGrp.id);
+                  state.selectedGroupIdx = Math.max(0, Math.min(state.selectedGroupIdx, state.groups.length - 1));
+                  confirmDelGroupId = null;
+                  syncWatchlistToCloud();
+                  showToast(`已刪除清單「${delName}」`);
+                  renderWatchlist(mySeq);
+                  renderEditModal();
+                };
+              }
+              mb.querySelectorAll("[data-mv-up]").forEach((b) => {
+                b.onclick = () => { const i = Number(b.dataset.mvUp);[curGrp.stockIds[i - 1], curGrp.stockIds[i]] = [curGrp.stockIds[i], curGrp.stockIds[i - 1]]; persistStay(); };
+              });
+              mb.querySelectorAll("[data-mv-dn]").forEach((b) => {
+                b.onclick = () => { const i = Number(b.dataset.mvDn);[curGrp.stockIds[i + 1], curGrp.stockIds[i]] = [curGrp.stockIds[i], curGrp.stockIds[i + 1]]; persistStay(); };
+              });
+              mb.querySelectorAll("[data-rm-sid]").forEach((b) => {
+                b.onclick = () => {
+                  const sid = b.dataset.rmSid;
+                  curGrp.stockIds = curGrp.stockIds.filter((x) => x !== sid);
+                  persistStay(`已移除 ${sid} ${stocksMap[sid]?.name || ""}`);
+                };
+              });
+              bindDragSort($("#edit-stocks-drag-list"), curGrp.stockIds, () => {
+                syncWatchlistToCloud();
+                renderView();
+                renderEditModal();
+                showToast("已更新個股順位");
+              });
+            } else {
+              mb.querySelectorAll("[data-gmv-up]").forEach((b) => {
+                b.onclick = () => {
+                  const i = Number(b.dataset.gmvUp);
+                  [state.groups[i - 1], state.groups[i]] = [state.groups[i], state.groups[i - 1]];
+                  if (state.selectedGroupIdx === i) state.selectedGroupIdx = i - 1;
+                  else if (state.selectedGroupIdx === i - 1) state.selectedGroupIdx = i;
+                  persistStay();
+                };
+              });
+              mb.querySelectorAll("[data-gmv-dn]").forEach((b) => {
+                b.onclick = () => {
+                  const i = Number(b.dataset.gmvDn);
+                  [state.groups[i + 1], state.groups[i]] = [state.groups[i], state.groups[i + 1]];
+                  if (state.selectedGroupIdx === i) state.selectedGroupIdx = i + 1;
+                  else if (state.selectedGroupIdx === i + 1) state.selectedGroupIdx = i;
+                  persistStay();
+                };
+              });
+              mb.querySelectorAll("[data-del-gid]").forEach((b) => {
+                b.onclick = () => {
+                  if (state.groups.length <= 1) { showToast("至少須保留 1 組自選清單"); return; }
+                  const gid = b.dataset.delGid;
+                  const targetG = state.groups.find((g) => g.id === gid);
+                  if (!targetG) return;
+                  if (confirmDelGroupId !== gid) {
+                    confirmDelGroupId = gid;
+                    renderEditModal();
+                    showToast(`再點一次「確定刪？」確認刪除「${targetG.name}」`);
+                    return;
+                  }
+                  state.groups = state.groups.filter((g) => g.id !== gid);
+                  state.selectedGroupIdx = Math.max(0, Math.min(state.selectedGroupIdx, state.groups.length - 1));
+                  confirmDelGroupId = null;
+                  syncWatchlistToCloud();
+                  showToast(`已刪除清單「${targetG.name}」`);
+                  renderWatchlist(mySeq);
+                  renderEditModal();
+                };
+              });
+              const selectedId = state.groups[state.selectedGroupIdx]?.id;
+              bindDragSort($("#edit-groups-drag-list"), state.groups, () => {
+                const newIdx = state.groups.findIndex((g) => g.id === selectedId);
+                if (newIdx >= 0) state.selectedGroupIdx = newIdx;
+                syncWatchlistToCloud();
+                renderView();
+                renderEditModal();
+                showToast("已更新清單順位");
+              });
+            }
           };
 
-          const mb = $("#modal-body");
-          mb.querySelectorAll("[data-ed-tab]").forEach((b) => {
-            b.onclick = () => { editTab = b.dataset.edTab; confirmDelGroupId = null; renderEditModal(); };
-          });
-          $("#btn-edit-done").onclick = () => { closeModal(); };
-
-          if (editTab === "stocks") {
-            const btnSaveName = $("#btn-save-grp-name");
-            if (btnSaveName) {
-              btnSaveName.onclick = () => {
-                const nm = ($("#edit-grp-name")?.value || "").trim();
-                if (!nm) return;
-                curGrp.name = nm;
-                persistStay(`已將清單更名為「${nm}」`);
-              };
-            }
-            const btnDelCur = $("#btn-del-cur-grp");
-            if (btnDelCur) {
-              btnDelCur.onclick = () => {
-                if (state.groups.length <= 1) { showToast("至少須保留 1 組自選清單"); return; }
-                if (confirmDelGroupId !== curGrp.id) {
-                  confirmDelGroupId = curGrp.id;
-                  renderEditModal();
-                  showToast("再點一次「確定刪除？」即可刪除整組清單");
-                  return;
-                }
-                const delName = curGrp.name;
-                state.groups = state.groups.filter((g) => g.id !== curGrp.id);
-                state.selectedGroupIdx = Math.max(0, Math.min(state.selectedGroupIdx, state.groups.length - 1));
-                confirmDelGroupId = null;
-                syncWatchlistToCloud();
-                showToast(`已刪除清單「${delName}」`);
-                renderWatchlist(mySeq);
-                renderEditModal();
-              };
-            }
-            mb.querySelectorAll("[data-mv-up]").forEach((b) => {
-              b.onclick = () => { const i = Number(b.dataset.mvUp); [curGrp.stockIds[i - 1], curGrp.stockIds[i]] = [curGrp.stockIds[i], curGrp.stockIds[i - 1]]; persistStay(); };
-            });
-            mb.querySelectorAll("[data-mv-dn]").forEach((b) => {
-              b.onclick = () => { const i = Number(b.dataset.mvDn); [curGrp.stockIds[i + 1], curGrp.stockIds[i]] = [curGrp.stockIds[i], curGrp.stockIds[i + 1]]; persistStay(); };
-            });
-            mb.querySelectorAll("[data-rm-sid]").forEach((b) => {
-              b.onclick = () => {
-                const sid = b.dataset.rmSid;
-                curGrp.stockIds = curGrp.stockIds.filter((x) => x !== sid);
-                persistStay(`已移除 ${sid} ${stocksMap[sid]?.name || ""}`);
-              };
-            });
-            bindDragSort($("#edit-stocks-drag-list"), curGrp.stockIds, () => {
-              syncWatchlistToCloud();
-              renderView();
-              renderEditModal();
-              showToast("已更新個股順位");
-            });
-          } else {
-            mb.querySelectorAll("[data-gmv-up]").forEach((b) => {
-              b.onclick = () => {
-                const i = Number(b.dataset.gmvUp);
-                [state.groups[i - 1], state.groups[i]] = [state.groups[i], state.groups[i - 1]];
-                if (state.selectedGroupIdx === i) state.selectedGroupIdx = i - 1;
-                else if (state.selectedGroupIdx === i - 1) state.selectedGroupIdx = i;
-                persistStay();
-              };
-            });
-            mb.querySelectorAll("[data-gmv-dn]").forEach((b) => {
-              b.onclick = () => {
-                const i = Number(b.dataset.gmvDn);
-                [state.groups[i + 1], state.groups[i]] = [state.groups[i], state.groups[i + 1]];
-                if (state.selectedGroupIdx === i) state.selectedGroupIdx = i + 1;
-                else if (state.selectedGroupIdx === i + 1) state.selectedGroupIdx = i;
-                persistStay();
-              };
-            });
-            mb.querySelectorAll("[data-del-gid]").forEach((b) => {
-              b.onclick = () => {
-                if (state.groups.length <= 1) { showToast("至少須保留 1 組自選清單"); return; }
-                const gid = b.dataset.delGid;
-                const targetG = state.groups.find((g) => g.id === gid);
-                if (!targetG) return;
-                if (confirmDelGroupId !== gid) {
-                  confirmDelGroupId = gid;
-                  renderEditModal();
-                  showToast(`再點一次「確定刪？」確認刪除「${targetG.name}」`);
-                  return;
-                }
-                state.groups = state.groups.filter((g) => g.id !== gid);
-                state.selectedGroupIdx = Math.max(0, Math.min(state.selectedGroupIdx, state.groups.length - 1));
-                confirmDelGroupId = null;
-                syncWatchlistToCloud();
-                showToast(`已刪除清單「${targetG.name}」`);
-                renderWatchlist(mySeq);
-                renderEditModal();
-              };
-            });
-            const selectedId = state.groups[state.selectedGroupIdx]?.id;
-            bindDragSort($("#edit-groups-drag-list"), state.groups, () => {
-              const newIdx = state.groups.findIndex((g) => g.id === selectedId);
-              if (newIdx >= 0) state.selectedGroupIdx = newIdx;
-              syncWatchlistToCloud();
-              renderView();
-              renderEditModal();
-              showToast("已更新清單順位");
-            });
-          }
+          renderEditModal();
         };
-
-        renderEditModal();
-      };
       } catch (renderErr) {
         main.innerHTML = `<div class="loading-box">自選股畫面渲染異常：${esc(renderErr?.message || renderErr)}<br/><button class="btn-ghost" style="margin-top:10px" id="btn-wl-retry">重新載入自選股</button></div>`;
         const retryBtn = $("#btn-wl-retry");
@@ -1089,7 +1124,7 @@
             const t = getThr(sid);
             const det = await apiFetch(`/stocks/${sid}?major_threshold_lots=${t.major}&minor_threshold_lots=${t.minor}`);
             stocksMap[sid] = det.stock;
-          } catch {}
+          } catch { }
         }));
         if (mySeq === tabRenderSeq && state.tab === "watchlist") renderView();
         pollLiveQuotes();
@@ -1157,32 +1192,38 @@
         const dispP = lq ? lq.price : item.price;
         const dispChg = lq ? lq.change : item.change;
         const dispPct = lq ? lq.change_pct : item.change_pct;
+        const prevC = lq?.prev_close || item.prev_close || (dispP - dispChg);
         const pCls = colorCls(dispChg);
         const mCls = r.dimension === "alert_special" || r.dimension === "disposition" ? "gold" : colorCls(item.primary_value);
         const watched = isWatched(item.stock_id);
+        const sparkPts = liveSparklines[item.stock_id] || item.sparkline || [];
+        const chgDec = dispP >= 500 ? 1 : 2;
         return `
           <div class="rank-row" data-open-stock="${item.stock_id}" data-target-tab="${item.target_tab}">
             <div class="col-left">
-              <span class="rank-num mono ${item.rank <= 3 ? "top3" : ""}">${item.rank}</span>
+              <span class="rank-num mono ${item.rank <= 3 ? "top3" : ""}" style="width:18px;flex-shrink:0">${item.rank}</span>
               <div style="min-width:0">
-                <div style="font-size:14px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(item.name)}</div>
-                <div style="display:flex;align-items:center;gap:4px;margin-top:2px">
-                  <span class="sub mono" style="font-size:11px">${item.stock_id}</span>
+                <div style="font-size:13px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(item.name)}</div>
+                <div style="display:flex;align-items:center;gap:3px;margin-top:2px">
+                  <span class="sub mono" style="font-size:10px">${item.stock_id}</span>
                   ${marketBadge(item.market)}
-                  ${item.is_disposition ? '<span class="badge badge-warn">處置</span>' : (item.is_attention ? '<span class="badge badge-att">注意</span>' : "")}
+                  ${item.is_disposition ? '<span class="badge badge-warn">處</span>' : (item.is_attention ? '<span class="badge badge-att">注</span>' : "")}
                 </div>
               </div>
             </div>
             <div class="col-mid">
-              <div style="font-size:14px;font-weight:700" data-live-price="${item.stock_id}">${fmtPriceBox(dispP, dispPct)}</div>
-              <div class="mono ${pCls}" style="font-size:11px;margin-top:2px" data-live-chg="${item.stock_id}" data-live-fmt="pct">${fmtSigned(dispPct, 2, "%")}</div>
+              <div style="font-size:13px;font-weight:700" data-live-price="${item.stock_id}">${fmtPriceBox(dispP, dispPct)}</div>
+              <div class="mono ${pCls}" style="font-size:10px;margin-top:2px;white-space:nowrap" data-live-chg="${item.stock_id}">${fmtSigned(dispChg, chgDec)} (${fmtSigned(dispPct, 2, "%")})</div>
+            </div>
+            <div class="col-spark" data-live-spark="${item.stock_id}">
+              ${renderSparklineSVG(sparkPts, dispChg >= 0, prevC, 56, 28)}
             </div>
             <div class="col-right">
-              <div>
-                <div class="mono ${mCls}" style="font-size:13px;font-weight:700">${esc(item.primary_display)}</div>
-                <div class="sub mono" style="font-size:10px">${esc(item.secondary_label)} ${esc(item.secondary_display)}</div>
+              <div style="min-width:0">
+                <div class="mono ${mCls}" style="font-size:12.5px;font-weight:800">${esc(item.primary_display)}</div>
+                <div class="sub mono" style="font-size:9.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(item.secondary_display)}</div>
               </div>
-              <button class="icon-btn" style="width:28px;height:28px;border-radius:8px;font-size:13px;color:${watched ? "var(--gold)" : "var(--text-sub)"}" data-quick-star="${item.stock_id}" data-stock-name="${esc(item.name)}">${watched ? "★" : "☆"}</button>
+              <button class="icon-btn" style="width:24px;height:24px;border-radius:7px;font-size:12px;flex-shrink:0;color:${watched ? "var(--gold)" : "var(--text-sub)"}" data-quick-star="${item.stock_id}" data-stock-name="${esc(item.name)}">${watched ? "★" : "☆"}</button>
             </div>
           </div>
         `;
@@ -1246,7 +1287,7 @@
             </div>
           </div>
           <div class="rank-header" style="padding-left:0;padding-right:0">
-            <div class="col-left">名次 / 個股</div><div class="col-mid">股價 / 漲跌</div><div class="col-right">主次籌碼指標</div>
+            <div class="col-left">名次 / 個股</div><div class="col-mid">股價 / 漲跌(%)</div><div class="col-spark">即時走勢</div><div class="col-right">${r.dimension === "tdcc_major" ? "千張增加%" : "籌碼指標"}</div>
           </div>
         </div>
 
@@ -1311,6 +1352,7 @@
       r.data = rank;
       paintRanking();
       pollLiveQuotes();
+      loadLiveSparklines(rank.items || []);
     } catch (e) {
       if (!r.overview || !r.data) {
         if (mySeq === tabRenderSeq && state.tab === "ranking") {
@@ -2212,9 +2254,9 @@
           <div style="display:grid;grid-template-columns:36px repeat(${yrs.length},1fr) 70px;padding:8px 0;border-bottom:1px solid var(--border);font-size:12px" class="mono">
             <strong>${row.quarter}</strong>
             ${yrs.map((y) => {
-              const v = row.values[String(y)];
-              return `<span style="text-align:right" class="${v == null ? "sub" : colorCls(v)}">${v == null ? "-" : v.toFixed(2)}</span>`;
-            }).join("")}
+      const v = row.values[String(y)];
+      return `<span style="text-align:right" class="${v == null ? "sub" : colorCls(v)}">${v == null ? "-" : v.toFixed(2)}</span>`;
+    }).join("")}
             <span style="text-align:right" class="${row.yoy_text.startsWith("+") || row.yoy_text === "虧轉盈" ? "up" : (row.yoy_text.startsWith("-") || row.yoy_text === "持續虧損" ? "down" : "sub")}">${esc(row.yoy_text)}</span>
           </div>
         `).join("")}
@@ -2355,7 +2397,7 @@
         apiFetch("/health")
       ]);
       state.settings = { alerts, brokers, health };
-    } catch {}
+    } catch { }
     if (mySeq !== tabRenderSeq || state.tab !== "settings") return;
 
     const { alerts, brokers, health } = state.settings;
@@ -2486,7 +2528,7 @@
             const regs = await navigator.serviceWorker.getRegistrations();
             await Promise.all(regs.map((r) => r.unregister()));
           }
-        } catch {}
+        } catch { }
         window.location.replace(`/app?reload=${Date.now()}`);
       };
     }
@@ -2512,7 +2554,7 @@
         pushConfig.web_push_enabled = perm === "granted";
         saveJSON("chip_push_cfg_v1", pushConfig);
         if (perm === "granted") {
-          try { new Notification("《籌碼追追追》通知已開啟", { body: "盤中觸及您設定的到價門檻時將立即提醒！", icon: "/app/icons/icon-192.png" }); } catch {}
+          try { new Notification("《籌碼追追追》通知已開啟", { body: "盤中觸及您設定的到價門檻時將立即提醒！", icon: "/app/icons/icon-192.png" }); } catch { }
           showToast("已開啟系統通知！");
         } else {
           showToast("通知權限未允許，可至手機設定調整");
@@ -2678,7 +2720,7 @@
     const run = async (q) => {
       const mySeq = ++searchSeq;
       if (activeController) {
-        try { activeController.abort(); } catch {}
+        try { activeController.abort(); } catch { }
       }
       activeController = new AbortController();
       const box = $("#global-q-list");
@@ -2725,7 +2767,7 @@
     const mySeq = ++tabRenderSeq;
     state.tab = tab;
     document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
-    try { window.scrollTo(0, 0); } catch {}
+    try { window.scrollTo(0, 0); } catch { }
     if (tab === "watchlist") renderWatchlist(mySeq);
     else if (tab === "ranking") renderRanking(mySeq);
     else if (tab === "strategy") renderStrategy(mySeq);
@@ -2750,8 +2792,8 @@
       window.location.reload();
     });
     navigator.serviceWorker.register("/app/sw.js", { updateViaCache: "none" }).then((reg) => {
-      reg.update().catch(() => {});
-    }).catch(() => {});
+      reg.update().catch(() => { });
+    }).catch(() => { });
   }
 
   async function initAuthAndBoot() {
@@ -2765,7 +2807,7 @@
         saveJSON("chip_free_perms_v1", auth.permissions);
         applyThemeAndVIP();
       }
-    } catch {}
+    } catch { }
     if (auth.token) {
       try {
         const me = await apiFetch("/auth/me");
@@ -2781,7 +2823,7 @@
 
   initAuthAndBoot();
   refreshMarketPill();
-  apiFetch("/alerts").then((a) => { state.settings.alerts = a; }).catch(() => {});
+  apiFetch("/alerts").then((a) => { state.settings.alerts = a; }).catch(() => { });
   pollLiveQuotes();
   document.addEventListener("visibilitychange", () => { if (!document.hidden) pollLiveQuotes(); });
   switchTab("ranking");

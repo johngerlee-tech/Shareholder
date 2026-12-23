@@ -290,11 +290,12 @@ html, body {
   border-bottom: 1px solid var(--border);
 }
 
-/* 下層 40% / 25% / 35% 排行清單 */
+/* 下層 4 欄排行清單（個股 30% / 股價+漲跌% 25% / 即時走勢縮圖 19% / 籌碼增減% 26%） */
 .rank-header, .rank-row {
   display: flex;
   align-items: center;
-  padding: 10px 14px;
+  padding: 9px 10px;
+  gap: 4px;
 }
 .rank-header {
   font-size: 11px;
@@ -307,9 +308,10 @@ html, body {
   cursor: pointer;
 }
 .rank-row:active { background: var(--bg-elevated); }
-.col-left { width: 40%; display: flex; align-items: center; gap: 8px; min-width: 0; }
-.col-mid  { width: 25%; text-align: right; }
-.col-right{ width: 35%; display: flex; justify-content: flex-end; align-items: center; gap: 6px; text-align: right; }
+.col-left  { width: 30%; display: flex; align-items: center; gap: 5px; min-width: 0; }
+.col-mid   { width: 25%; text-align: right; min-width: 0; }
+.col-spark { width: 19%; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+.col-right { width: 26%; display: flex; justify-content: flex-end; align-items: center; gap: 4px; text-align: right; min-width: 0; }
 
 .rank-num {
   width: 20px;

@@ -588,3 +588,86 @@ def ensure_real_stock_history(
         "sbl": updated_sbl,
         "tdcc": added_tdcc,
     }
+
+
+def backfill_prev_week_tdcc_top_stocks(db: Session, limit: int = 160) -> int:
+    """
+    當資料庫初次同步僅有 1 週 TDCC（尚無法計算週增減 %）且已設定 CHIP_FINMIND_TOKEN 時，
+    背景併發向 FinMind 回補近 2 週（14 天）成交最熱絡前 limit 檔非 ETF 個股之集保級距，
+    讓「千張大股東增加(%) 前 50 名排行」立即呈現真實週增減百分比！
+    """
+    if not get_settings().finmind_token:
+        return 0
+    distinct_dates = (
+        db.query(WeeklyTDCCChip.data_date)
+        .distinct()
+        .order_by(WeeklyTDCCChip.data_date.desc())
+        .all()
+    )
+    if len(distinct_dates) >= 2:
+        # 檢查前一個集保日期是否已有 >= 80 檔
+        prev_d = distinct_dates[1][0]
+        prev_cnt = db.query(WeeklyTDCCChip.stock_id).filter_by(data_date=prev_d).distinct().count()
+        if prev_cnt >= 80:
+            return 0
+
+    latest_p_date = db.query(DailyPrice.trade_date).order_by(DailyPrice.trade_date.desc()).first()
+    if not latest_p_date:
+        return 0
+    top_rows = (
+        db.query(DailyPrice.stock_id)
+        .filter(DailyPrice.trade_date == latest_p_date[0], DailyPrice.volume >= 300)
+        .order_by(DailyPrice.turnover.desc())
+        .limit(limit + 40)
+        .all()
+    )
+    target_sids = [r[0] for r in top_rows if not str(r[0]).startswith("00")][:limit]
+    if not target_sids:
+        return 0
+
+    today_tw = datetime.now(TAIPEI_TZ).date()
+    start_d = (today_tw - timedelta(days=21)).isoformat()
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _pull(sid: str) -> tuple[str, list[dict]]:
+        return sid, _finmind_query("TaiwanStockHoldingSharesPer", sid, start_d)
+
+    existing_keys = {
+        (r[0], r[1], r[2])
+        for r in db.query(WeeklyTDCCChip.stock_id, WeeklyTDCCChip.data_date, WeeklyTDCCChip.level)
+        .filter(WeeklyTDCCChip.stock_id.in_(target_sids))
+        .all()
+    }
+    to_insert: list[WeeklyTDCCChip] = []
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        for sid, rows in ex.map(_pull, target_sids):
+            for row in rows:
+                lvl = _FINMIND_TDCC_LEVEL_MAP.get(str(row.get("HoldingSharesLevel") or "").strip())
+                if not lvl:
+                    continue
+                try:
+                    dd = date.fromisoformat(str(row["date"])[:10])
+                except Exception:
+                    continue
+                key = (sid, dd, lvl)
+                if key in existing_keys:
+                    continue
+                to_insert.append(
+                    WeeklyTDCCChip(
+                        stock_id=sid,
+                        data_date=dd,
+                        level=lvl,
+                        holders=int(row.get("people") or 0),
+                        shares=int(row.get("unit") or 0),
+                        ratio_pct=round(float(row.get("percent") or 0.0), 2),
+                    )
+                )
+                existing_keys.add(key)
+
+    if to_insert:
+        for i in range(0, len(to_insert), 2000):
+            db.bulk_save_objects(to_insert[i : i + 2000])
+        db.commit()
+    logger.info("Backfilled previous-week TDCC for %d top stocks (+%d rows)", len(target_sids), len(to_insert))
+    return len(to_insert)
