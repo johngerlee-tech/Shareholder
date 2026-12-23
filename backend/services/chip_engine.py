@@ -420,7 +420,7 @@ def _batch_tdcc_summaries(
     return summaries
 
 
-def _batch_institutional_recent(
+def _batch_institutional_recent_with_meta(
     db: Session,
     stock_ids: list[str],
     period_days: int,
@@ -475,6 +475,19 @@ def _batch_institutional_recent(
     for r in rows:
         grouped[r.stock_id].append(r)
     return grouped, complete_dates[0], len(complete_dates), is_full_market_db
+
+
+def _batch_institutional_recent(
+    db: Session,
+    stock_ids: list[str],
+    period_days: int,
+    require_margin: bool = False,
+) -> tuple[dict[str, list[DailyInstitutional]], date | None]:
+    """向後相容 2-tuple 介面（供策略選股與既有測試使用）"""
+    grouped, latest_d, _days, _is_full = _batch_institutional_recent_with_meta(
+        db, stock_ids, period_days=period_days, require_margin=require_margin
+    )
+    return grouped, latest_d
 
 
 def _batch_gov_bank_recent(
@@ -745,7 +758,7 @@ def compute_rankings(
     inst_complete_days = 0
     inst_is_full_db = False
     if dimension in inst_dims:
-        inst_map, effective_inst_date, inst_complete_days, inst_is_full_db = _batch_institutional_recent(
+        inst_map, effective_inst_date, inst_complete_days, inst_is_full_db = _batch_institutional_recent_with_meta(
             db,
             eligible_ids,
             period_days=fetch_days,

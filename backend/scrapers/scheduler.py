@@ -5,6 +5,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
 from database import SessionLocal
+from scrapers.gov_major_scraper import sync_gov_bank_day
 from scrapers.phase2_scraper import (
     sync_twse_day_trading,
     sync_twse_foreign_holdings,
@@ -69,6 +70,16 @@ def _job_daily_margin() -> None:
         db.close()
 
 
+def _job_daily_gov_bank() -> None:
+    db = SessionLocal()
+    try:
+        sync_gov_bank_day(db)
+    except Exception:
+        logger.exception("Daily gov-bank ETL job failed")
+    finally:
+        db.close()
+
+
 def _job_weekly_tdcc() -> None:
     db = SessionLocal()
     try:
@@ -86,6 +97,13 @@ def create_scheduler() -> BackgroundScheduler:
         _job_daily_post_market,
         CronTrigger(day_of_week="mon-fri", hour=15, minute=40),
         id="daily_post_market",
+        replace_existing=True,
+    )
+    # 週一至週五 17:10 抓取八大公股行庫買賣超排行（盤後分點統整完畢）
+    scheduler.add_job(
+        _job_daily_gov_bank,
+        CronTrigger(day_of_week="mon-fri", hour=17, minute=10),
+        id="daily_gov_bank",
         replace_existing=True,
     )
     # 週一至週五 21:10 抓取上市櫃融資融券與借券餘額

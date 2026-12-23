@@ -40,6 +40,11 @@ def _to_int(val: str | float | int | None, default: int = 0) -> int:
     return int(round(_to_float(val, float(default))))
 
 
+def _shares_to_lots(shares: int | float) -> int:
+    """將股數精準四捨五入換算為張數（修正 Python 負數 // 1000 無條件捨去偏差）"""
+    return int(round(float(shares) / 1000.0))
+
+
 def _parse_tw_date(raw: str | None, fallback: date | None = None) -> date:
     """解析民國日期（如 1151221）或西元日期（如 20261221 / 2026-12-21）"""
     if raw:
@@ -433,10 +438,10 @@ def sync_twse_institutional(db: Session, trade_date: date | None = None, payload
         if stock_id not in existing_stocks:
             continue
 
-        foreign_net = _to_int(row[4]) // 1000
-        trust_net = _to_int(row[10]) // 1000
-        dealer_net = _to_int(row[11]) // 1000
-        total_net = _to_int(row[18]) // 1000
+        foreign_net = _shares_to_lots(_to_int(row[4]) + _to_int(row[7]))
+        trust_net = _shares_to_lots(_to_int(row[10]))
+        dealer_net = _shares_to_lots(_to_int(row[11]))
+        total_net = _shares_to_lots(_to_int(row[18]))
 
         existing = existing_inst.get(stock_id)
         if existing:
@@ -542,7 +547,86 @@ def sync_tpex_daily_prices(db: Session, trade_date: date | None = None, payload_
 
 
 TPEX_3INSTI_URL = "https://www.tpex.org.tw/openapi/v1/tpex_3insti_daily_trading"
+TPEX_3INSTI_HIST_URL = "https://www.tpex.org.tw/www/zh-tw/insti/dailyTrade"
 TPEX_MARGIN_URL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_margin_balance"
+
+
+def sync_tpex_institutional_by_date(
+    db: Session,
+    trade_date: date,
+    payload_override: dict | None = None,
+) -> int:
+    """
+    抓取櫃買中心指定歷史交易日的上櫃三大法人買賣超明細（官方 JSON API）。
+    用於補齊近 20 個交易日的完整全市場上櫃法人資料，確保 1/3/5/10/20 日排行 100% 真實。
+    """
+    if payload_override is not None:
+        data = payload_override
+    else:
+        date_str = trade_date.strftime("%Y/%m/%d")
+        with httpx.Client(timeout=25.0, headers=HTTP_HEADERS) as client:
+            resp = client.get(
+                TPEX_3INSTI_HIST_URL,
+                params={"type": "Daily", "sect": "EW", "date": date_str, "response": "json"},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+
+    tables = data.get("tables") or []
+    if not tables:
+        return 0
+    tbl = tables[0]
+    rows = tbl.get("data") or []
+    if not rows:
+        return 0
+
+    parsed_date = _parse_tw_date(tbl.get("date"), fallback=trade_date)
+    if parsed_date != trade_date:
+        return 0
+
+    existing_stocks = {s[0] for s in db.query(Stock.stock_id).all()}
+    existing_inst = {
+        r.stock_id: r
+        for r in db.query(DailyInstitutional).filter(DailyInstitutional.trade_date == parsed_date).all()
+    }
+    updated = 0
+
+    for row in rows:
+        if len(row) < 24:
+            continue
+        stock_id = str(row[0]).strip()
+        if not stock_id or stock_id not in existing_stocks:
+            continue
+
+        # 櫃買中心 24 欄官方定義：[10]=外資及陸資合計買賣超股數, [13]=投信買賣超股數, [22]=自營商合計, [23]=三大法人合計
+        foreign_net = _shares_to_lots(_to_int(row[10]))
+        trust_net = _shares_to_lots(_to_int(row[13]))
+        dealer_net = _shares_to_lots(_to_int(row[22]))
+        total_net = _shares_to_lots(_to_int(row[23]))
+
+        rec = existing_inst.get(stock_id)
+        if rec:
+            rec.foreign_net = foreign_net
+            rec.trust_net = trust_net
+            rec.dealer_net = dealer_net
+            rec.total_inst_net = total_net
+        else:
+            db.add(
+                DailyInstitutional(
+                    stock_id=stock_id,
+                    trade_date=parsed_date,
+                    foreign_net=foreign_net,
+                    trust_net=trust_net,
+                    dealer_net=dealer_net,
+                    total_inst_net=total_net,
+                )
+            )
+        updated += 1
+
+    if updated:
+        db.commit()
+    logger.info("Synced %d TPEx historical institutional rows for %s", updated, parsed_date)
+    return updated
 
 
 def sync_tpex_institutional(db: Session, payload_override: list[dict] | None = None) -> int:
@@ -582,10 +666,10 @@ def sync_tpex_institutional(db: Session, payload_override: list[dict] | None = N
         d_val = row.get("Dealers-Difference") or 0
         tot_val = row.get("TotalDifference")
 
-        foreign_net = _to_int(f_val) // 1000
-        trust_net = _to_int(t_val) // 1000
-        dealer_net = _to_int(d_val) // 1000
-        total_net = (_to_int(tot_val) // 1000) if tot_val is not None else (foreign_net + trust_net + dealer_net)
+        foreign_net = _shares_to_lots(_to_int(f_val))
+        trust_net = _shares_to_lots(_to_int(t_val))
+        dealer_net = _shares_to_lots(_to_int(d_val))
+        total_net = _shares_to_lots(_to_int(tot_val)) if tot_val is not None else (foreign_net + trust_net + dealer_net)
 
         rec = existing_inst.get(stock_id)
         if rec:

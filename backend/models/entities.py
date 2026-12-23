@@ -289,3 +289,20 @@ class SystemConfig(Base):
     value_json: Mapped[str] = mapped_column(Text, default="{}")
     updated_by: Mapped[str] = mapped_column(String(255), default="")
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
+class DailyGovBank(Base):
+    """八大公股行庫（官股）每日個股買賣超金額（單位：萬元）與估算張數"""
+
+    __tablename__ = "daily_gov_bank"
+    __table_args__ = (
+        UniqueConstraint("stock_id", "trade_date", name="uq_gov_bank_stock_date"),
+        Index("ix_gov_bank_date", "trade_date"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    stock_id: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    stock_name: Mapped[str] = mapped_column(String(64), default="")
+    trade_date: Mapped[date] = mapped_column(Date, nullable=False)
+    net_amount_10k: Mapped[float] = mapped_column(Float, default=0.0)  # 八大行庫合計買賣超金額（萬元）
+    net_lots: Mapped[int] = mapped_column(Integer, default=0)  # 依當日收盤價換算之買賣超張數

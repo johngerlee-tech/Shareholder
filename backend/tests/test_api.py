@@ -1039,6 +1039,23 @@ def test_institutional_precision_gov_bank_and_major_broker_rankings(client: Test
         assert rec_8069.total_inst_net == 1585
 
         # 3. 驗證八大官股 HTML 解析、2 日累計排行（gov_bank_net）與金額／估算張數
+        from models.entities import DailyPrice
+        if not db.query(DailyPrice).filter_by(stock_id="2317", trade_date=date(2026, 12, 23)).first():
+            db.add(
+                DailyPrice(
+                    stock_id="2317",
+                    trade_date=date(2026, 12, 23),
+                    open=220.0,
+                    high=222.0,
+                    low=218.0,
+                    close=219.5,
+                    change=-1.5,
+                    change_pct=-0.68,
+                    volume=29000,
+                    turnover=636550.0,
+                )
+            )
+            db.commit()
         sample_gov_d1 = """
         <ul class="stock-list">
           <li onclick='goUrl("2330");' title="2026-12-23 八大公股行庫合計買超 Top.1 : 台積電 (2330) 合計：598,904萬元"><span class="w20">1</span><span class="w100">台積電</span><span class="w70">598,904</span></li>
