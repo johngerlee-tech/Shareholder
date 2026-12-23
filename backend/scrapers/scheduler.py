@@ -12,6 +12,11 @@ from scrapers.phase2_scraper import (
     sync_twse_sbl,
     sync_warnings_and_dispositions,
 )
+from scrapers.route1_official_scraper import (
+    sync_official_fundamentals,
+    sync_taifex_futures_chips,
+    sync_tpex_emerging_prices,
+)
 from scrapers.tdcc_scraper import sync_tdcc_weekly_data
 from scrapers.twse_tpex_scraper import (
     sync_tpex_daily_prices,
@@ -29,13 +34,25 @@ def _job_daily_post_market() -> None:
     try:
         sync_twse_daily_prices(db)
         sync_tpex_daily_prices(db)
+        sync_tpex_emerging_prices(db)
         sync_twse_institutional(db)
         sync_tpex_institutional(db)
+        sync_taifex_futures_chips(db)
         sync_twse_day_trading(db)
         sync_twse_foreign_holdings(db)
         sync_warnings_and_dispositions(db)
     except Exception:
         logger.exception("Daily post-market ETL job failed")
+    finally:
+        db.close()
+
+
+def _job_weekly_fundamentals() -> None:
+    db = SessionLocal()
+    try:
+        sync_official_fundamentals(db)
+    except Exception:
+        logger.exception("Weekly official fundamentals ETL job failed")
     finally:
         db.close()
 
@@ -83,6 +100,13 @@ def create_scheduler() -> BackgroundScheduler:
         _job_weekly_tdcc,
         CronTrigger(day_of_week="fri", hour=21, minute=30),
         id="weekly_tdcc",
+        replace_existing=True,
+    )
+    # 每日 22:00 同步全市場月營收／董監持股／三率／本益比
+    scheduler.add_job(
+        _job_weekly_fundamentals,
+        CronTrigger(day_of_week="mon-fri", hour=22, minute=0),
+        id="daily_official_fundamentals",
         replace_existing=True,
     )
     return scheduler

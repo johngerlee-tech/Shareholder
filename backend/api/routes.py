@@ -43,6 +43,11 @@ from scrapers.phase2_scraper import (
     sync_twse_sbl,
     sync_warnings_and_dispositions,
 )
+from scrapers.route1_official_scraper import (
+    sync_official_fundamentals,
+    sync_taifex_futures_chips,
+    sync_tpex_emerging_prices,
+)
 from scrapers.tdcc_scraper import sync_tdcc_weekly_data
 from scrapers.twse_tpex_scraper import (
     sync_market_overview,
@@ -664,9 +669,47 @@ def register_apns_device(payload: APNsRegisterRequest, db: Session = Depends(get
 
 
 @router.post("/alerts/evaluate", tags=["Push"])
-def evaluate_alerts_now(db: Session = Depends(get_db)):
-    triggered = apns_service.evaluate_price_alerts(db)
+def evaluate_alerts_now(
+    payload: dict | None = None,
+    db: Session = Depends(get_db),
+):
+    body = payload or {}
+    live_quotes = None
+    if engine.dialect.name == "postgresql":
+        try:
+            sids = [r.stock_id for r in db.query(AlertRule).filter_by(is_enabled=True).all()]
+            if sids:
+                live_quotes = (fetch_batch_realtime_quotes(db, sids) or {}).get("quotes")
+        except Exception:
+            pass
+    triggered = apns_service.evaluate_price_alerts(
+        db,
+        live_quotes=live_quotes,
+        telegram_bot_token=str(body.get("telegram_bot_token") or ""),
+        telegram_chat_id=str(body.get("telegram_chat_id") or ""),
+        line_channel_access_token=str(body.get("line_channel_access_token") or ""),
+        line_user_id=str(body.get("line_user_id") or ""),
+        webhook_url=str(body.get("webhook_url") or ""),
+        dispatch=bool(body.get("dispatch", False)),
+    )
     return {"triggered_count": len(triggered), "events": triggered}
+
+
+@router.post("/alerts/test-push", tags=["Push"])
+def test_external_push(payload: dict):
+    """測試發送 Telegram Bot / LINE Messaging API / Webhook 推播通知"""
+    title = str(payload.get("title") or "測試通知成功")
+    body = str(payload.get("body") or "《籌碼追追追》即時到價與大戶異動推播通道已連線成功！")
+    delivery = apns_service.dispatch_external_push(
+        title,
+        body,
+        telegram_bot_token=str(payload.get("telegram_bot_token") or ""),
+        telegram_chat_id=str(payload.get("telegram_chat_id") or ""),
+        line_channel_access_token=str(payload.get("line_channel_access_token") or ""),
+        line_user_id=str(payload.get("line_user_id") or ""),
+        webhook_url=str(payload.get("webhook_url") or ""),
+    )
+    return {"configured_channels": list(delivery.keys()), "delivery": delivery}
 
 
 @router.get("/tracked-brokers", response_model=list[TrackedBrokerDTO], tags=["Brokers"])
@@ -721,7 +764,7 @@ def remove_tracked_broker(broker_id: int, db: Session = Depends(get_db)):
 def trigger_etl(
     source: str = Query(
         "seed",
-        pattern="^(seed|tdcc|twse|tpex|twse_inst|market|margin|day_trade|sbl|qfiis|warnings|all_phase2)$",
+        pattern="^(seed|tdcc|twse|tpex|emerging|taifex|fundamentals|twse_inst|market|margin|day_trade|sbl|qfiis|warnings|all_phase2)$",
     ),
     x_etl_token: str | None = Header(default=None, alias="X-ETL-Token"),
     db: Session = Depends(get_db),
@@ -734,13 +777,23 @@ def trigger_etl(
         stats = seed_sample_database(db, force=True)
         return {"source": "seed", "stats": stats}
     if source == "market":
-        return {"source": "market", "stats": sync_market_overview(db)}
+        return {
+            "source": "market",
+            "stats": sync_market_overview(db),
+            "taifex": sync_taifex_futures_chips(db),
+        }
     if source == "tdcc":
         return {"source": "tdcc", "updated": sync_tdcc_weekly_data(db)}
     if source == "twse":
         return {"source": "twse", "updated": sync_twse_daily_prices(db)}
     if source == "tpex":
         return {"source": "tpex", "updated": sync_tpex_daily_prices(db)}
+    if source == "emerging":
+        return {"source": "emerging", "updated": sync_tpex_emerging_prices(db)}
+    if source == "taifex":
+        return {"source": "taifex", "stats": sync_taifex_futures_chips(db)}
+    if source == "fundamentals":
+        return {"source": "fundamentals", "stats": sync_official_fundamentals(db)}
     if source == "twse_inst":
         return {
             "source": "twse_inst",
@@ -761,9 +814,11 @@ def trigger_etl(
         return {"source": "qfiis", "updated": sync_twse_foreign_holdings(db)}
     if source == "warnings":
         return {"source": "warnings", "stats": sync_warnings_and_dispositions(db)}
-    # all_phase2: 一次執行全部官方進階籌碼（含上市櫃法人、融資融券、當沖、借券、外資持股、注意/處置、TDCC 集保）並預熱排行快取
+    # all_phase2: 一次執行全部官方進階籌碼（含上市櫃興櫃行情、期交所、全市場基本面、TDCC 集保）並預熱排行快取
     res = {
         "source": "all_phase2",
+        "emerging": sync_tpex_emerging_prices(db),
+        "taifex": sync_taifex_futures_chips(db),
         "twse_inst": sync_twse_institutional(db),
         "tpex_inst": sync_tpex_institutional(db),
         "margin": sync_twse_margin_trading(db),
@@ -773,6 +828,7 @@ def trigger_etl(
         "qfiis": sync_twse_foreign_holdings(db),
         "warnings": sync_warnings_and_dispositions(db),
         "tdcc": sync_tdcc_weekly_data(db),
+        "fundamentals": sync_official_fundamentals(db),
     }
     res["warmed_rankings"] = warm_ranking_cache()
     return res

@@ -7,13 +7,18 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import func
 
 from database import SessionLocal
-from models.entities import DailyInstitutional, DailyPrice, WeeklyTDCCChip
+from models.entities import DailyInstitutional, DailyPrice, Fundamental, MarketOverview, Stock, WeeklyTDCCChip
 from scrapers.phase2_scraper import (
     sync_twse_day_trading,
     sync_twse_foreign_holdings,
     sync_twse_margin_trading,
     sync_twse_sbl,
     sync_warnings_and_dispositions,
+)
+from scrapers.route1_official_scraper import (
+    sync_official_fundamentals,
+    sync_taifex_futures_chips,
+    sync_tpex_emerging_prices,
 )
 from scrapers.tdcc_scraper import sync_tdcc_weekly_data
 from scrapers.twse_tpex_scraper import (
@@ -64,30 +69,39 @@ def _run_catchup_worker(
     sync_inst: bool = True,
     sync_margin: bool = True,
     include_tdcc: bool = False,
+    sync_emerging: bool = False,
+    sync_taifex: bool = False,
+    sync_fundamentals: bool = False,
 ) -> None:
     global _CATCHUP_RUNNING
     try:
         db = SessionLocal()
         try:
             logger.info(
-                "Auto-catchup ETL started (prices=%s, inst=%s, margin=%s, tdcc=%s)",
-                sync_prices, sync_inst, sync_margin, include_tdcc,
+                "Auto-catchup ETL started (prices=%s, inst=%s, margin=%s, tdcc=%s, emg=%s, taifex=%s, fund=%s)",
+                sync_prices, sync_inst, sync_margin, include_tdcc, sync_emerging, sync_taifex, sync_fundamentals,
             )
             if sync_prices:
                 _safe_run("twse_prices", sync_twse_daily_prices, db)
                 _safe_run("tpex_prices", sync_tpex_daily_prices, db)
+            if sync_prices or sync_emerging:
+                _safe_run("tpex_emerging", sync_tpex_emerging_prices, db)
             if sync_inst:
                 _safe_run("twse_inst", sync_twse_institutional, db)
                 _safe_run("tpex_inst", sync_tpex_institutional, db)
                 _safe_run("day_trade", sync_twse_day_trading, db)
                 _safe_run("qfiis", sync_twse_foreign_holdings, db)
                 _safe_run("warnings", sync_warnings_and_dispositions, db)
+            if sync_inst or sync_taifex:
+                _safe_run("taifex_futures", sync_taifex_futures_chips, db)
             if sync_margin:
                 _safe_run("twse_margin", sync_twse_margin_trading, db)
                 _safe_run("tpex_margin", sync_tpex_margin_trading, db)
                 _safe_run("sbl", sync_twse_sbl, db)
             if include_tdcc:
                 _safe_run("tdcc", sync_tdcc_weekly_data, db)
+            if sync_fundamentals:
+                _safe_run("official_fundamentals", sync_official_fundamentals, db)
             cache_service.clear()
         finally:
             db.close()
@@ -103,11 +117,12 @@ def _run_catchup_worker(
 def maybe_trigger_daily_catchup(include_tdcc: bool = False, force: bool = False) -> bool:
     """
     分階段智慧過期自動補更（Auto-Catchup）：
-    針對交易所不同資料公布時段獨立檢查完整性，杜絕「14:45 抓完收盤價後就不再抓三大法人／當沖／融資融券／集保」的問題：
-    1) 收盤行情（MI_INDEX + TPEx）：週一～五 14:35 後若落後今日（或資料庫空）即補抓
-    2) 三大法人＋當沖＋外資持股＋注意處置：週一～五 15:35 後若最新交易日法人筆數 < 200 或當沖筆數 < 50 即補抓
+    針對交易所不同資料公布時段獨立檢查完整性：
+    1) 收盤行情（MI_INDEX + TPEx + 興櫃）：週一～五 14:35 後若落後今日即補抓；若資料庫尚無興櫃股則隨時補抓
+    2) 三大法人＋當沖＋外資持股＋注意處置＋期交所期貨籌碼：週一～五 15:35 後若缺資料即補抓
     3) 融資融券＋借券：週一～五 21:00 後若最新交易日融資筆數 < 200 即補抓
-    4) TDCC 週集保：只要資料庫無集保資料，或距離上次集保日期 >= 7 天（含週末），立即補抓！
+    4) TDCC 週集保：無資料或距上次 >= 7 天即補抓
+    5) 全市場官方基本面（月營收／三率／ROE／EPS／PE／董監持股）：若不足 500 檔立即補抓！
     """
     global _CATCHUP_RUNNING, _LAST_CATCHUP_ATTEMPT
     now_ts = time.time()
@@ -124,22 +139,32 @@ def maybe_trigger_daily_catchup(include_tdcc: bool = False, force: bool = False)
         need_inst = force
         need_margin = force
         need_tdcc = include_tdcc or force
+        need_emerging = force
+        need_taifex = force
+        need_fundamentals = force
 
         if not force:
             db = SessionLocal()
             try:
                 latest_price_d = db.query(func.max(DailyPrice.trade_date)).scalar()
                 latest_tdcc_d = db.query(func.max(WeeklyTDCCChip.data_date)).scalar()
+                emg_cnt = db.query(Stock).filter(Stock.market == "EMERGING").count()
+                fund_cnt = db.query(Fundamental).count()
+                latest_ov = db.query(MarketOverview).order_by(MarketOverview.trade_date.desc()).first()
 
                 if latest_price_d is None:
                     need_prices = True
                     need_inst = True
                     need_margin = True
+                    need_emerging = True
+                    need_taifex = True
+                    need_fundamentals = True
                 else:
                     if now_tw.weekday() < 5 and hm >= 1435 and latest_price_d < now_tw.date():
                         need_prices = True
+                    if emg_cnt < 50:
+                        need_emerging = True
 
-                    # 檢查最新收盤日是否已完整同步三大法人／當沖／融資融券
                     is_today_price = latest_price_d == now_tw.date()
                     inst_cnt = (
                         db.query(DailyInstitutional)
@@ -160,20 +185,25 @@ def maybe_trigger_daily_catchup(include_tdcc: bool = False, force: bool = False)
                         .count()
                     )
 
-                    # 若為今天行情，需待 15:35 後才要求三大法人／當沖、21:00 後才要求融資；
-                    # 若是過去交易日仍缺資料，隨時直接補齊！
                     if (not is_today_price or hm >= 1535) and (inst_cnt < 200 or dt_cnt < 50):
                         need_inst = True
                     if (not is_today_price or hm >= 2100) and margin_cnt < 200:
                         need_margin = True
+                    # 若大盤仍為早期種子期貨數值 (-31420 / -8.45) 或為 0，立即向期交所同步真實值！
+                    if latest_ov and (
+                        latest_ov.tx_foreign_oi_net in (0, -31420)
+                        or abs(latest_ov.mtx_retail_ratio_pct - (-8.45)) < 0.01
+                    ):
+                        need_taifex = True
 
-                # TDCC 集保表若全空或超過 7 天沒更新，隨時背景補齊
                 if latest_tdcc_d is None or (now_tw.date() - latest_tdcc_d).days >= 7:
                     need_tdcc = True
+                if fund_cnt < 500:
+                    need_fundamentals = True
             finally:
                 db.close()
 
-        if not (need_prices or need_inst or need_margin or need_tdcc):
+        if not (need_prices or need_inst or need_margin or need_tdcc or need_emerging or need_taifex or need_fundamentals):
             return False
 
         _CATCHUP_RUNNING = True
@@ -186,6 +216,9 @@ def maybe_trigger_daily_catchup(include_tdcc: bool = False, force: bool = False)
             "sync_inst": need_inst,
             "sync_margin": need_margin,
             "include_tdcc": need_tdcc,
+            "sync_emerging": need_emerging,
+            "sync_taifex": need_taifex,
+            "sync_fundamentals": need_fundamentals,
         },
         daemon=True,
     )

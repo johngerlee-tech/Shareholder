@@ -667,6 +667,80 @@ html, body {
   box-shadow: 0 0 0 1px rgba(245, 181, 46, 0.28);
 }
 
+/* 自選股 iOS 左滑快速操作卡片 */
+.swipe-row {
+  position: relative;
+  overflow: hidden;
+  border-radius: 14px;
+  margin-bottom: 10px;
+  background: var(--bg-elevated);
+}
+.swipe-actions {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 186px;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  z-index: 1;
+}
+.swipe-act-btn {
+  border: none;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  cursor: pointer;
+  padding: 0 4px;
+}
+.swipe-act-alert { background: #2563eb; }
+.swipe-act-thr   { background: #d97706; }
+.swipe-act-del   { background: #dc2626; }
+.swipe-card {
+  position: relative;
+  z-index: 2;
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+  margin-bottom: 0 !important;
+}
+.swipe-row.swiped .swipe-card {
+  transform: translateX(-186px);
+}
+
+/* K 線縮放與平移控制條 */
+.chart-zoom-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+  font-size: 11px;
+}
+.zoom-btn {
+  background: var(--bg-elevated);
+  color: var(--text-sub);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.zoom-btn.active {
+  border-color: var(--gold);
+  color: var(--gold);
+  background: rgba(245, 181, 46, 0.16);
+}
+.zoom-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
 /* Loading 骨架提示 */
 .loading-box {
   text-align: center;

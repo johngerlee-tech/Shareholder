@@ -85,7 +85,18 @@
   let lastMarketOpen = false;
   let tabRenderSeq = 0; // 全域分頁切換序號，徹底杜絕慢回應覆蓋新分頁
 
-  const PWA_VERSION = "v8";
+  const PWA_VERSION = "v9";
+  const defaultPushConfig = () => ({
+    telegram_bot_token: "",
+    telegram_chat_id: "",
+    line_channel_access_token: "",
+    line_user_id: "",
+    webhook_url: "",
+    web_push_enabled: false
+  });
+  let pushConfig = { ...defaultPushConfig(), ...loadJSON("chip_push_cfg_v1", {}) };
+  const triggeredAlertsToday = new Set();
+
   const normalizeGroups = (raw) => {
     if (!Array.isArray(raw) || !raw.length) return DEFAULT_GROUPS.map((g) => ({ ...g, stockIds: [...g.stockIds] }));
     const cleaned = raw
@@ -293,6 +304,39 @@
         });
       });
 
+      // 2.5 盤中即時比對本機快取的到價通知，命中時直接發送 Web Push / Telegram / LINE 推播
+      if (state.settings.alerts?.length && Object.keys(quotes).length) {
+        const dayKey = new Date().toISOString().slice(0, 10);
+        for (const rule of state.settings.alerts) {
+          if (!rule.is_enabled) continue;
+          const q = quotes[rule.stock_id];
+          if (!q || !q.price) continue;
+          const dedupKey = `${dayKey}:${rule.id}`;
+          if (triggeredAlertsToday.has(dedupKey)) continue;
+          let reason = "";
+          if (rule.alert_type === "price_above" && q.price >= rule.threshold_value) {
+            reason = `突破 ${rule.threshold_value}（現價 ${q.price}）`;
+          } else if (rule.alert_type === "price_below" && q.price <= rule.threshold_value) {
+            reason = `跌破 ${rule.threshold_value}（現價 ${q.price}）`;
+          }
+          if (reason) {
+            triggeredAlertsToday.add(dedupKey);
+            const title = `到價警示：${rule.stock_name || rule.stock_id} (${rule.stock_id})`;
+            showToast(`🔔 ${title} ${reason}`);
+            if (pushConfig.web_push_enabled && "Notification" in window && Notification.permission === "granted") {
+              try { new Notification(title, { body: reason, icon: "/app/icons/icon-192.png" }); } catch {}
+            }
+            if (pushConfig.telegram_bot_token || pushConfig.line_channel_access_token || pushConfig.webhook_url) {
+              fetch(`${API}/alerts/test-push`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ ...pushConfig, title, body: reason })
+              }).catch(() => {});
+            }
+          }
+        }
+      }
+
       // 3. 盤中自動安排下一次 5 秒更新（盤後改為 60 秒低頻檢查）
       clearTimeout(liveTickerTimer);
       liveTickerTimer = setTimeout(pollLiveQuotes, lastMarketOpen ? 5000 : 60000);
@@ -441,24 +485,31 @@
             </div>` : "");
 
         return `
-          <div class="card" style="margin-bottom:10px;cursor:pointer" data-open-stock="${s.stock_id}">
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-              <div>
-                <div style="display:flex;align-items:center;gap:5px">
-                  <strong style="font-size:15px">${esc(s.name)}</strong>${marketBadge(s.market)}
-                </div>
-                <div style="display:flex;align-items:center;gap:6px;margin-top:3px">
-                  <span class="sub mono" style="font-size:12px">${s.stock_id}</span>
-                  <button class="btn-ghost" style="padding:2px 6px;font-size:10px;color:var(--gold)" data-edit-thr="${s.stock_id}" data-stock-name="${esc(s.name)}">&gt;${thr.major}張 ▾</button>
-                </div>
-              </div>
-              ${!state.showFundamentals ? renderSparklineSVG(s.sparkline, dispChg >= 0) : ""}
-              <div style="text-align:right">
-                <div style="font-size:16px;font-weight:700" data-live-price="${s.stock_id}">${fmtPriceBox(dispPrice, dispPct)}</div>
-                <div class="mono ${colorCls(dispChg)}" style="font-size:11px;margin-top:2px" data-live-chg="${s.stock_id}">${fmtSigned(dispChg)} (${fmtSigned(dispPct, 2, "%")})</div>
-              </div>
+          <div class="swipe-row" data-swipe-sid="${s.stock_id}">
+            <div class="swipe-actions">
+              <button class="swipe-act-btn swipe-act-alert" data-sw-alert="${s.stock_id}" data-stock-name="${esc(s.name)}" data-cur-price="${dispPrice}"><span>🔔</span><span>通知</span></button>
+              <button class="swipe-act-btn swipe-act-thr" data-edit-thr="${s.stock_id}" data-stock-name="${esc(s.name)}"><span>⚖</span><span>門檻</span></button>
+              <button class="swipe-act-btn swipe-act-del" data-sw-del="${s.stock_id}" data-stock-name="${esc(s.name)}"><span>✕</span><span>移除</span></button>
             </div>
-            ${bottomBlock}
+            <div class="card swipe-card" style="cursor:pointer" data-open-stock="${s.stock_id}">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+                <div>
+                  <div style="display:flex;align-items:center;gap:5px">
+                    <strong style="font-size:15px">${esc(s.name)}</strong>${marketBadge(s.market)}
+                  </div>
+                  <div style="display:flex;align-items:center;gap:6px;margin-top:3px">
+                    <span class="sub mono" style="font-size:12px">${s.stock_id}</span>
+                    <button class="btn-ghost" style="padding:2px 6px;font-size:10px;color:var(--gold)" data-edit-thr="${s.stock_id}" data-stock-name="${esc(s.name)}">&gt;${thr.major}張 ▾</button>
+                  </div>
+                </div>
+                ${!state.showFundamentals ? renderSparklineSVG(s.sparkline, dispChg >= 0) : ""}
+                <div style="text-align:right">
+                  <div style="font-size:16px;font-weight:700" data-live-price="${s.stock_id}">${fmtPriceBox(dispPrice, dispPct)}</div>
+                  <div class="mono ${colorCls(dispChg)}" style="font-size:11px;margin-top:2px" data-live-chg="${s.stock_id}">${fmtSigned(dispChg)} (${fmtSigned(dispPct, 2, "%")})</div>
+                </div>
+              </div>
+              ${bottomBlock}
+            </div>
           </div>
         `;
       }).join("") : `<div class="loading-box">此群組尚無自選股，請至「挖寶排行」點星號加入。</div>`;
@@ -470,21 +521,91 @@
             <button id="btn-add-group" class="pill">+ 新增群組</button>
             <button id="btn-edit-group" class="pill">✎ 編輯清單</button>
           </div>
-          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
             <span class="sub" style="font-size:12px">分類：${esc(grp?.category || "")}</span>
             <div class="seg-bar" style="width:185px">
               <button class="seg-btn ${!state.showFundamentals ? "active" : ""}" data-wl-mode="chips">籌碼走勢</button>
               <button class="seg-btn ${state.showFundamentals ? "active" : ""}" data-wl-mode="fund">基本面</button>
             </div>
           </div>
+          <div class="sub" style="font-size:10px;margin-bottom:8px">💡 卡片向左滑可快速設通知／改門檻／移除自選</div>
           ${rowsHtml}
         </div>
       `;
 
-      main.querySelectorAll("[data-group-idx]").forEach((b) => { b.onclick = () => { state.selectedGroupIdx = Number(b.dataset.groupIdx); renderWatchlist(); }; });
-      main.querySelectorAll("[data-wl-mode]").forEach((b) => { b.onclick = () => { state.showFundamentals = b.dataset.wlMode === "fund"; renderWatchlist(); }; });
+      // 綁定自選卡片 iOS 左滑手勢（不干擾上下捲動，點擊空白處自動收合）
+      let swipedMoved = false;
+      main.querySelectorAll(".swipe-row").forEach((row) => {
+        let sx = 0, sy = 0, tracking = false;
+        row.addEventListener("touchstart", (e) => {
+          if (!e.touches?.length) return;
+          sx = e.touches[0].clientX;
+          sy = e.touches[0].clientY;
+          tracking = true;
+          swipedMoved = false;
+        }, { passive: true });
+        row.addEventListener("touchmove", (e) => {
+          if (!tracking || !e.touches?.length) return;
+          const dx = e.touches[0].clientX - sx;
+          const dy = e.touches[0].clientY - sy;
+          if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 18) {
+            swipedMoved = true;
+            if (dx < -28) {
+              main.querySelectorAll(".swipe-row.swiped").forEach((r) => { if (r !== row) r.classList.remove("swiped"); });
+              row.classList.add("swiped");
+            } else if (dx > 24) {
+              row.classList.remove("swiped");
+            }
+          }
+        }, { passive: true });
+        row.addEventListener("touchend", () => { tracking = false; }, { passive: true });
+      });
+
+      main.querySelectorAll("[data-group-idx]").forEach((b) => { b.onclick = () => { state.selectedGroupIdx = Number(b.dataset.groupIdx); renderWatchlist(mySeq); }; });
+      main.querySelectorAll("[data-wl-mode]").forEach((b) => { b.onclick = () => { state.showFundamentals = b.dataset.wlMode === "fund"; renderWatchlist(mySeq); }; });
       main.querySelectorAll("[data-open-stock]").forEach((c) => {
-        c.onclick = () => openStock(c.dataset.openStock, "intraday", grp?.stockIds || []);
+        c.onclick = () => {
+          const parentRow = c.closest(".swipe-row");
+          if (swipedMoved) { swipedMoved = false; return; }
+          if (parentRow && parentRow.classList.contains("swiped")) {
+            parentRow.classList.remove("swiped");
+            return;
+          }
+          openStock(c.dataset.openStock, "intraday", grp?.stockIds || []);
+        };
+      });
+      main.querySelectorAll("[data-sw-alert]").forEach((b) => {
+        b.onclick = (e) => {
+          e.stopPropagation();
+          const sid = b.dataset.swAlert, sname = b.dataset.stockName, curP = Number(b.dataset.curPrice || 0);
+          const sugUp = curP > 0 ? (curP * 1.03).toFixed(curP >= 500 ? 0 : 1) : "";
+          openModal(`快速設定通知：${sname}(${sid})`, `
+            <div style="display:grid;gap:10px">
+              <div class="sub mono" style="font-size:12px">最新參考價：${curP > 0 ? curP.toFixed(2) : "-"}</div>
+              <select id="qal-type" class="select"><option value="price_above">股價突破</option><option value="price_below">股價跌破</option><option value="major_chip_jump">大戶單週增持 %</option></select>
+              <input id="qal-val" class="input" type="number" step="0.1" value="${sugUp}" placeholder="輸入觸發價格或 %" />
+              <button id="qal-save" class="btn-primary">儲存通知規則</button>
+            </div>
+          `);
+          $("#qal-save").onclick = async () => {
+            const threshold_value = Number($("#qal-val").value);
+            if (!threshold_value) return;
+            await apiFetch("/alerts", { method: "POST", body: JSON.stringify({ stock_id: sid, stock_name: sname, alert_type: $("#qal-type").value, threshold_value }) });
+            try { state.settings.alerts = await apiFetch("/alerts"); } catch {}
+            closeModal();
+            showToast(`已設定 ${sname} 通知：${threshold_value}`);
+          };
+        };
+      });
+      main.querySelectorAll("[data-sw-del]").forEach((b) => {
+        b.onclick = (e) => {
+          e.stopPropagation();
+          const sid = b.dataset.swDel, sname = b.dataset.stockName;
+          grp.stockIds = grp.stockIds.filter((x) => x !== sid);
+          saveJSON("chip_groups_v1", state.groups);
+          showToast(`已移出自選：${sname || sid}`);
+          renderWatchlist(mySeq);
+        };
       });
       main.querySelectorAll("[data-edit-thr]").forEach((b) => {
         b.onclick = (e) => {
@@ -1167,7 +1288,7 @@
     minSel.onclick = () => { if (!kl.interval.endsWith("m")) { kl.interval = kl.minutePick; renderSubKLine(body, sid); } };
     $("#kl-adj").onchange = (e) => { kl.adjusted = e.target.checked; renderSubKLine(body, sid); };
 
-    const res = await apiFetch(`/stocks/${sid}/kline?interval=${kl.interval}&adjusted=${kl.adjusted}&limit=100`);
+    const res = await apiFetch(`/stocks/${sid}/kline?interval=${kl.interval}&adjusted=${kl.adjusted}&limit=180`);
     const subPanels = [
       {
         type: "kd",
@@ -1830,14 +1951,37 @@
         <div class="card">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
             <strong>🔔 到價與大戶通知（${alerts.length}）</strong>
-            <button id="btn-add-alert" class="btn-ghost">+ 新增</button>
+            <div style="display:flex;gap:6px">
+              <button id="btn-eval-alerts" class="btn-ghost">立即掃描</button>
+              <button id="btn-add-alert" class="btn-ghost">+ 新增</button>
+            </div>
           </div>
           ${alerts.map((a) => `
             <div style="display:flex;justify-content:space-between;align-items:center;padding:7px 0;border-bottom:1px solid var(--border);font-size:13px">
               <div><strong>${esc(a.stock_name)} (${a.stock_id})</strong><div class="sub mono" style="font-size:11px">${a.alert_type === "price_above" ? "股價突破" : a.alert_type === "price_below" ? "股價跌破" : "大戶週增達"} ${a.threshold_value}</div></div>
               <button class="btn-danger" data-del-alert="${a.id}">刪除</button>
             </div>
-          `).join("") || '<div class="sub" style="font-size:12px">尚無通知規則</div>'}
+          `).join("") || '<div class="sub" style="font-size:12px">尚無通知規則（亦可在「自選股」左滑卡片快速新增）</div>'}
+        </div>
+
+        <div class="card">
+          <div style="font-weight:700;margin-bottom:6px">📲 即時手機推播通道（Telegram / LINE / Web Push）</div>
+          <div class="sub" style="font-size:11px;line-height:1.45;margin-bottom:10px">免等 App Store 上架即可接收即時手機通知！（註：LINE Notify 官方已停服，建議使用免費最穩定的 Telegram Bot 或 LINE Messaging API）</div>
+          <div style="display:grid;gap:8px;font-size:12px">
+            <label style="display:flex;justify-content:space-between;align-items:center;padding-bottom:6px;border-bottom:1px solid var(--border)">
+              <span>本機瀏覽器 / PWA 系統通知</span>
+              <button id="btn-web-push" class="btn-ghost">${pushConfig.web_push_enabled && ("Notification" in window) && Notification.permission === "granted" ? "🟢 已開啟" : "點此授權"}</button>
+            </label>
+            <input id="push-tg-token" class="input" style="font-size:12px;padding:8px" placeholder="Telegram Bot Token（向 @BotFather 取得）" value="${esc(pushConfig.telegram_bot_token)}" />
+            <input id="push-tg-chat" class="input" style="font-size:12px;padding:8px" placeholder="Telegram Chat ID（向 @userinfobot 取得）" value="${esc(pushConfig.telegram_chat_id)}" />
+            <input id="push-line-token" class="input" style="font-size:12px;padding:8px" placeholder="LINE Messaging API Channel Access Token（選填）" value="${esc(pushConfig.line_channel_access_token)}" />
+            <input id="push-line-uid" class="input" style="font-size:12px;padding:8px" placeholder="LINE User ID（選填）" value="${esc(pushConfig.line_user_id)}" />
+            <input id="push-webhook" class="input" style="font-size:12px;padding:8px" placeholder="自訂 Webhook URL（Discord / n8n / Make，選填）" value="${esc(pushConfig.webhook_url)}" />
+            <div class="grid-2" style="margin-top:2px">
+              <button id="btn-save-push" class="btn-primary">儲存推播設定</button>
+              <button id="btn-test-push" class="btn-ghost" style="font-weight:700">📨 發送測試推播</button>
+            </div>
+          </div>
         </div>
 
         <div class="card">
@@ -1883,8 +2027,77 @@
         window.location.replace(`/app?reload=${Date.now()}`);
       };
     }
-    main.querySelectorAll("[data-del-alert]").forEach((b) => { b.onclick = async () => { await apiFetch(`/alerts/${b.dataset.delAlert}`, { method: "DELETE" }); showToast("已刪除通知"); renderSettings(); }; });
-    main.querySelectorAll("[data-del-broker]").forEach((b) => { b.onclick = async () => { await apiFetch(`/tracked-brokers/${b.dataset.delBroker}`, { method: "DELETE" }); showToast("已移除分點"); renderSettings(); }; });
+    main.querySelectorAll("[data-del-alert]").forEach((b) => { b.onclick = async () => { await apiFetch(`/alerts/${b.dataset.delAlert}`, { method: "DELETE" }); showToast("已刪除通知"); renderSettings(mySeq); }; });
+    main.querySelectorAll("[data-del-broker]").forEach((b) => { b.onclick = async () => { await apiFetch(`/tracked-brokers/${b.dataset.delBroker}`, { method: "DELETE" }); showToast("已移除分點"); renderSettings(mySeq); }; });
+
+    const collectPushInputs = () => ({
+      ...pushConfig,
+      telegram_bot_token: ($("#push-tg-token")?.value || "").trim(),
+      telegram_chat_id: ($("#push-tg-chat")?.value || "").trim(),
+      line_channel_access_token: ($("#push-line-token")?.value || "").trim(),
+      line_user_id: ($("#push-line-uid")?.value || "").trim(),
+      webhook_url: ($("#push-webhook")?.value || "").trim()
+    });
+    const btnWebPush = $("#btn-web-push");
+    if (btnWebPush) {
+      btnWebPush.onclick = async () => {
+        if (!("Notification" in window)) {
+          showToast("此瀏覽器不支援 Web Notification（iPhone 請先加入主畫面開啟）");
+          return;
+        }
+        const perm = await Notification.requestPermission();
+        pushConfig.web_push_enabled = perm === "granted";
+        saveJSON("chip_push_cfg_v1", pushConfig);
+        if (perm === "granted") {
+          try { new Notification("《籌碼追追追》通知已開啟", { body: "盤中觸及您設定的到價門檻時將立即提醒！", icon: "/app/icons/icon-192.png" }); } catch {}
+          showToast("已開啟系統通知！");
+        } else {
+          showToast("通知權限未允許，可至手機設定調整");
+        }
+        renderSettings(mySeq);
+      };
+    }
+    const btnSavePush = $("#btn-save-push");
+    if (btnSavePush) {
+      btnSavePush.onclick = () => {
+        pushConfig = collectPushInputs();
+        saveJSON("chip_push_cfg_v1", pushConfig);
+        showToast("已儲存推播通道設定！");
+      };
+    }
+    const btnTestPush = $("#btn-test-push");
+    if (btnTestPush) {
+      btnTestPush.onclick = async () => {
+        pushConfig = collectPushInputs();
+        saveJSON("chip_push_cfg_v1", pushConfig);
+        try {
+          const res = await apiFetch("/alerts/test-push", { method: "POST", body: JSON.stringify(pushConfig) });
+          if (!res.configured_channels?.length) {
+            showToast("請先填寫 Telegram / LINE / Webhook 其中一組設定");
+          } else {
+            const okList = res.configured_channels.filter((k) => res.delivery[k]?.ok);
+            showToast(okList.length ? `✅ 測試推播已送出：${okList.join(", ")}` : `推播發送失敗，請檢查 Token/ID`);
+          }
+        } catch (err) {
+          showToast(`測試失敗：${err.message}`);
+        }
+      };
+    }
+    const btnEvalAlerts = $("#btn-eval-alerts");
+    if (btnEvalAlerts) {
+      btnEvalAlerts.onclick = async () => {
+        pushConfig = collectPushInputs();
+        try {
+          const res = await apiFetch("/alerts/evaluate", {
+            method: "POST",
+            body: JSON.stringify({ ...pushConfig, dispatch: true })
+          });
+          showToast(res.triggered_count > 0 ? `🔔 觸發 ${res.triggered_count} 則通知並已推播！` : "目前尚無達標規則");
+        } catch (err) {
+          showToast(`掃描失敗：${err.message}`);
+        }
+      };
+    }
 
     $("#btn-add-alert").onclick = () => {
       openModal("新增到價／大戶通知", `
@@ -2011,6 +2224,7 @@
 
   applyThemeAndVIP();
   refreshMarketPill();
+  apiFetch("/alerts").then((a) => { state.settings.alerts = a; }).catch(() => {});
   pollLiveQuotes();
   document.addEventListener("visibilitychange", () => { if (!document.hidden) pollLiveQuotes(); });
   switchTab("ranking");

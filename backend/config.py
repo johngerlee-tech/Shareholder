@@ -38,6 +38,13 @@ class Settings(BaseSettings):
     finmind_token: str = ""
     fugle_api_key: str = ""
 
+    # 外部即時推播通道（選填：Telegram Bot / LINE Messaging API / 自訂 Webhook，免上架即可收手機通知）
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+    line_channel_access_token: str = ""
+    line_user_id: str = ""
+    push_webhook_url: str = ""
+
     @property
     def resolved_database_url(self) -> str:
         """優先支援 CHIP_DATABASE_URL 或 Render 注入之 DATABASE_URL，並自動轉換為 psycopg v3 格式"""

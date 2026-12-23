@@ -681,3 +681,95 @@ def test_tpex_inst_margin_tdcc_bulk_and_complete_date_filter(client: TestClient)
     assert "tabRenderSeq" in app_js
 
 
+def test_route1_official_scrapers_and_route2_push_swipe_charts(client: TestClient):
+    from database import SessionLocal
+    from models.entities import MarketOverview, Stock
+    from scrapers.route1_official_scraper import (
+        sync_official_fundamentals,
+        sync_taifex_futures_chips,
+        sync_tpex_emerging_prices,
+    )
+    from services.chip_engine import build_stock_summary
+
+    db = SessionLocal()
+    try:
+        # 1. 期交所台指期外資未平倉 + 散戶小台多空比解析
+        tfx = sync_taifex_futures_chips(
+            db,
+            inst_override=[
+                {"Date": "20261223", "ContractCode": "臺股期貨", "Item": "外資及陸資", "OpenInterest(Net)": "-42500", "TradingVolume(Net)": "1200"},
+                {"Date": "20261223", "ContractCode": "小型臺指期貨", "Item": "自營商", "OpenInterest(Net)": "-5000"},
+                {"Date": "20261223", "ContractCode": "小型臺指期貨", "Item": "投信", "OpenInterest(Net)": "-100"},
+                {"Date": "20261223", "ContractCode": "小型臺指期貨", "Item": "外資及陸資", "OpenInterest(Net)": "1100"},
+            ],
+            daily_override=[
+                {"Date": "20261223", "Contract": "MTX", "ContractMonth(Week)": "202701", "TradingSession": "一般", "OpenInterest": "20000"},
+                {"Date": "20261223", "Contract": "MTX", "ContractMonth(Week)": "202701/202702", "TradingSession": "一般", "OpenInterest": "9999"},
+            ],
+        )
+        assert tfx["tx_foreign_oi_net"] == -42500
+        assert tfx["mtx_retail_net"] == 4000
+        assert tfx["mtx_retail_ratio_pct"] == 20.0
+        ov = db.query(MarketOverview).order_by(MarketOverview.trade_date.desc()).first()
+        assert ov is not None and ov.tx_foreign_oi_net == -42500 and ov.mtx_retail_ratio_pct == 20.0
+
+        # 2. 櫃買中心興櫃行情同步
+        emg = sync_tpex_emerging_prices(
+            db,
+            payload_override=[
+                {
+                    "Date": "1151223",
+                    "SecuritiesCompanyCode": "7899",
+                    "CompanyName": "測試興櫃",
+                    "PreviousAveragePrice": "50.0",
+                    "Highest": "55.0",
+                    "Lowest": "49.5",
+                    "Average": "52.0",
+                    "LatestPrice": "54.0",
+                    "TransactionVolume": "600000",
+                }
+            ],
+        )
+        assert emg == 1
+        st_emg = db.query(Stock).filter_by(stock_id="7899").first()
+        assert st_emg is not None and st_emg.market == "EMERGING"
+
+        # 3. 全市場官方基本面同步（月營收 / 三率 / ROE / ROA / EPS / PE / 董監持股）
+        f_res = sync_official_fundamentals(
+            db,
+            twse_rev_override=[{"公司代號": "2330", "產業別": "半導體業", "營業收入-當月營收": "300000000", "營業收入-去年同月增減(%)": "35.2"}],
+            tpex_rev_override=[],
+            twse_inc_override=[{"年度": "115", "季別": "3", "公司代號": "2330", "營業收入": "2000000000", "營業毛利（毛損）淨額": "1200000000", "營業利益（損失）": "1000000000", "本期淨利（淨損）": "900000000", "基本每股盈餘（元）": "34.7"}],
+            tpex_inc_override=[],
+            twse_bs_override=[{"公司代號": "2330", "資產總計": "6000000000", "權益總計": "4000000000", "股本": "259320000"}],
+            tpex_bs_override=[],
+            twse_eps_override=[],
+            tpex_eps_override=[],
+            twse_pe_override=[{"Code": "2330", "PEratio": "22.5"}],
+            tpex_pe_override=[],
+            twse_ins_override=[{"公司代號": "2330", "目前持股": "1680000000", "選任時持股 ": "1650000000"}],
+            tpex_ins_override=[],
+        )
+        assert f_res["updated"] >= 1
+        s2330 = db.query(Stock).filter_by(stock_id="2330").first()
+        summ = build_stock_summary(db, s2330)
+        assert summ.fundamental is not None
+        assert summ.fundamental.gross_margin_pct == 60.0
+        assert summ.fundamental.roe_pct == 30.0
+        assert summ.fundamental.roa_pct == 20.0
+        assert summ.fundamental.pe_ratio == 22.5
+        assert summ.fundamental.insider_holding_pct > 6.0
+    finally:
+        db.close()
+
+    # 4. 路線 2 測試推播端點 + 前端自選左滑、Telegram/WebPush、270分分時軸與 K 線縮放平移
+    tp = client.post("/api/v1/alerts/test-push", json={"title": "測試", "body": "OK"})
+    assert tp.status_code == 200 and "configured_channels" in tp.json()
+
+    app_js = client.get("/app/app.js").text
+    charts_js = client.get("/app/charts.js").text
+    assert "swipe-row" in app_js and "push-tg-token" in app_js and "alerts/test-push" in app_js
+    assert "timeToTradingRatio" in charts_js and "kl-pan-left" in charts_js and "chart-zoom-bar" in charts_js
+
+
+
