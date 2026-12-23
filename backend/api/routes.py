@@ -406,7 +406,7 @@ def get_rankings(
     market: str = Query("ALL", pattern="^(ALL|TWSE|TPEx|EMERGING)$"),
     dimension: str = Query(
         "tdcc_major",
-        pattern="^(tdcc_major|institutional|foreign_net|trust_net|foreign_streak|trust_streak|foreign_ratio|trust_ratio|foreign_holding|margin_change|short_change|day_trade|volume_surge|disposition|attention|momentum|alert_special)$",
+        pattern="^(tdcc_major|institutional|foreign_net|trust_net|gov_bank_net|major_broker_net|foreign_streak|trust_streak|foreign_ratio|trust_ratio|foreign_holding|margin_change|short_change|day_trade|volume_surge|disposition|attention|momentum|alert_special)$",
     ),
     period_days: int = Query(5, ge=1, le=60),
     sort_order: str = Query("desc", pattern="^(asc|desc)$"),

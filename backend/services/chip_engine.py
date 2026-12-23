@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from models.entities import (
     BrokerBranchTrade,
+    DailyGovBank,
     DailyInstitutional,
     DailyPrice,
     Fundamental,
@@ -30,6 +31,7 @@ from models.schemas import (
     TDCCLevelDTO,
     WeeklyChipHistoryPointDTO,
 )
+from scrapers.gov_major_scraper import fetch_dj_ranking, sync_gov_bank_day
 from scrapers.tdcc_scraper import TDCC_LEVEL_LABELS, TDCC_LEVEL_MIN_LOTS
 from services.cache import cache_service
 
@@ -423,14 +425,13 @@ def _batch_institutional_recent(
     stock_ids: list[str],
     period_days: int,
     require_margin: bool = False,
-) -> tuple[dict[str, list[DailyInstitutional]], date | None]:
+) -> tuple[dict[str, list[DailyInstitutional]], date | None, int, bool]:
     """
     批次取得最近 N 個「完整全市場交易日」的三大法人與融資融券紀錄。
-    關鍵修正：過濾掉因個股按需回補（如單日僅 2 檔 FinMind 紀錄）造成的不完整日期，
-    杜絕「1日排行只剩 1-2 筆」的嚴重異常！
+    回傳：(stock_id -> rows, 最新完整交易日, 實際完整交易日數, 是否為正式全市場庫)。
     """
     if not stock_ids:
-        return {}, None
+        return {}, None, 0, False
 
     q = db.query(
         DailyInstitutional.trade_date,
@@ -446,16 +447,17 @@ def _batch_institutional_recent(
     date_counts = (
         q.group_by(DailyInstitutional.trade_date)
         .order_by(DailyInstitutional.trade_date.desc())
-        .limit(max(25, period_days * 2))
+        .limit(max(30, period_days * 2))
         .all()
     )
     if not date_counts:
-        return {}, None
+        return {}, None, 0, False
 
     # 正式庫有完整盤後資料（單日 >= 50 檔）時，排除僅有零星 1~20 檔的不完整日期；
     # 小型測試庫（總檔數 < 50）則保留全部有效日期。
     max_cnt = max(c for _, c in date_counts)
-    min_complete = 50 if max_cnt >= 50 else 1
+    is_full_market_db = max_cnt >= 50
+    min_complete = 50 if is_full_market_db else 1
     complete_dates = [d for d, c in date_counts if c >= min_complete][: max(1, period_days)]
     if not complete_dates:
         complete_dates = [d for d, _ in date_counts[: max(1, period_days)]]
@@ -472,7 +474,175 @@ def _batch_institutional_recent(
     grouped: dict[str, list[DailyInstitutional]] = defaultdict(list)
     for r in rows:
         grouped[r.stock_id].append(r)
-    return grouped, complete_dates[0]
+    return grouped, complete_dates[0], len(complete_dates), is_full_market_db
+
+
+def _batch_gov_bank_recent(
+    db: Session,
+    period_days: int,
+) -> tuple[dict[str, dict], date | None, int]:
+    """批次取得最近 N 個完整交易日的八大官股買賣超累計金額（萬元）與估算張數"""
+    date_counts = (
+        db.query(DailyGovBank.trade_date, func.count(DailyGovBank.stock_id).label("cnt"))
+        .group_by(DailyGovBank.trade_date)
+        .order_by(DailyGovBank.trade_date.desc())
+        .limit(max(30, period_days * 2))
+        .all()
+    )
+    if not date_counts:
+        return {}, None, 0
+
+    max_cnt = max(c for _, c in date_counts)
+    min_complete = 20 if max_cnt >= 20 else 1
+    complete_dates = [d for d, c in date_counts if c >= min_complete][: max(1, period_days)]
+    if not complete_dates:
+        complete_dates = [d for d, _ in date_counts[: max(1, period_days)]]
+
+    rows = (
+        db.query(DailyGovBank)
+        .filter(DailyGovBank.trade_date.in_(complete_dates))
+        .all()
+    )
+    agg: dict[str, dict] = {}
+    for r in rows:
+        entry = agg.setdefault(
+            r.stock_id,
+            {"stock_name": r.stock_name, "net_amount_10k": 0.0, "net_lots": 0, "days_hit": 0},
+        )
+        if r.stock_name:
+            entry["stock_name"] = r.stock_name
+        entry["net_amount_10k"] = round(entry["net_amount_10k"] + float(r.net_amount_10k), 2)
+        entry["net_lots"] += int(r.net_lots)
+        entry["days_hit"] += 1
+    return agg, complete_dates[0], len(complete_dates)
+
+
+def _format_gov_amount_10k(amt_10k: float) -> str:
+    """將萬元格式化為易讀億元／萬元字串（例：+59.89億、-8,420萬）"""
+    if abs(amt_10k) >= 10000.0:
+        return f"{amt_10k / 10000.0:+.2f}億"
+    return f"{amt_10k:+,.0f}萬"
+
+
+def _build_sparklines_map(db: Session, stock_ids: list[str]) -> dict[str, list[float]]:
+    spark_by_sid: dict[str, list[float]] = defaultdict(list)
+    if not stock_ids:
+        return spark_by_sid
+    recent_sp_dates = [
+        r[0]
+        for r in db.query(DailyPrice.trade_date)
+        .distinct()
+        .order_by(DailyPrice.trade_date.desc())
+        .limit(12)
+        .all()
+    ]
+    if recent_sp_dates:
+        sp_rows = (
+            db.query(DailyPrice.stock_id, DailyPrice.trade_date, DailyPrice.close)
+            .filter(DailyPrice.stock_id.in_(stock_ids), DailyPrice.trade_date.in_(recent_sp_dates))
+            .order_by(DailyPrice.trade_date.asc())
+            .all()
+        )
+        for sid, _td, close_v in sp_rows:
+            spark_by_sid[sid].append(round(float(close_v), 2))
+    return spark_by_sid
+
+
+def _build_dj_live_ranking(
+    db: Session,
+    kind: str,
+    dimension: str,
+    market: str,
+    period_days: int,
+    sort_order: str,
+    exclude_low_volume: bool,
+    min_volume_lots: int,
+    limit: int,
+) -> RankingResponseDTO | None:
+    """使用精誠 JustData 券商報表（主力買賣超，或冷啟動時外資／投信即時備援）組裝排行"""
+    ref_date, dj_rows = fetch_dj_ranking(
+        kind=kind,
+        market=market,
+        period_days=period_days,
+        sort_order=sort_order,
+    )
+    if not dj_rows:
+        return None
+
+    sids = [r["stock_id"] for r in dj_rows]
+    stock_map = {s.stock_id: s for s in db.query(Stock).filter(Stock.stock_id.in_(sids)).all()}
+    price_map = _batch_latest_prices(db, sids)
+
+    filtered: list[dict] = []
+    for row in dj_rows:
+        sid = row["stock_id"]
+        lp = price_map.get(sid)
+        if exclude_low_volume and lp is not None:
+            if lp.volume < min_volume_lots and lp.turnover < 5000.0:
+                continue
+        filtered.append(row)
+
+    sliced = filtered[:limit]
+    spark_by_sid = _build_sparklines_map(db, [r["stock_id"] for r in sliced])
+
+    lbl_prefix = "主力" if kind == "major" else ("外資" if kind == "foreign" else "投信")
+    items: list[RankingItemDTO] = []
+    for idx, row in enumerate(sliced):
+        sid = row["stock_id"]
+        st = stock_map.get(sid)
+        lp = price_map.get(sid)
+        price_v = lp.close if lp and lp.close > 0 else row["price"]
+        chg_v = lp.change if lp and lp.close > 0 else row["change"]
+        pct_v = lp.change_pct if lp and lp.close > 0 else row["change_pct"]
+        vol_v = lp.volume if lp else (row["buy_lots"] + row["sell_lots"])
+        net_v = int(row["net_lots"])
+        if kind == "major" and (row["buy_lots"] or row["sell_lots"]):
+            sec_lbl = "買/賣張"
+            sec_val = float(row["buy_lots"])
+            sec_disp = f"買{row['buy_lots']:,d} 賣{row['sell_lots']:,d}"
+        else:
+            sec_lbl = "成交量"
+            sec_val = float(vol_v)
+            sec_disp = f"量 {vol_v:,d}張"
+
+        items.append(
+            RankingItemDTO(
+                rank=idx + 1,
+                stock_id=sid,
+                name=st.name if st else row["name"],
+                market=st.market if st else row.get("market", "TWSE"),
+                price=price_v,
+                prev_close=round(price_v - chg_v, 2),
+                change=chg_v,
+                change_pct=pct_v,
+                volume=vol_v,
+                is_attention=st.is_attention if st else False,
+                is_disposition=st.is_disposition if st else False,
+                primary_label=f"{lbl_prefix}{period_days}日",
+                primary_value=float(net_v),
+                primary_display=f"{net_v:+,d}張",
+                secondary_label=sec_lbl,
+                secondary_value=sec_val,
+                secondary_display=sec_disp,
+                target_tab="chips",
+                sparkline=spark_by_sid.get(sid, []),
+            )
+        )
+
+    date_label = (
+        f"分點主力日更基準日：{ref_date.isoformat()}"
+        if (kind == "major" and ref_date)
+        else (f"盤後日更基準日：{ref_date.isoformat()}" if ref_date else "尚無資料")
+    )
+    return RankingResponseDTO(
+        market=market,
+        dimension=dimension,
+        period_days=period_days,
+        data_date=ref_date,
+        date_label=date_label,
+        total_count=len(filtered),
+        items=items,
+    )
 
 
 def _batch_latest_day_trade(db: Session, stock_ids: list[str]) -> tuple[dict[str, DailyPrice], date | None]:
@@ -525,6 +695,23 @@ def compute_rankings(
     if cached:
         return RankingResponseDTO(**cached)
 
+    # 主力買賣超排行（1/3/5/10/20日分點主力真實統計）
+    if dimension == "major_broker_net":
+        dj_dto = _build_dj_live_ranking(
+            db=db,
+            kind="major",
+            dimension=dimension,
+            market=market,
+            period_days=period_days,
+            sort_order=sort_order,
+            exclude_low_volume=exclude_low_volume,
+            min_volume_lots=min_volume_lots,
+            limit=limit,
+        )
+        if dj_dto is not None:
+            cache_service.set_json(cache_key, dj_dto.model_dump(mode="json"), ttl_seconds=180)
+            return dj_dto
+
     latest_trade, latest_tdcc = get_latest_dates(db)
     query = db.query(Stock)
     if market != "ALL":
@@ -533,11 +720,11 @@ def compute_rankings(
     stock_ids = [s.stock_id for s in stocks]
 
     latest_prices = _batch_latest_prices(db, stock_ids)
-    # 先篩掉無行情或低量標的，大幅縮小後續批次運算規模
+    # 先篩掉無行情或低量標的（保留高價高成交額 >= 5,000 萬之指標股，避免誤殺信驊／力旺等高價股）
     eligible_stocks = [
         s for s in stocks
         if (p := latest_prices.get(s.stock_id)) is not None
-        and (not exclude_low_volume or p.volume >= min_volume_lots)
+        and (not exclude_low_volume or p.volume >= min_volume_lots or p.turnover >= 5000.0)
     ]
     eligible_ids = [s.stock_id for s in eligible_stocks]
 
@@ -555,13 +742,48 @@ def compute_rankings(
     fetch_days = 20 if dimension in ("foreign_streak", "trust_streak") else (1 if dimension in ("margin_change", "short_change") else period_days)
     inst_map: dict[str, list[DailyInstitutional]] = {}
     effective_inst_date: date | None = None
+    inst_complete_days = 0
+    inst_is_full_db = False
     if dimension in inst_dims:
-        inst_map, effective_inst_date = _batch_institutional_recent(
+        inst_map, effective_inst_date, inst_complete_days, inst_is_full_db = _batch_institutional_recent(
             db,
             eligible_ids,
             period_days=fetch_days,
             require_margin=dimension in ("margin_change", "short_change"),
         )
+        # 冷啟動期間若資料庫尚未補滿 period_days 個完整官方交易日，即時以精誠 JustData 對應天期真實排行無縫接手，絕不回傳截斷假數字！
+        if (
+            dimension in ("foreign_net", "trust_net")
+            and inst_is_full_db
+            and inst_complete_days < period_days
+            and market != "EMERGING"
+        ):
+            dj_kind = "foreign" if dimension == "foreign_net" else "trust"
+            dj_fallback = _build_dj_live_ranking(
+                db=db,
+                kind=dj_kind,
+                dimension=dimension,
+                market=market,
+                period_days=period_days,
+                sort_order=sort_order,
+                exclude_low_volume=exclude_low_volume,
+                min_volume_lots=min_volume_lots,
+                limit=limit,
+            )
+            if dj_fallback is not None:
+                cache_service.set_json(cache_key, dj_fallback.model_dump(mode="json"), ttl_seconds=90)
+                return dj_fallback
+
+    gov_map: dict[str, dict] = {}
+    effective_gov_date: date | None = None
+    if dimension == "gov_bank_net":
+        gov_map, effective_gov_date, _gov_days = _batch_gov_bank_recent(db, period_days=period_days)
+        if not gov_map and db.bind is not None and db.bind.dialect.name == "postgresql":
+            try:
+                sync_gov_bank_day(db)
+                gov_map, effective_gov_date, _gov_days = _batch_gov_bank_recent(db, period_days=period_days)
+            except Exception:
+                pass
 
     day_trade_map: dict[str, DailyPrice] = {}
     effective_dt_date: date | None = None
@@ -632,6 +854,28 @@ def compute_rankings(
                     "secondary_label": "千張持股",
                     "secondary_value": secondary_val,
                     "secondary_display": f"{secondary_val:.2f}%",
+                    "target_tab": "chips",
+                }
+            )
+        elif dimension == "gov_bank_net":
+            g = gov_map.get(s.stock_id)
+            if not g or abs(g["net_amount_10k"]) < 0.01:
+                continue
+            amt_10k = float(g["net_amount_10k"])
+            est_lots = int(g["net_lots"])
+            if est_lots == 0 and latest_price.close > 0:
+                est_lots = int(round((amt_10k * 10.0) / latest_price.close))
+            candidates.append(
+                {
+                    "stock": s,
+                    "price": latest_price,
+                    "sort_key": amt_10k,
+                    "primary_label": f"官股{period_days}日",
+                    "primary_value": amt_10k,
+                    "primary_display": _format_gov_amount_10k(amt_10k),
+                    "secondary_label": "估算張數",
+                    "secondary_value": float(est_lots),
+                    "secondary_display": f"約{est_lots:+,d}張",
                     "target_tab": "chips",
                 }
             )
@@ -855,26 +1099,7 @@ def compute_rankings(
     sliced = candidates[:limit]
 
     # 批次補上近 12 日收盤價作為初始縮圖基準（前端載入後會再非同步換上當日 5 分即時走勢縮圖）
-    sliced_ids = [c["stock"].stock_id for c in sliced]
-    spark_by_sid: dict[str, list[float]] = defaultdict(list)
-    if sliced_ids:
-        recent_sp_dates = [
-            r[0]
-            for r in db.query(DailyPrice.trade_date)
-            .distinct()
-            .order_by(DailyPrice.trade_date.desc())
-            .limit(12)
-            .all()
-        ]
-        if recent_sp_dates:
-            sp_rows = (
-                db.query(DailyPrice.stock_id, DailyPrice.trade_date, DailyPrice.close)
-                .filter(DailyPrice.stock_id.in_(sliced_ids), DailyPrice.trade_date.in_(recent_sp_dates))
-                .order_by(DailyPrice.trade_date.asc())
-                .all()
-            )
-            for sid, _td, close_v in sp_rows:
-                spark_by_sid[sid].append(round(float(close_v), 2))
+    spark_by_sid = _build_sparklines_map(db, [c["stock"].stock_id for c in sliced])
 
     items = [
         RankingItemDTO(
@@ -904,6 +1129,8 @@ def compute_rankings(
     is_weekly = dimension == "tdcc_major"
     if is_weekly:
         ref_date = latest_tdcc
+    elif dimension == "gov_bank_net" and effective_gov_date:
+        ref_date = effective_gov_date
     elif dimension in inst_dims and effective_inst_date:
         ref_date = effective_inst_date
     elif dimension == "day_trade" and effective_dt_date:
@@ -912,7 +1139,8 @@ def compute_rankings(
         ref_date = latest_trade
     date_label = (
         f"集保週更基準日：{ref_date.isoformat()}" if (is_weekly and ref_date)
-        else (f"盤後日更基準日：{ref_date.isoformat()}" if ref_date else "尚無資料")
+        else (f"八大官股日更基準日：{ref_date.isoformat()}" if (dimension == "gov_bank_net" and ref_date)
+        else (f"盤後日更基準日：{ref_date.isoformat()}" if ref_date else "尚無資料"))
     )
 
     dto = RankingResponseDTO(

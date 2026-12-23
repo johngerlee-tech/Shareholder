@@ -968,6 +968,141 @@ def test_tdcc_major_ranking_sparklines_and_exclude_etf(client: TestClient):
     assert "col-spark" in app_js and "loadLiveSparklines" in app_js and "千張增加%" in app_js
 
 
+def test_institutional_precision_gov_bank_and_major_broker_rankings(client: TestClient, monkeypatch):
+    from datetime import date
+    from database import SessionLocal
+    from models.entities import DailyInstitutional
+    from scrapers.gov_major_scraper import (
+        parse_dj_ranking_html,
+        parse_histock_broker8_html,
+        sync_gov_bank_day,
+    )
+    from scrapers.twse_tpex_scraper import (
+        _shares_to_lots,
+        sync_tpex_institutional_by_date,
+        sync_twse_institutional,
+    )
+    from services.cache import cache_service
+
+    # 1. 驗證四捨五入張數精度與 TWSE T86 外資合計（含外資自營商）
+    assert _shares_to_lots(28484706) == 28485
+    assert _shares_to_lots(-3410843) == -3411
+    assert _shares_to_lots(-3410200) == -3410
+
+    db = SessionLocal()
+    try:
+        twse_mock = {
+            "date": "20261223",
+            "stat": "OK",
+            "data": [
+                [
+                    "2330", "台積電",
+                    "12,000,000", "15,400,000", "-3,410,400",
+                    "500,000", "0", "500,000",
+                    "383,272", "450,000", "-66,728",
+                    "437,845", "0", "0", "0", "0", "0", "0",
+                    "-2,539,283",
+                ]
+            ],
+        }
+        assert sync_twse_institutional(db, trade_date=date(2026, 12, 23), payload_override=twse_mock) == 1
+        rec_2330 = db.query(DailyInstitutional).filter_by(stock_id="2330", trade_date=date(2026, 12, 23)).first()
+        assert rec_2330 is not None
+        assert rec_2330.foreign_net == -2910  # (-3,410,400 + 500,000) / 1000 = -2910.4 -> -2910
+        assert rec_2330.trust_net == -67
+
+        # 2. 驗證櫃買中心 24 欄歷史法人解析（sync_tpex_institutional_by_date）
+        tpex_mock = {
+            "tables": [
+                {
+                    "date": "115/12/23",
+                    "data": [
+                        [
+                            "8069", "元太",
+                            "2,000,000", "1,000,000", "1,000,000",
+                            "0", "0", "0",
+                            "2,000,000", "1,000,000", "1,234,600",
+                            "500,000", "100,000", "400,700",
+                            "0", "0", "0", "0", "0", "0",
+                            "0", "0", "-50,400", "1,584,900",
+                        ]
+                    ],
+                }
+            ]
+        }
+        assert sync_tpex_institutional_by_date(db, trade_date=date(2026, 12, 23), payload_override=tpex_mock) == 1
+        rec_8069 = db.query(DailyInstitutional).filter_by(stock_id="8069", trade_date=date(2026, 12, 23)).first()
+        assert rec_8069 is not None
+        assert rec_8069.foreign_net == 1235
+        assert rec_8069.trust_net == 401
+        assert rec_8069.dealer_net == -50
+        assert rec_8069.total_inst_net == 1585
+
+        # 3. 驗證八大官股 HTML 解析、2 日累計排行（gov_bank_net）與金額／估算張數
+        sample_gov_d1 = """
+        <ul class="stock-list">
+          <li onclick='goUrl("2330");' title="2026-12-23 八大公股行庫合計買超 Top.1 : 台積電 (2330) 合計：598,904萬元"><span class="w20">1</span><span class="w100">台積電</span><span class="w70">598,904</span></li>
+          <li onclick='goUrl("2317");' title="2026-12-23 八大公股行庫合計賣超 Top.1 : 鴻海 (2317) 合計：-50,277萬元"><span class="w20">1</span><span class="w100">鴻海</span><span class="w70">-50,277</span></li>
+        </ul>
+        """
+        sample_gov_d2 = """
+        <ul class="stock-list">
+          <li onclick='goUrl("2330");' title="2026-12-22 八大公股行庫合計買超 Top.1 : 台積電 (2330) 合計：230,187萬元"><span class="w20">1</span><span class="w100">台積電</span><span class="w70">230,187</span></li>
+        </ul>
+        """
+        d_parsed, parsed_items = parse_histock_broker8_html(sample_gov_d1)
+        assert d_parsed == date(2026, 12, 23) and len(parsed_items) == 2
+        assert sync_gov_bank_day(db, trade_date=date(2026, 12, 23), html_override=sample_gov_d1) == (date(2026, 12, 23), 2)
+        assert sync_gov_bank_day(db, trade_date=date(2026, 12, 22), html_override=sample_gov_d2) == (date(2026, 12, 22), 1)
+    finally:
+        db.close()
+
+    cache_service.clear()
+    g1 = client.get("/api/v1/rankings?market=ALL&dimension=gov_bank_net&period_days=1&sort_order=desc")
+    g5 = client.get("/api/v1/rankings?market=ALL&dimension=gov_bank_net&period_days=5&sort_order=desc")
+    g_sell = client.get("/api/v1/rankings?market=ALL&dimension=gov_bank_net&period_days=1&sort_order=asc")
+    assert g1.status_code == 200 and g5.status_code == 200 and g_sell.status_code == 200
+    assert g1.json()["items"][0]["stock_id"] == "2330"
+    assert g1.json()["items"][0]["primary_value"] == 598904.0
+    assert "億" in g1.json()["items"][0]["primary_display"]
+    assert g5.json()["items"][0]["primary_value"] == 829091.0  # 598,904 + 230,187
+    assert g_sell.json()["items"][0]["stock_id"] == "2317"
+
+    # 4. 驗證精誠 JustData 主力買賣超 HTML 解析與 major_broker_net API 排行
+    dj_html = """
+    <div>日期：12/23</div>
+    <table>
+      <tr><td>1</td><td><a href="javascript:Link2Stk('2330')">2330 台積電</a></td><td>1,085.0</td><td>+15.0</td><td>+1.40%</td><td>25,178</td><td>11,875</td><td>13,303</td></tr>
+      <tr><td>2</td><td><a href="javascript:Link2Stk('2454')">2454 聯發科</a></td><td>1,350.0</td><td>+20.0</td><td>+1.50%</td><td>14,990</td><td>4,972</td><td>10,018</td></tr>
+    </table>
+    """
+    dj_dt, dj_rows = parse_dj_ranking_html(dj_html, default_year=2026)
+    assert dj_dt == date(2026, 12, 23) and len(dj_rows) == 2 and dj_rows[0]["net_lots"] == 13303
+
+    monkeypatch.setattr(
+        "services.chip_engine.fetch_dj_ranking",
+        lambda kind="major", market="ALL", period_days=1, sort_order="desc": (
+            date(2026, 12, 23),
+            [{**r, "market": "TWSE"} for r in dj_rows],
+        ),
+    )
+    cache_service.clear()
+    mj = client.get("/api/v1/rankings?market=ALL&dimension=major_broker_net&period_days=5&sort_order=desc")
+    assert mj.status_code == 200
+    mj_items = mj.json()["items"]
+    assert len(mj_items) == 2
+    assert mj_items[0]["stock_id"] == "2330" and mj_items[0]["primary_value"] == 13303.0
+    assert mj_items[0]["primary_label"] == "主力5日"
+
+    # 5. 確認 PWA 前端已移除「三大法人」排行頁籤，並加入官股買賣超、主力買賣超與 1/3/5/10/20 日
+    app_js = client.get("/app/app.js").text
+    assert '["institutional"' not in app_js
+    assert '["gov_bank_net", "官股買賣超"' in app_js
+    assert '["major_broker_net", "主力買賣超"' in app_js
+    assert "[1, 3, 5, 10, 20]" in app_js
+
+
+
 
 
 

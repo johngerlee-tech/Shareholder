@@ -7,7 +7,16 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import func
 
 from database import SessionLocal
-from models.entities import DailyInstitutional, DailyPrice, Fundamental, MarketOverview, Stock, WeeklyTDCCChip
+from models.entities import (
+    DailyGovBank,
+    DailyInstitutional,
+    DailyPrice,
+    Fundamental,
+    MarketOverview,
+    Stock,
+    WeeklyTDCCChip,
+)
+from scrapers.gov_major_scraper import backfill_gov_bank_20d, sync_gov_bank_day
 from scrapers.phase2_scraper import (
     sync_twse_day_trading,
     sync_twse_foreign_holdings,
@@ -30,7 +39,7 @@ from scrapers.twse_tpex_scraper import (
 )
 from services.cache import cache_service
 from services.chip_engine import compute_rankings
-from services.history_sync import backfill_prev_week_tdcc_top_stocks
+from services.history_sync import backfill_institutional_20d, backfill_prev_week_tdcc_top_stocks
 
 logger = logging.getLogger(__name__)
 TAIPEI_TZ = timezone(timedelta(hours=8))
@@ -46,9 +55,11 @@ def warm_ranking_cache() -> int:
     db = SessionLocal()
     warmed = 0
     try:
-        for dim in ("tdcc_major", "foreign_net", "trust_net", "institutional", "day_trade", "volume_surge", "margin_change"):
-            compute_rankings(db, market="ALL", dimension=dim, period_days=5, limit=50)
-            warmed += 1
+        for dim in ("tdcc_major", "foreign_net", "trust_net", "gov_bank_net", "major_broker_net", "day_trade", "volume_surge", "margin_change"):
+            periods = (1, 5, 20) if dim in ("foreign_net", "trust_net", "gov_bank_net") else (5,)
+            for p in periods:
+                compute_rankings(db, market="ALL", dimension=dim, period_days=p, limit=50)
+                warmed += 1
         logger.info("Warmed %d ranking cache snapshots", warmed)
     except Exception:
         logger.exception("Failed warming ranking cache")
@@ -68,6 +79,8 @@ def _safe_run(label: str, fn, *args, **kwargs) -> None:
 def _run_catchup_worker(
     sync_prices: bool = True,
     sync_inst: bool = True,
+    sync_inst_20d: bool = False,
+    sync_gov_bank: bool = False,
     sync_margin: bool = True,
     include_tdcc: bool = False,
     sync_emerging: bool = False,
@@ -79,8 +92,8 @@ def _run_catchup_worker(
         db = SessionLocal()
         try:
             logger.info(
-                "Auto-catchup ETL started (prices=%s, inst=%s, margin=%s, tdcc=%s, emg=%s, taifex=%s, fund=%s)",
-                sync_prices, sync_inst, sync_margin, include_tdcc, sync_emerging, sync_taifex, sync_fundamentals,
+                "Auto-catchup ETL started (prices=%s, inst=%s, inst20d=%s, gov=%s, margin=%s, tdcc=%s, emg=%s, taifex=%s, fund=%s)",
+                sync_prices, sync_inst, sync_inst_20d, sync_gov_bank, sync_margin, include_tdcc, sync_emerging, sync_taifex, sync_fundamentals,
             )
             if sync_prices:
                 _safe_run("twse_prices", sync_twse_daily_prices, db)
@@ -93,6 +106,10 @@ def _run_catchup_worker(
                 _safe_run("day_trade", sync_twse_day_trading, db)
                 _safe_run("qfiis", sync_twse_foreign_holdings, db)
                 _safe_run("warnings", sync_warnings_and_dispositions, db)
+            if sync_inst_20d:
+                _safe_run("inst_20d_backfill", backfill_institutional_20d, db, 20)
+            if sync_inst or sync_gov_bank:
+                _safe_run("gov_bank_20d", backfill_gov_bank_20d, db, 20)
             if sync_inst or sync_taifex:
                 _safe_run("taifex_futures", sync_taifex_futures_chips, db)
             if sync_margin:
@@ -139,6 +156,8 @@ def maybe_trigger_daily_catchup(include_tdcc: bool = False, force: bool = False)
 
         need_prices = force
         need_inst = force
+        need_inst_20d = force
+        need_gov_bank = force
         need_margin = force
         need_tdcc = include_tdcc or force
         need_emerging = force
@@ -157,6 +176,8 @@ def maybe_trigger_daily_catchup(include_tdcc: bool = False, force: bool = False)
                 if latest_price_d is None:
                     need_prices = True
                     need_inst = True
+                    need_inst_20d = True
+                    need_gov_bank = True
                     need_margin = True
                     need_emerging = True
                     need_taifex = True
@@ -173,6 +194,29 @@ def maybe_trigger_daily_catchup(include_tdcc: bool = False, force: bool = False)
                         .filter(DailyInstitutional.trade_date == latest_price_d)
                         .count()
                     )
+                    # 檢查是否已具備近 20 個完整全市場法人交易日（單日 >= 700 檔，涵蓋上市+上櫃）
+                    complete_inst_days = (
+                        db.query(DailyInstitutional.trade_date)
+                        .group_by(DailyInstitutional.trade_date)
+                        .having(func.count(DailyInstitutional.stock_id) >= 700)
+                        .count()
+                    )
+                    if complete_inst_days < 20:
+                        need_inst_20d = True
+
+                    # 檢查八大官股是否已具備近 20 個完整交易日且涵蓋最新交易日
+                    gov_complete_days = (
+                        db.query(DailyGovBank.trade_date)
+                        .group_by(DailyGovBank.trade_date)
+                        .having(func.count(DailyGovBank.stock_id) >= 30)
+                        .count()
+                    )
+                    latest_gov_d = db.query(func.max(DailyGovBank.trade_date)).scalar()
+                    if gov_complete_days < 20 or (
+                        latest_gov_d is None
+                        or ((not is_today_price or hm >= 1615) and latest_gov_d < latest_price_d)
+                    ):
+                        need_gov_bank = True
                     dt_cnt = (
                         db.query(DailyPrice)
                         .filter(DailyPrice.trade_date == latest_price_d, DailyPrice.day_trade_ratio > 0)
@@ -210,7 +254,7 @@ def maybe_trigger_daily_catchup(include_tdcc: bool = False, force: bool = False)
             finally:
                 db.close()
 
-        if not (need_prices or need_inst or need_margin or need_tdcc or need_emerging or need_taifex or need_fundamentals):
+        if not (need_prices or need_inst or need_inst_20d or need_gov_bank or need_margin or need_tdcc or need_emerging or need_taifex or need_fundamentals):
             return False
 
         _CATCHUP_RUNNING = True
@@ -221,6 +265,8 @@ def maybe_trigger_daily_catchup(include_tdcc: bool = False, force: bool = False)
         kwargs={
             "sync_prices": need_prices,
             "sync_inst": need_inst,
+            "sync_inst_20d": need_inst_20d,
+            "sync_gov_bank": need_gov_bank,
             "sync_margin": need_margin,
             "include_tdcc": need_tdcc,
             "sync_emerging": need_emerging,

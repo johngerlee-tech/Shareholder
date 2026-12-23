@@ -27,7 +27,7 @@
 
   const RANKING_CATEGORIES = [
     { id: "chips", label: "集保/持股", dims: ["tdcc_major", "foreign_ratio", "trust_ratio", "foreign_holding"] },
-    { id: "inst", label: "法人籌碼", dims: ["foreign_net", "trust_net", "institutional", "foreign_streak", "trust_streak"] },
+    { id: "inst", label: "法人/主力", dims: ["foreign_net", "trust_net", "gov_bank_net", "major_broker_net", "foreign_streak", "trust_streak"] },
     { id: "margin", label: "資券/當沖", dims: ["margin_change", "short_change", "day_trade"] },
     { id: "alert", label: "量價/警示", dims: ["volume_surge", "disposition", "attention"] }
   ];
@@ -36,7 +36,8 @@
     ["tdcc_major", "大股東持股", "週更", false],
     ["foreign_net", "外資買賣超", "日更", true],
     ["trust_net", "投信買賣超", "日更", true],
-    ["institutional", "三大法人", "日更", true],
+    ["gov_bank_net", "官股買賣超", "日更", true],
+    ["major_broker_net", "主力買賣超", "日更", true],
     ["foreign_ratio", "外本比", "日更", true],
     ["trust_ratio", "投本比", "日更", true],
     ["foreign_streak", "外資連續", "日更", false],
@@ -62,8 +63,8 @@
     try { localStorage.setItem(k, JSON.stringify(v)); } catch { }
   };
 
-  // SWR 秒開本地快取引擎（升版 v2 清除舊版空排行快取，切分頁 0.05 秒秒顯上次數據）
-  const SWR_KEY = "chip_swr_cache_v2";
+  // SWR 秒開本地快取引擎（升版 v3 清除舊版 5/20 日法人快取，切分頁 0.05 秒秒顯上次數據）
+  const SWR_KEY = "chip_swr_cache_v3";
   const swrMem = loadJSON(SWR_KEY, {});
   function swrRead(path) {
     const entry = swrMem[path];
@@ -86,7 +87,7 @@
   let lastMarketOpen = false;
   let tabRenderSeq = 0; // 全域分頁切換序號，徹底杜絕慢回應覆蓋新分頁
 
-  const PWA_VERSION = "v14";
+  const PWA_VERSION = "v15";
   const AUTH_TOKEN_KEY = "chip_auth_token_v1";
   const AUTH_USER_KEY = "chip_auth_user_v1";
   const DEFAULT_PERMS = {
@@ -1269,7 +1270,7 @@
             <div class="seg-bar" style="flex:1">
               ${RANKING_CATEGORIES.map((c) => `<button class="seg-btn ${r.category === c.id ? "active" : ""}" data-rank-cat="${c.id}">${c.label}</button>`).join("")}
             </div>
-            <button id="btn-all-dims" class="icon-btn" style="width:30px;height:30px;flex-shrink:0" title="展開全部 15 項排行">☰</button>
+            <button id="btn-all-dims" class="icon-btn" style="width:30px;height:30px;flex-shrink:0" title="展開全部 ${RANKING_DIMS.length} 項排行">☰</button>
           </div>
           <div class="dim-grid" style="margin-bottom:8px">
             ${catDims.map(([val, lbl, tag]) => `<button class="dim-chip ${r.dimension === val ? "active" : ""}" data-dim="${val}">${lbl}<span style="font-size:9px;opacity:.72">${tag}</span></button>`).join("")}
@@ -1287,7 +1288,13 @@
             </div>
           </div>
           <div class="rank-header" style="padding-left:0;padding-right:0">
-            <div class="col-left">名次 / 個股</div><div class="col-mid">股價 / 漲跌(%)</div><div class="col-spark">即時走勢</div><div class="col-right">${r.dimension === "tdcc_major" ? "千張增加%" : "籌碼指標"}</div>
+            <div class="col-left">名次 / 個股</div><div class="col-mid">股價 / 漲跌(%)</div><div class="col-spark">即時走勢</div><div class="col-right">${
+              r.dimension === "tdcc_major" ? "千張增加%" :
+              r.dimension === "gov_bank_net" ? "官股買賣超" :
+              r.dimension === "major_broker_net" ? "主力買賣超" :
+              r.dimension === "foreign_net" ? "外資買賣超" :
+              r.dimension === "trust_net" ? "投信買賣超" : "籌碼指標"
+            }</div>
           </div>
         </div>
 
@@ -1315,7 +1322,7 @@
       });
       main.querySelectorAll("[data-rank-days]").forEach((b) => { b.onclick = () => { r.periodDays = Number(b.dataset.rankDays); renderRanking(mySeq); }; });
       $("#btn-all-dims").onclick = () => {
-        openModal("挖寶區・全部 15 項分類排行", `
+        openModal(`挖寶區・全部 ${RANKING_DIMS.length} 項分類排行`, `
           <div class="grid-3">
             ${RANKING_DIMS.map(([val, lbl, tag]) => `
               <button class="btn-ghost" style="padding:10px 4px;font-size:12px;font-weight:700;${r.dimension === val ? "border-color:var(--gold);color:var(--gold)" : ""}" data-pick-dim="${val}">

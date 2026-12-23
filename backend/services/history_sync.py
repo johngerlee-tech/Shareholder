@@ -16,7 +16,14 @@ from models.entities import (
     StockNews,
     WeeklyTDCCChip,
 )
-from scrapers.twse_tpex_scraper import HTTP_HEADERS, _parse_tw_date, _to_float, _to_int
+from scrapers.twse_tpex_scraper import (
+    HTTP_HEADERS,
+    _parse_tw_date,
+    _to_float,
+    _to_int,
+    sync_tpex_institutional_by_date,
+    sync_twse_institutional,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -671,3 +678,99 @@ def backfill_prev_week_tdcc_top_stocks(db: Session, limit: int = 160) -> int:
         db.commit()
     logger.info("Backfilled previous-week TDCC for %d top stocks (+%d rows)", len(target_sids), len(to_insert))
     return len(to_insert)
+
+
+def backfill_institutional_20d(db: Session, target_days: int = 20, force_resync_recent: bool = False) -> dict[str, int]:
+    """
+    補齊近 target_days（預設 20）個「完整官方全市場交易日」的三大法人買賣超：
+    - 上市：證交所官方 RWD T86（date=YYYYMMDD，含外資自營商與四捨五入精度校正）
+    - 上櫃：櫃買中心官方 dailyTrade JSON（date=YYYY/MM/DD，24 欄完整外資/投信/自營商）
+    徹底解決 1日／3日／5日／10日／20日 外資與投信排行因資料庫天數不足導致數值相同或失真的問題！
+    """
+    from sqlalchemy import func
+
+    # 統計每個日期已有的 TWSE 與 TPEx 法人筆數
+    twse_counts = dict(
+        db.query(DailyInstitutional.trade_date, func.count(DailyInstitutional.stock_id))
+        .join(Stock, DailyInstitutional.stock_id == Stock.stock_id)
+        .filter(Stock.market == "TWSE")
+        .group_by(DailyInstitutional.trade_date)
+        .all()
+    )
+    tpex_counts = dict(
+        db.query(DailyInstitutional.trade_date, func.count(DailyInstitutional.stock_id))
+        .join(Stock, DailyInstitutional.stock_id == Stock.stock_id)
+        .filter(Stock.market == "TPEx")
+        .group_by(DailyInstitutional.trade_date)
+        .all()
+    )
+    complete_dates = {
+        d for d, cnt in twse_counts.items() if cnt >= 500 and tpex_counts.get(d, 0) >= 200
+    }
+    if not force_resync_recent and len(complete_dates) >= target_days:
+        return {"skipped": 1, "days_synced": 0, "total_complete_days": len(complete_dates)}
+
+    latest_p = db.query(func.max(DailyPrice.trade_date)).scalar()
+    anchor = latest_p or datetime.now(TAIPEI_TZ).date()
+    # 往前掃描最多 42 個日曆日的工作日，湊足 target_days 個完整官方交易日
+    checked_trading_days = 0
+    days_synced = 0
+    twse_rows_total = 0
+    tpex_rows_total = 0
+
+    for offset in range(0, 42):
+        if checked_trading_days >= target_days:
+            break
+        d = anchor - timedelta(days=offset)
+        if d.weekday() >= 5:
+            continue
+
+        has_twse = (not force_resync_recent) and twse_counts.get(d, 0) >= 500
+        has_tpex = (not force_resync_recent) and tpex_counts.get(d, 0) >= 200
+        if has_twse and has_tpex:
+            checked_trading_days += 1
+            continue
+
+        day_twse = twse_counts.get(d, 0)
+        day_tpex = tpex_counts.get(d, 0)
+        synced_any = False
+
+        if not has_twse:
+            try:
+                cnt = sync_twse_institutional(db, trade_date=d)
+                if cnt > 0:
+                    day_twse = cnt
+                    twse_rows_total += cnt
+                    synced_any = True
+            except Exception as exc:
+                logger.debug("TWSE T86 backfill %s failed: %s", d, exc)
+
+        # 若該日 TWSE 有開盤（>= 200 筆），才去抓同日 TPEx（避免休市日多打一次）
+        if not has_tpex and day_twse >= 200:
+            try:
+                cnt = sync_tpex_institutional_by_date(db, trade_date=d)
+                if cnt > 0:
+                    day_tpex = cnt
+                    tpex_rows_total += cnt
+                    synced_any = True
+            except Exception as exc:
+                logger.debug("TPEx inst backfill %s failed: %s", d, exc)
+
+        if day_twse >= 500 and day_tpex >= 200:
+            complete_dates.add(d)
+            checked_trading_days += 1
+        if synced_any:
+            days_synced += 1
+            time.sleep(0.18)
+
+    logger.info(
+        "Backfilled 20d official institutional data: +%d days (TWSE +%d, TPEx +%d), total=%d complete days",
+        days_synced, twse_rows_total, tpex_rows_total, len(complete_dates),
+    )
+    return {
+        "skipped": 0,
+        "days_synced": days_synced,
+        "twse_rows": twse_rows_total,
+        "tpex_rows": tpex_rows_total,
+        "total_complete_days": len(complete_dates),
+    }
