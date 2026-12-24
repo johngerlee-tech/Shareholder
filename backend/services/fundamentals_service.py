@@ -1024,11 +1024,16 @@ def fetch_dividend_series(
         entry["cash_dividend"] = round(entry["cash_dividend"] + cash, 2)
         entry["stock_dividend"] = round(entry["stock_dividend"] + stock_div, 2)
 
-        # 優先以「除息前一日收盤價」計算；若歷史年份早於 5 年日線範圍且具備 Yahoo 官方除息殖利率則直接採用
+        # 優先採用 TWSE TWT49U／TPEx 官方「除權息前收盤價」，其次以歷史日線計算；若早於 5 年日線範圍且具備 Yahoo 除息殖利率則採用之
+        official_pre = _parse_num(r.get("_official_pre_ex_close"))
         pre_ex_exact = (
-            _pre_ex_close_price(sorted_dates, daily_closes, ex_date, 0.0)
-            if (ex_date and sorted_dates and ex_date[:10] > sorted_dates[0])
-            else 0.0
+            official_pre
+            if (official_pre is not None and official_pre > 0)
+            else (
+                _pre_ex_close_price(sorted_dates, daily_closes, ex_date, 0.0)
+                if (ex_date and sorted_dates and ex_date[:10] > sorted_dates[0])
+                else 0.0
+            )
         )
         yahoo_ytm = r.get("_yahoo_ytm_pct")
         if cash > 0:

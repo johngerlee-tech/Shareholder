@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import logging
+import re
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 # pyrefly: ignore[missing-import]
@@ -8,7 +10,14 @@ import httpx
 # pyrefly: ignore[missing-import]
 from sqlalchemy.orm import Session
 
-from models.entities import DailyPrice, Fundamental, MarketOverview, Stock
+from models.entities import (
+    DailyPrice,
+    Fundamental,
+    MarketOverview,
+    Stock,
+    StockFundamentalHistory,
+    SystemConfig,
+)
 from scrapers.twse_tpex_scraper import HTTP_HEADERS, _parse_tw_date, _to_float, _to_int
 
 logger = logging.getLogger(__name__)
@@ -40,6 +49,12 @@ TWSE_BWIBBU_URL = "https://openapi.twse.com.tw/v1/exchangeReport/BWIBBU_ALL"
 TPEX_PE_URL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_peratio_analysis"
 TWSE_INSIDER_URL = "https://openapi.twse.com.tw/v1/opendata/t187ap11_L"
 TPEX_INSIDER_URL = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap11_O"
+
+# 證交所 & 櫃買中心官方除權息結果與預告表（100% 官方免費可商用）
+TWSE_TWT49U_URL = "https://www.twse.com.tw/rwd/zh/exRight/TWT49U?startDate={start}&endDate={end}&response=json"
+TWSE_TWT48U_URL = "https://openapi.twse.com.tw/v1/exchangeReport/TWT48U_ALL"
+TPEX_EXDAILY_URL = "https://www.tpex.org.tw/www/zh-tw/bulletin/exDailyQ?startDate={start}&endDate={end}&response=json"
+TPEX_EXRIGHT_PREPOST_URL = "https://www.tpex.org.tw/openapi/v1/tpex_exright_prepost"
 
 
 def _fetch_json_safe(client: httpx.Client, url: str) -> list[dict]:
@@ -593,6 +608,25 @@ def sync_official_fundamentals(
     if insider_cnt > 0:
         _mark_insider_dedup_synced(db)
 
+    if updated > 0:
+        now_tw_str = datetime.now(TAIPEI_TZ).isoformat(timespec="seconds")
+        ts_val = json.dumps(
+            {
+                "synced_at": now_tw_str,
+                "updated": updated,
+                "revenue": rev_cnt,
+                "financials": fin_cnt,
+                "insider": insider_cnt,
+            },
+            ensure_ascii=False,
+        )
+        cfg = db.query(SystemConfig).filter_by(key="official_fundamentals_last_sync").first()
+        if cfg:
+            cfg.value_json = ts_val
+            cfg.updated_by = "system"
+        else:
+            db.add(SystemConfig(key="official_fundamentals_last_sync", value_json=ts_val, updated_by="system"))
+
     db.commit()
     logger.info(
         "Synced official fundamentals: total=%d (rev=%d, fin=%d, insider=%d)",
@@ -604,3 +638,337 @@ def sync_official_fundamentals(
         "financials": fin_cnt,
         "insider": insider_cnt,
     }
+
+
+# ==================== 全市場官方除權息（TWSE TWT49U/TWT48U ＋ TPEx exDailyQ/prepost） ====================
+
+
+def _parse_roc_date_to_iso(raw: object) -> str:
+    """相容 '115年07月28日'、'115/07/20'、'1150728'、'2026-07-28' -> 'YYYY-MM-DD'"""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    m_cn = re.match(r"^(\d{2,3})年(\d{1,2})月(\d{1,2})日?$", s)
+    if m_cn:
+        return f"{int(m_cn.group(1)) + 1911:04d}-{int(m_cn.group(2)):02d}-{int(m_cn.group(3)):02d}"
+    d = _parse_tw_date(s)
+    return d.isoformat() if d else ""
+
+
+def parse_twse_twt49u_rows(data_rows: list[list]) -> dict[str, list[dict]]:
+    """
+    解析證交所 TWSE TWT49U（除權除息計算結果表）：
+    fields: [0]資料日期, [1]股票代號, [2]股票名稱, [3]除權息前收盤價, [4]除權息參考價,
+            [5]權值+息值, [6]權/息, ..., [10]減除股利參考價
+    """
+    by_sid: dict[str, list[dict]] = defaultdict(list)
+    for row in data_rows or []:
+        if not isinstance(row, (list, tuple)) or len(row) < 11:
+            continue
+        sid = str(row[1] or "").strip()
+        ex_iso = _parse_roc_date_to_iso(row[0])
+        if not sid or not ex_iso:
+            continue
+        pre_close = _to_float(row[3])
+        ref_price = _to_float(row[4])
+        total_val = _to_float(row[5])
+        kind = str(row[6] or "").strip()
+        ex_cash_ref = _to_float(row[10])
+
+        cash = 0.0
+        stock_div = 0.0
+        if kind == "息":
+            cash = max(0.0, total_val)
+        elif kind == "權":
+            if pre_close > 0 and ref_price > 0 and pre_close > ref_price:
+                stock_div = round(((pre_close / ref_price) - 1.0) * 10.0, 4)
+        else:
+            # 權息併除：以「除權息前收盤價 - 減除股利參考價」精準還原現金股利，再推算股票股利
+            if pre_close > 0 and ex_cash_ref > 0 and pre_close >= ex_cash_ref:
+                cash = round(pre_close - ex_cash_ref, 6)
+                if ref_price > 0 and ex_cash_ref > ref_price:
+                    stock_div = round(((ex_cash_ref / ref_price) - 1.0) * 10.0, 4)
+            else:
+                cash = max(0.0, total_val)
+
+        if cash <= 0 and stock_div <= 0:
+            continue
+        by_sid[sid].append(
+            {
+                "ex_date": ex_iso,
+                "cash": round(cash, 6),
+                "stock": round(stock_div, 6),
+                "pre_ex_close": round(pre_close, 2) if pre_close > 0 else None,
+            }
+        )
+    return dict(by_sid)
+
+
+def parse_twse_twt48u_rows(rows: list[dict]) -> dict[str, list[dict]]:
+    """解析證交所 TWSE TWT48U_ALL（除權息預告表）"""
+    by_sid: dict[str, list[dict]] = defaultdict(list)
+    for row in rows or []:
+        sid = str(row.get("Code") or "").strip()
+        ex_iso = _parse_roc_date_to_iso(row.get("Date"))
+        if not sid or not ex_iso:
+            continue
+        cash = max(0.0, _to_float(row.get("CashDividend")))
+        # StockDividendRatio 為無償配股率（每張配股數/1000 或配股率），若為比例(例 0.1=1元)轉成元/股
+        raw_ratio = max(0.0, _to_float(row.get("StockDividendRatio")))
+        stock_div = round(raw_ratio * 10.0, 6) if 0 < raw_ratio < 5.0 else round(raw_ratio / 100.0, 6) if raw_ratio >= 5.0 else 0.0
+        if cash <= 0 and stock_div <= 0:
+            continue
+        by_sid[sid].append({"ex_date": ex_iso, "cash": round(cash, 6), "stock": stock_div, "pre_ex_close": None})
+    return dict(by_sid)
+
+
+def parse_tpex_exdaily_rows(data_rows: list[list]) -> dict[str, list[dict]]:
+    """
+    解析櫃買中心 TPEx exDailyQ（上櫃除權息計算結果表）：
+    fields: [0]除權息日期, [1]代號, [2]名稱, [3]除權息前收盤價, [4]除權息參考價,
+            ..., [13]現金股利, [14]每仟股無償配股
+    """
+    by_sid: dict[str, list[dict]] = defaultdict(list)
+    for row in data_rows or []:
+        if not isinstance(row, (list, tuple)) or len(row) < 15:
+            continue
+        sid = str(row[1] or "").strip()
+        ex_iso = _parse_roc_date_to_iso(row[0])
+        if not sid or not ex_iso:
+            continue
+        pre_close = _to_float(row[3])
+        cash = max(0.0, _to_float(row[13]))
+        per_1000_stock = max(0.0, _to_float(row[14]))
+        stock_div = round(per_1000_stock / 100.0, 6)  # 每仟股配 100 股 = 股票股利 1.00 元
+        if cash <= 0 and stock_div <= 0:
+            continue
+        by_sid[sid].append(
+            {
+                "ex_date": ex_iso,
+                "cash": round(cash, 6),
+                "stock": stock_div,
+                "pre_ex_close": round(pre_close, 2) if pre_close > 0 else None,
+            }
+        )
+    return dict(by_sid)
+
+
+def parse_tpex_exright_prepost_rows(rows: list[dict]) -> dict[str, list[dict]]:
+    """解析櫃買中心 TPEx tpex_exright_prepost（上櫃除權息預告表）"""
+    by_sid: dict[str, list[dict]] = defaultdict(list)
+    for row in rows or []:
+        sid = str(row.get("SecuritiesCompanyCode") or "").strip()
+        ex_iso = _parse_roc_date_to_iso(row.get("ExRrightsExDividendDate"))
+        if not sid or not ex_iso:
+            continue
+        cash = max(0.0, _to_float(row.get("CashDividend")))
+        raw_ratio = max(0.0, _to_float(row.get("StockDividendRatio")))
+        stock_div = round(raw_ratio / 100.0, 6) if raw_ratio >= 5.0 else round(raw_ratio * 10.0, 6) if raw_ratio > 0 else 0.0
+        if cash <= 0 and stock_div <= 0:
+            continue
+        by_sid[sid].append({"ex_date": ex_iso, "cash": round(cash, 6), "stock": stock_div, "pre_ex_close": None})
+    return dict(by_sid)
+
+
+def _official_events_to_dividend_rows(events: list[dict]) -> list[dict]:
+    """
+    將官方除權息事件列表轉為與 StockFundamentalHistory(kind='dividends') 相容的標準列：
+    - 年配息／半年配息（單一年度除息 < 3 次）：歸戶至「所屬盈餘年度 = 除息年 - 1」
+    - 季配息（單一年度除息 >= 3 次，如台積電）：1~6 月屬前年度 Q3/Q4，7~12 月屬當年度 Q1/Q2
+    """
+    dedup: dict[str, dict] = {}
+    for ev in events:
+        ex_d = str(ev.get("ex_date") or "")[:10]
+        if len(ex_d) != 10:
+            continue
+        prev = dedup.get(ex_d)
+        if not prev or (ev.get("pre_ex_close") and not prev.get("pre_ex_close")):
+            dedup[ex_d] = ev
+
+    counts_by_cal_y: dict[int, int] = defaultdict(int)
+    for ex_d in dedup:
+        counts_by_cal_y[int(ex_d[:4])] += 1
+
+    out: list[dict] = []
+    for ex_d in sorted(dedup.keys()):
+        ev = dedup[ex_d]
+        cal_y = int(ex_d[:4])
+        cal_m = int(ex_d[5:7])
+        is_quarterly = counts_by_cal_y[cal_y] >= 3
+        earn_y = cal_y if (is_quarterly and cal_m >= 7) else (cal_y - 1)
+        roc_y = earn_y - 1911
+        period_lbl = f"{roc_y}年" if not is_quarterly else f"{roc_y}年({cal_m:02d}月除息)"
+        out.append(
+            {
+                "date": ex_d,
+                "year": period_lbl,
+                "CashEarningsDistribution": round(float(ev.get("cash") or 0.0), 6),
+                "CashStatutorySurplus": 0.0,
+                "StockEarningsDistribution": round(float(ev.get("stock") or 0.0), 6),
+                "StockStatutorySurplus": 0.0,
+                "CashExDividendTradingDate": ex_d,
+                "CashDividendPaymentDate": "",
+                "_official_pre_ex_close": ev.get("pre_ex_close"),
+            }
+        )
+    return out
+
+
+def sync_official_dividends(
+    db: Session,
+    years: list[int] | None = None,
+    twse_twt49u_override: list[list] | None = None,
+    twse_twt48u_override: list[dict] | None = None,
+    tpex_exdaily_override: list[list] | None = None,
+    tpex_prepost_override: list[dict] | None = None,
+) -> dict[str, int]:
+    """
+    全市場官方除權息同步（TWSE TWT49U/TWT48U ＋ TPEx exDailyQ/tpex_exright_prepost），
+    並以非破壞性合併方式落地寫入 StockFundamentalHistory(kind='dividends')，
+    100% 採用政府／交易所官方免費資料源、逐日自動累積歷史。
+    """
+    now_tw = datetime.now(TAIPEI_TZ)
+    target_years = years if years else [now_tw.year]
+
+    raw_events: dict[str, list[dict]] = defaultdict(list)
+
+    def _merge_events(src_map: dict[str, list[dict]]) -> None:
+        for sid, evs in src_map.items():
+            raw_events[sid].extend(evs)
+
+    if any(x is not None for x in (twse_twt49u_override, twse_twt48u_override, tpex_exdaily_override, tpex_prepost_override)):
+        if twse_twt49u_override:
+            _merge_events(parse_twse_twt49u_rows(twse_twt49u_override))
+        if twse_twt48u_override:
+            _merge_events(parse_twse_twt48u_rows(twse_twt48u_override))
+        if tpex_exdaily_override:
+            _merge_events(parse_tpex_exdaily_rows(tpex_exdaily_override))
+        if tpex_prepost_override:
+            _merge_events(parse_tpex_exright_prepost_rows(tpex_prepost_override))
+    else:
+        with httpx.Client(timeout=20.0, headers=HTTP_HEADERS) as client:
+            for y in target_years:
+                # 1. 上市 TWSE TWT49U
+                try:
+                    u1 = TWSE_TWT49U_URL.format(start=f"{y}0101", end=f"{y}1231")
+                    r1 = client.get(u1)
+                    if r1.status_code == 200:
+                        j1 = r1.json()
+                        if j1.get("stat") == "OK":
+                            _merge_events(parse_twse_twt49u_rows(j1.get("data") or []))
+                except Exception as exc:
+                    logger.warning("TWSE TWT49U fetch failed for %d: %s", y, exc)
+
+                # 2. 上櫃 TPEx exDailyQ
+                try:
+                    u2 = TPEX_EXDAILY_URL.format(start=f"{y}/01/01", end=f"{y}/12/31")
+                    r2 = client.get(u2)
+                    if r2.status_code == 200:
+                        j2 = r2.json()
+                        tbls = j2.get("tables") or []
+                        if tbls and isinstance(tbls[0], dict):
+                            _merge_events(parse_tpex_exdaily_rows(tbls[0].get("data") or []))
+                except Exception as exc:
+                    logger.warning("TPEx exDailyQ fetch failed for %d: %s", y, exc)
+
+            # 3. 上市／上櫃除權息預告表（即將除權息標的）
+            _merge_events(parse_twse_twt48u_rows(_fetch_json_safe(client, TWSE_TWT48U_URL)))
+            _merge_events(parse_tpex_exright_prepost_rows(_fetch_json_safe(client, TPEX_EXRIGHT_PREPOST_URL)))
+
+    if not raw_events:
+        return {"stocks_updated": 0, "events_merged": 0}
+
+    valid_sids = {s[0] for s in db.query(Stock.stock_id).all()}
+    existing_map: dict[str, StockFundamentalHistory] = {
+        h.stock_id: h
+        for h in db.query(StockFundamentalHistory).filter_by(kind="dividends").all()
+    }
+
+    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    stocks_updated = 0
+    events_merged = 0
+    to_insert: list[StockFundamentalHistory] = []
+
+    for sid, evs in raw_events.items():
+        if valid_sids and sid not in valid_sids:
+            continue
+        new_rows = _official_events_to_dividend_rows(evs)
+        if not new_rows:
+            continue
+
+        existing = existing_map.get(sid)
+        merged_by_ex: dict[str, dict] = {}
+        if existing and existing.payload_json:
+            try:
+                old_rows = json.loads(existing.payload_json)
+                if isinstance(old_rows, list):
+                    for r in old_rows:
+                        key = str(r.get("CashExDividendTradingDate") or r.get("date") or "")[:10]
+                        if key:
+                            merged_by_ex[key] = r
+            except Exception:
+                pass
+
+        for nr in new_rows:
+            ex_k = nr["CashExDividendTradingDate"]
+            if ex_k in merged_by_ex:
+                # 保留既有較完整之所屬期間／發放日，同時補上官方除息前收盤價與正確股利
+                prev = dict(merged_by_ex[ex_k])
+                if nr.get("_official_pre_ex_close") is not None:
+                    prev["_official_pre_ex_close"] = nr["_official_pre_ex_close"]
+                if not prev.get("CashEarningsDistribution") and nr["CashEarningsDistribution"] > 0:
+                    prev["CashEarningsDistribution"] = nr["CashEarningsDistribution"]
+                if not prev.get("StockEarningsDistribution") and nr["StockEarningsDistribution"] > 0:
+                    prev["StockEarningsDistribution"] = nr["StockEarningsDistribution"]
+                merged_by_ex[ex_k] = prev
+            else:
+                merged_by_ex[ex_k] = nr
+            events_merged += 1
+
+        final_rows = [merged_by_ex[k] for k in sorted(merged_by_ex.keys())]
+        payload_str = json.dumps(final_rows, ensure_ascii=False, separators=(",", ":"))
+        if existing:
+            existing.payload_json = payload_str
+            if existing.source not in ("finmind", "yahoo_tw"):
+                existing.source = "official_exright"
+            existing.updated_at = now_naive
+        else:
+            obj = StockFundamentalHistory(
+                stock_id=sid,
+                kind="dividends",
+                source="official_exright",
+                payload_json=payload_str,
+                updated_at=now_naive,
+            )
+            to_insert.append(obj)
+            existing_map[sid] = obj
+        stocks_updated += 1
+
+    if to_insert:
+        for i in range(0, len(to_insert), 500):
+            db.bulk_save_objects(to_insert[i : i + 500])
+
+    if stocks_updated > 0:
+        meta = json.dumps(
+            {
+                "synced_date": now_tw.date().isoformat(),
+                "synced_at": now_tw.isoformat(timespec="seconds"),
+                "years": sorted(target_years),
+                "stocks_updated": stocks_updated,
+                "events_merged": events_merged,
+            },
+            ensure_ascii=False,
+        )
+        cfg = db.query(SystemConfig).filter_by(key="official_dividends_last_sync").first()
+        if cfg:
+            cfg.value_json = meta
+            cfg.updated_by = "system"
+        else:
+            db.add(SystemConfig(key="official_dividends_last_sync", value_json=meta, updated_by="system"))
+
+    db.commit()
+    logger.info(
+        "Synced official dividends (years=%s): stocks=%d, events=%d",
+        target_years, stocks_updated, events_merged,
+    )
+    return {"stocks_updated": stocks_updated, "events_merged": events_merged}

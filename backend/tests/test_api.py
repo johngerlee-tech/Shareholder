@@ -1655,6 +1655,96 @@ def test_fundamentals_backup_persistence_and_admin_finmind_diagnostics(client: T
     assert "tab-diag" in client.get("/admin").text and "btn-run-diag" in client.get("/admin").text
 
 
+def test_official_dividends_persistence_and_fundamentals_schedule(client: TestClient):
+    """
+    驗證 100% 官方自動累積歷史機制：
+    1. should_sync_official_fundamentals（未同步 / 滿 7 天 / 每月 11 日營收 / 每月 16 日董監）
+    2. should_sync_official_dividends（首次 5 年回補 / 每日 15:35 後同步當年）
+    3. TWSE TWT49U / TWT48U + TPEx exDailyQ / prepost 官方除權息解析、非破壞性合併寫入 StockFundamentalHistory 與精準殖利率計算
+    """
+    from datetime import date, datetime
+    from database import SessionLocal
+    from models.entities import Stock, StockFundamentalHistory, SystemConfig
+    from scrapers.route1_official_scraper import (
+        parse_tpex_exdaily_rows,
+        parse_twse_twt49u_rows,
+        sync_official_dividends,
+    )
+    from services.auto_sync import (
+        TAIPEI_TZ,
+        should_sync_official_dividends,
+        should_sync_official_fundamentals,
+    )
+    from services.cache import cache_service
+    from services.fundamentals_service import fetch_dividend_series
+
+    # 1. 官方基本面排程判斷：滿 7 天 + 每月 11 日 + 每月 16 日
+    assert should_sync_official_fundamentals(None, datetime(2026, 12, 5, 10, 0, tzinfo=TAIPEI_TZ)) is True
+    assert should_sync_official_fundamentals(datetime(2026, 12, 5, 10, 0, tzinfo=TAIPEI_TZ), datetime(2026, 12, 9, 10, 0, tzinfo=TAIPEI_TZ)) is False
+    assert should_sync_official_fundamentals(datetime(2026, 12, 1, 10, 0, tzinfo=TAIPEI_TZ), datetime(2026, 12, 8, 10, 0, tzinfo=TAIPEI_TZ)) is True
+    assert should_sync_official_fundamentals(datetime(2026, 12, 10, 22, 0, tzinfo=TAIPEI_TZ), datetime(2026, 12, 11, 9, 0, tzinfo=TAIPEI_TZ)) is True
+    assert should_sync_official_fundamentals(datetime(2026, 12, 11, 12, 0, tzinfo=TAIPEI_TZ), datetime(2026, 12, 14, 9, 0, tzinfo=TAIPEI_TZ)) is False
+    assert should_sync_official_fundamentals(datetime(2026, 12, 14, 22, 0, tzinfo=TAIPEI_TZ), datetime(2026, 12, 16, 9, 0, tzinfo=TAIPEI_TZ)) is True
+    assert should_sync_official_fundamentals(datetime(2026, 12, 16, 10, 0, tzinfo=TAIPEI_TZ), datetime(2026, 12, 20, 9, 0, tzinfo=TAIPEI_TZ)) is False
+
+    # 2. 官方除權息排程判斷：首次 5 年回補 + 平日 15:35 後每日同步
+    assert should_sync_official_dividends(None, datetime(2026, 12, 24, 16, 0, tzinfo=TAIPEI_TZ)) == (True, True)
+    assert should_sync_official_dividends(date(2026, 12, 23), datetime(2026, 12, 24, 14, 0, tzinfo=TAIPEI_TZ)) == (False, False)
+    assert should_sync_official_dividends(date(2026, 12, 23), datetime(2026, 12, 24, 16, 0, tzinfo=TAIPEI_TZ)) == (True, False)
+    assert should_sync_official_dividends(date(2026, 12, 24), datetime(2026, 12, 24, 16, 0, tzinfo=TAIPEI_TZ)) == (False, False)
+
+    # 3. 官方 TWSE TWT49U + TPEx exDailyQ 解析與落地寫入驗證
+    twse_sample = [
+        ["114年07月30日", "6416", "瑞祺電通", "87.30", "84.40", "2.900000", "息", "92.80", "76.00", "84.40", "84.40", "6416,20250730"],
+        ["115年07月28日", "6416", "瑞祺電通", "102.00", "99.20", "2.800000", "息", "109.00", "89.30", "99.20", "99.20", "6416,20260728"],
+        ["115年01月06日", "2442", "新美齊", "24.80", "24.12", "0.671598", "權", "27.25", "21.75", "24.80", "24.80", "2442,20260106"],
+    ]
+    tpex_sample = [
+        ["114/07/24", "8069", "元太", "216.00", "211.01", "0.000000", "4.990139", "4.990139", "除息", "232.00", "190.00", "211.00", "211.01", "4.9901393", "0.00000000", "0"],
+        ["115/07/20", "8069", "元太", "181.50", "175.61", "0.000000", "5.888207", "5.888207", "除息", "193.00", "158.50", "175.50", "175.61", "5.88820682", "0.00000000", "0"],
+    ]
+    p_twse = parse_twse_twt49u_rows(twse_sample)
+    assert len(p_twse["6416"]) == 2 and p_twse["6416"][1]["pre_ex_close"] == 102.0
+    assert p_twse["2442"][0]["cash"] == 0.0 and p_twse["2442"][0]["stock"] > 0.25
+
+    p_tpex = parse_tpex_exdaily_rows(tpex_sample)
+    assert len(p_tpex["8069"]) == 2 and p_tpex["8069"][1]["pre_ex_close"] == 181.5
+
+    db = SessionLocal()
+    try:
+        for sid, name, mkt in [("6416", "瑞祺電通", "TWSE"), ("8069", "元太", "TPEx")]:
+            if not db.query(Stock).filter_by(stock_id=sid).first():
+                db.add(Stock(stock_id=sid, name=name, market=mkt, industry="電子業"))
+            db.query(StockFundamentalHistory).filter_by(stock_id=sid, kind="dividends").delete()
+        db.commit()
+
+        res = sync_official_dividends(
+            db,
+            years=[2025, 2026],
+            twse_twt49u_override=twse_sample,
+            twse_twt48u_override=[],
+            tpex_exdaily_override=tpex_sample,
+            tpex_prepost_override=[],
+        )
+        assert res["stocks_updated"] >= 2 and res["events_merged"] >= 4
+        assert db.query(SystemConfig).filter_by(key="official_dividends_last_sync").first() is not None
+
+        # 直接由官方落地表計算歷年殖利率，不需 FinMind／Yahoo 即精準命中 2.75% / 3.32% 與 3.24% / 2.31%
+        cache_service.clear()
+        d6416 = fetch_dividend_series(db, "6416", daily_closes_override={}, annual_eps_override={2024: 4.5, 2025: 4.3})
+        by6416 = {r["year"]: r for r in d6416["table"]}
+        assert d6416["source"] == "official_exright"
+        assert by6416[2025]["cash_yield_pct"] == 2.75 and by6416[2024]["cash_yield_pct"] == 3.32
+
+        d8069 = fetch_dividend_series(db, "8069", daily_closes_override={}, annual_eps_override={2024: 7.75, 2025: 9.13})
+        by8069 = {r["year"]: r for r in d8069["table"]}
+        assert d8069["source"] == "official_exright"
+        assert by8069[2025]["cash_yield_pct"] == 3.24 and by8069[2024]["cash_yield_pct"] == 2.31
+    finally:
+        db.close()
+
+
+
 
 
 

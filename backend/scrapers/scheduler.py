@@ -16,6 +16,7 @@ from scrapers.phase2_scraper import (
     sync_warnings_and_dispositions,
 )
 from scrapers.route1_official_scraper import (
+    sync_official_dividends,
     sync_official_fundamentals,
     sync_taifex_futures_chips,
     sync_tpex_emerging_prices,
@@ -57,6 +58,16 @@ def _job_weekly_fundamentals() -> None:
         sync_official_fundamentals(db)
     except Exception:
         logger.exception("Weekly official fundamentals ETL job failed")
+    finally:
+        db.close()
+
+
+def _job_daily_official_dividends() -> None:
+    db = SessionLocal()
+    try:
+        sync_official_dividends(db)
+    except Exception:
+        logger.exception("Daily official dividends ETL job failed")
     finally:
         db.close()
 
@@ -130,6 +141,13 @@ def create_scheduler() -> BackgroundScheduler:
         _job_weekly_fundamentals,
         CronTrigger(day_of_week="mon-fri", hour=22, minute=0),
         id="daily_official_fundamentals",
+        replace_existing=True,
+    )
+    # 每日 22:05 同步全市場官方除權息結果與預告表（TWSE TWT49U/TWT48U + TPEx exDailyQ/prepost）
+    scheduler.add_job(
+        _job_daily_official_dividends,
+        CronTrigger(day_of_week="mon-fri", hour=22, minute=5),
+        id="daily_official_dividends",
         replace_existing=True,
     )
     return scheduler

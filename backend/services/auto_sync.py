@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 # pyrefly: ignore[missing-import]
 from sqlalchemy import func
 
@@ -29,6 +30,7 @@ from scrapers.phase2_scraper import (
     sync_warnings_and_dispositions,
 )
 from scrapers.route1_official_scraper import (
+    sync_official_dividends,
     sync_official_fundamentals,
     sync_taifex_futures_chips,
     sync_tpex_emerging_prices,
@@ -107,6 +109,55 @@ def _safe_run(name: str, fn, *args, **kwargs):
         return None
 
 
+def _read_config_json(db, key: str) -> dict:
+    row = db.query(SystemConfig).filter_by(key=key).first()
+    if not row or not row.value_json:
+        return {}
+    try:
+        parsed = json.loads(row.value_json)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def should_sync_official_fundamentals(last_synced_at: datetime | None, now_tw: datetime) -> bool:
+    """
+    官方全市場基本面（月營收／財報三率／董監持股）自動排程判斷：
+    1. 尚未有同步紀錄 -> 立即同步
+    2. 距離上次同步已滿 7 天 -> 每週自動更新 1 次
+    3. 每月 11 日起（上月月營收 10 日截止公布後）且上次同步早於本月 11 日 -> 立即更新
+    4. 每月 16 日起（上月董監持股 15 日截止申報後）且上次同步早於本月 16 日 -> 立即更新
+    """
+    if last_synced_at is None:
+        return True
+    if last_synced_at.tzinfo is None:
+        last_synced_at = last_synced_at.replace(tzinfo=TAIPEI_TZ)
+    else:
+        last_synced_at = last_synced_at.astimezone(TAIPEI_TZ)
+    if (now_tw - last_synced_at) >= timedelta(days=7):
+        return True
+    for milestone_day in (11, 16):
+        if now_tw.day >= milestone_day:
+            milestone_dt = datetime(now_tw.year, now_tw.month, milestone_day, 0, 0, tzinfo=TAIPEI_TZ)
+            if last_synced_at < milestone_dt:
+                return True
+    return False
+
+
+def should_sync_official_dividends(last_synced_date: date | None, now_tw: datetime) -> tuple[bool, bool]:
+    """
+    官方全市場除權息公告（TWSE TWT49U/TWT48U ＋ TPEx exDailyQ/prepost）每日自動同步判斷：
+    回傳 (need_sync, need_initial_5y_backfill)
+    - 尚未有同步紀錄 -> 立即執行首次近 5 年完整回補並落地寫入 PostgreSQL
+    - 週一～五 15:35 後若上次同步日期早於今日 -> 每日自動同步當年度與預告表
+    """
+    if last_synced_date is None:
+        return True, True
+    if now_tw.weekday() < 5 and (now_tw.hour * 100 + now_tw.minute) >= 1535 and last_synced_date < now_tw.date():
+        return True, False
+    return False, False
+
+
 def _run_catchup_worker(
     sync_prices: bool = True,
     sync_market_ov: bool = False,
@@ -118,14 +169,16 @@ def _run_catchup_worker(
     sync_emerging: bool = False,
     sync_taifex: bool = False,
     sync_fundamentals: bool = False,
+    sync_dividends: bool = False,
+    sync_dividends_5y: bool = False,
 ) -> None:
     global _CATCHUP_RUNNING
     try:
         db = SessionLocal()
         try:
             logger.info(
-                "Auto-catchup ETL started (prices=%s, mkt_ov=%s, inst=%s, inst20d=%s, gov=%s, margin=%s, tdcc=%s, emg=%s, taifex=%s, fund=%s)",
-                sync_prices, sync_market_ov, sync_inst, sync_inst_20d, sync_gov_bank, sync_margin, include_tdcc, sync_emerging, sync_taifex, sync_fundamentals,
+                "Auto-catchup ETL started (prices=%s, mkt_ov=%s, inst=%s, inst20d=%s, gov=%s, margin=%s, tdcc=%s, emg=%s, taifex=%s, fund=%s, div=%s, div5y=%s)",
+                sync_prices, sync_market_ov, sync_inst, sync_inst_20d, sync_gov_bank, sync_margin, include_tdcc, sync_emerging, sync_taifex, sync_fundamentals, sync_dividends, sync_dividends_5y,
             )
             if sync_prices:
                 _safe_run("twse_prices", sync_twse_daily_prices, db)
@@ -160,6 +213,10 @@ def _run_catchup_worker(
                 _safe_run("tdcc_prev_week", backfill_prev_week_tdcc_top_stocks, db, 160)
             if sync_fundamentals:
                 _safe_run("official_fundamentals", sync_official_fundamentals, db)
+            if sync_dividends:
+                cur_y = datetime.now(TAIPEI_TZ).year
+                div_years = list(range(cur_y - 4, cur_y + 1)) if sync_dividends_5y else [cur_y]
+                _safe_run("official_dividends", sync_official_dividends, db, div_years)
             cache_service.clear()
         finally:
             db.close()
@@ -207,6 +264,8 @@ def maybe_trigger_daily_catchup(include_tdcc: bool = False, force: bool = False)
         need_emerging = force
         need_taifex = force
         need_fundamentals = force
+        need_dividends = force
+        need_dividends_5y = False
 
         if not force:
             db = SessionLocal()
@@ -349,10 +408,30 @@ def maybe_trigger_daily_catchup(include_tdcc: bool = False, force: bool = False)
                     need_fundamentals = True
                 elif db.query(SystemConfig).filter_by(key="insider_dedup_v2").first() is None:
                     need_fundamentals = True
+                else:
+                    fund_meta = _read_config_json(db, "official_fundamentals_last_sync")
+                    last_fund_dt = None
+                    if fund_meta.get("synced_at"):
+                        try:
+                            last_fund_dt = datetime.fromisoformat(str(fund_meta["synced_at"]))
+                        except ValueError:
+                            last_fund_dt = None
+                    if should_sync_official_fundamentals(last_fund_dt, now_tw):
+                        need_fundamentals = True
+
+                # 檢查全市場官方除權息（TWSE TWT49U/TWT48U ＋ TPEx exDailyQ/prepost）是否需要首次 5 年回補或今日同步
+                div_meta = _read_config_json(db, "official_dividends_last_sync")
+                last_div_d = None
+                if div_meta.get("synced_date"):
+                    try:
+                        last_div_d = date.fromisoformat(str(div_meta["synced_date"]))
+                    except ValueError:
+                        last_div_d = None
+                need_dividends, need_dividends_5y = should_sync_official_dividends(last_div_d, now_tw)
             finally:
                 db.close()
 
-        if not (need_prices or need_market_ov or need_inst or need_inst_20d or need_gov_bank or need_margin or need_tdcc or need_emerging or need_taifex or need_fundamentals):
+        if not (need_prices or need_market_ov or need_inst or need_inst_20d or need_gov_bank or need_margin or need_tdcc or need_emerging or need_taifex or need_fundamentals or need_dividends):
             _LAST_CATCHUP_ATTEMPT = now_ts
             return False
 
@@ -372,6 +451,8 @@ def maybe_trigger_daily_catchup(include_tdcc: bool = False, force: bool = False)
             "sync_emerging": need_emerging,
             "sync_taifex": need_taifex,
             "sync_fundamentals": need_fundamentals,
+            "sync_dividends": need_dividends,
+            "sync_dividends_5y": need_dividends_5y,
         },
         daemon=True,
     )
