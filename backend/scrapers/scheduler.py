@@ -18,7 +18,7 @@ from scrapers.route1_official_scraper import (
     sync_taifex_futures_chips,
     sync_tpex_emerging_prices,
 )
-from scrapers.tdcc_scraper import sync_tdcc_weekly_data
+from scrapers.tdcc_scraper import sync_tdcc_major_history_from_norway, sync_tdcc_weekly_data
 from scrapers.twse_tpex_scraper import (
     sync_tpex_daily_prices,
     sync_tpex_institutional,
@@ -84,6 +84,7 @@ def _job_weekly_tdcc() -> None:
     db = SessionLocal()
     try:
         sync_tdcc_weekly_data(db)
+        sync_tdcc_major_history_from_norway(db, weeks=4)
     except Exception:
         logger.exception("Weekly TDCC ETL job failed")
     finally:

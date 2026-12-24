@@ -29,7 +29,7 @@ from scrapers.route1_official_scraper import (
     sync_taifex_futures_chips,
     sync_tpex_emerging_prices,
 )
-from scrapers.tdcc_scraper import sync_tdcc_weekly_data
+from scrapers.tdcc_scraper import sync_tdcc_major_history_from_norway, sync_tdcc_weekly_data
 from scrapers.twse_tpex_scraper import (
     sync_tpex_daily_prices,
     sync_tpex_institutional,
@@ -118,6 +118,7 @@ def _run_catchup_worker(
                 _safe_run("sbl", sync_twse_sbl, db)
             if include_tdcc:
                 _safe_run("tdcc", sync_tdcc_weekly_data, db)
+                _safe_run("tdcc_norway_1000", sync_tdcc_major_history_from_norway, db, 4)
                 _safe_run("tdcc_prev_week", backfill_prev_week_tdcc_top_stocks, db, 160)
             if sync_fundamentals:
                 _safe_run("official_fundamentals", sync_official_fundamentals, db)
@@ -245,10 +246,26 @@ def maybe_trigger_daily_catchup(include_tdcc: bool = False, force: bool = False)
                 if latest_tdcc_d is None or (now_tw.date() - latest_tdcc_d).days >= 7:
                     need_tdcc = True
                 else:
-                    # 若僅有 1 週集保（無法算出千張週增減%），觸發補抓前週集保
-                    tdcc_date_cnt = db.query(WeeklyTDCCChip.data_date).distinct().count()
-                    if tdcc_date_cnt < 2:
+                    # 檢查最近兩週集保是否皆具備全市場 >= 800 檔千張大戶資料（杜絕千張增減排行出現 +0.00%）
+                    tdcc_dates = [
+                        r[0]
+                        for r in db.query(WeeklyTDCCChip.data_date)
+                        .distinct()
+                        .order_by(WeeklyTDCCChip.data_date.desc())
+                        .limit(2)
+                        .all()
+                    ]
+                    if len(tdcc_dates) < 2:
                         need_tdcc = True
+                    else:
+                        prev_week_cnt = (
+                            db.query(WeeklyTDCCChip.stock_id)
+                            .filter(WeeklyTDCCChip.data_date == tdcc_dates[1], WeeklyTDCCChip.level == 15)
+                            .distinct()
+                            .count()
+                        )
+                        if prev_week_cnt < 800:
+                            need_tdcc = True
                 if fund_cnt < 500:
                     need_fundamentals = True
             finally:

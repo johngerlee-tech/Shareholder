@@ -3,7 +3,8 @@ from __future__ import annotations
 import csv
 import io
 import logging
-from datetime import date, datetime
+import re
+from datetime import date, datetime, timedelta, timezone
 import httpx
 from sqlalchemy.orm import Session
 
@@ -174,3 +175,182 @@ def sync_tdcc_weekly_data(db: Session, csv_override: str | None = None) -> int:
     db.commit()
     logger.info("Synced %d TDCC weekly rows (inserted=%d)", count, len(to_insert))
     return count
+
+
+NORWAY_TDCC_1000_URL = (
+    "https://norway.twsthr.info/StockHoldersContinue.aspx"
+    "?Show=2&continue=N&weeks=1&growthrate=0&beforeweek=0&price=5000&valuerank=1-3000&display=0"
+)
+
+
+def parse_norway_tdcc_1000_html(html: str, default_year: int | None = None) -> tuple[list[date], list[dict]]:
+    """
+    解析神秘金字塔（norway.twsthr.info）全市場 >1,000 張大股東多週持股比例與週增減表：
+    單次 GET 即涵蓋 ~1,983 檔上市櫃個股近 12 週精確千張持股比例與週增減 (%)。
+    """
+    today_tw = datetime.now(timezone(timedelta(hours=8))).date()
+    base_year = default_year or today_tw.year
+
+    # 1. 從表頭擷取週報日期欄（例：2026 | 1218 | 1211 | 1204 | 1127 ...）
+    week_dates: list[date] = []
+    rows = re.findall(r"<tr[^>]*>(.*?)</tr>", html, re.S | re.I)
+    for row in rows[:40]:
+        clean = re.sub(r"\s+", " ", re.sub(r"<[^>]+>|&nbsp;", " ", row)).strip()
+        if "編號" in clean and "股票" in clean and "差異" in clean:
+            m_yr = re.search(r"(20\d{2})\s+(\d{4})", clean)
+            cur_year = int(m_yr.group(1)) if m_yr else base_year
+            tail = clean[m_yr.start() + 4 :] if m_yr else clean
+            mmdds = re.findall(r"\b(\d{4})\b", tail)
+            prev_mm = 13
+            for token in mmdds[:12]:
+                mm, dd = int(token[:2]), int(token[2:])
+                if not (1 <= mm <= 12 and 1 <= dd <= 31):
+                    continue
+                if mm > prev_mm:
+                    cur_year -= 1
+                prev_mm = mm
+                try:
+                    week_dates.append(date(cur_year, mm, dd))
+                except ValueError:
+                    continue
+            if week_dates:
+                break
+
+    # 2. 解析每一檔個股之多週 (wow_diff, ratio_pct) 欄位
+    records: list[dict] = []
+    seen_sids: set[str] = set()
+    for row in rows:
+        m_sid = re.search(r"stock=(\d{4,6})", row, re.I)
+        if not m_sid:
+            continue
+        sid = m_sid.group(1).strip()
+        if sid in seen_sids:
+            continue
+        tds = [
+            re.sub(r"\s+", " ", re.sub(r"<[^>]+>|&nbsp;", " ", td)).strip()
+            for td in re.findall(r"<td[^>]*>(.*?)</td>", row, re.S | re.I)
+        ]
+        tds = [x for x in tds if x]
+        if len(tds) < 5:
+            continue
+
+        start_idx = -1
+        for idx in range(3, min(len(tds), 7)):
+            nums = re.findall(r"[+-]?\d+\.\d+", tds[idx])
+            if len(nums) >= 2:
+                start_idx = idx
+                break
+        if start_idx < 0:
+            continue
+
+        weekly_pairs: list[tuple[float, float]] = []
+        for idx in range(start_idx, min(len(tds), start_idx + max(len(week_dates), 6))):
+            nums = re.findall(r"[+-]?\d+\.\d+", tds[idx])
+            if len(nums) >= 2:
+                weekly_pairs.append((float(nums[0]), float(nums[1])))
+            else:
+                break
+
+        if not weekly_pairs:
+            continue
+
+        seen_sids.add(sid)
+        latest_wow, latest_ratio = weekly_pairs[0]
+        records.append(
+            {
+                "stock_id": sid,
+                "latest_wow": round(latest_wow, 2),
+                "latest_ratio": round(latest_ratio, 2),
+                "weekly_pairs": weekly_pairs,
+            }
+        )
+
+    return week_dates, records
+
+
+def sync_tdcc_major_history_from_norway(
+    db: Session,
+    weeks: int = 4,
+    html_override: str | None = None,
+) -> int:
+    """
+    補齊全市場約 1,983 檔個股近 weeks 週（預設 4 週）之 level=15（>1,000 張大股東）持股比例，
+    讓「千張大股東增加(%) 前 50 名排行」全市場精準覆蓋、立即顯示真實週增減（如瑞祺電通 6416 +6.93%），
+    徹底杜絕僅有單週集保導致排行顯示 +0.00% 的問題！
+    """
+    if html_override is not None:
+        html = html_override
+    else:
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            )
+        }
+        with httpx.Client(timeout=30.0, follow_redirects=True, headers=headers) as client:
+            resp = client.get(NORWAY_TDCC_1000_URL)
+            resp.raise_for_status()
+            html = resp.text
+
+    week_dates, records = parse_norway_tdcc_1000_html(html)
+    if not week_dates or not records:
+        return 0
+
+    target_dates = week_dates[: max(2, weeks)]
+    existing_stocks = {s[0] for s in db.query(Stock.stock_id).all()}
+    filter_to_known = len(existing_stocks) >= 100
+
+    existing_rows: dict[tuple[str, date], WeeklyTDCCChip] = {
+        (r.stock_id, r.data_date): r
+        for r in db.query(WeeklyTDCCChip)
+        .filter(WeeklyTDCCChip.level == 15, WeeklyTDCCChip.data_date.in_(target_dates))
+        .all()
+    }
+
+    to_insert: list[WeeklyTDCCChip] = []
+    updated = 0
+    for rec in records:
+        sid = rec["stock_id"]
+        if sid not in existing_stocks:
+            if filter_to_known:
+                continue
+            db.add(Stock(stock_id=sid, name=sid, market="TWSE", industry="待分類"))
+            db.flush()
+            existing_stocks.add(sid)
+
+        pairs = rec["weekly_pairs"]
+        for i, w_date in enumerate(target_dates):
+            if i < len(pairs):
+                ratio_val = round(pairs[i][1], 2)
+            elif i == 1 and len(pairs) == 1:
+                ratio_val = round(max(0.0, pairs[0][1] - pairs[0][0]), 2)
+            else:
+                continue
+
+            key = (sid, w_date)
+            ex_row = existing_rows.get(key)
+            if ex_row is None:
+                obj = WeeklyTDCCChip(
+                    stock_id=sid,
+                    data_date=w_date,
+                    level=15,
+                    holders=0,
+                    shares=0,
+                    ratio_pct=ratio_val,
+                )
+                to_insert.append(obj)
+                existing_rows[key] = obj
+                updated += 1
+            elif ex_row.ratio_pct == 0.0 and ratio_val > 0.0:
+                ex_row.ratio_pct = ratio_val
+                updated += 1
+
+    if to_insert:
+        for i in range(0, len(to_insert), 2000):
+            db.bulk_save_objects(to_insert[i : i + 2000])
+    db.commit()
+    logger.info(
+        "Synced full-market >1000 lots TDCC history from Norway (%d dates, +%d rows across %d stocks)",
+        len(target_dates), updated, len(records),
+    )
+    return updated

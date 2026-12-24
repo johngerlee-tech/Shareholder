@@ -63,8 +63,8 @@
     try { localStorage.setItem(k, JSON.stringify(v)); } catch { }
   };
 
-  // SWR 秒開本地快取引擎（升版 v3 清除舊版 5/20 日法人快取，切分頁 0.05 秒秒顯上次數據）
-  const SWR_KEY = "chip_swr_cache_v3";
+  // SWR 秒開本地快取引擎（升版 v4 清除舊版快取，切分頁 0.05 秒秒顯上次數據）
+  const SWR_KEY = "chip_swr_cache_v4";
   const swrMem = loadJSON(SWR_KEY, {});
   function swrRead(path) {
     const entry = swrMem[path];
@@ -80,14 +80,16 @@
     saveJSON(SWR_KEY, swrMem);
   }
   const stocksMap = {}; // stock_id -> StockSummaryDTO（供自選股即時查找，修正 ReferenceError）
-  const liveQuotes = {}; // stock_id -> latest TWSE MIS quote
-  const liveSparklines = {}; // stock_id -> 當日 5 分即時分時走勢縮圖點位 array
+  const liveQuotes = {}; // stock_id -> latest Cnyes / TWSE MIS realtime quote
+  const liveSparklines = {}; // stock_id -> 當日即時分時走勢縮圖點位 array
+  const liveSparkMeta = {}; // stock_id -> { open, high, low, close, date }（供迷你日 K 棒使用）
   const liveMarket = { taiex: null, tpex: null, updatedTime: "" };
   let liveTickerTimer = null;
+  let lastSparkRefreshAt = 0;
   let lastMarketOpen = false;
   let tabRenderSeq = 0; // 全域分頁切換序號，徹底杜絕慢回應覆蓋新分頁
 
-  const PWA_VERSION = "v15";
+  const PWA_VERSION = "v16";
   const AUTH_TOKEN_KEY = "chip_auth_token_v1";
   const AUTH_USER_KEY = "chip_auth_user_v1";
   const DEFAULT_PERMS = {
@@ -141,6 +143,7 @@
     groups: normalizeGroups(loadJSON("chip_groups_v1", DEFAULT_GROUPS)),
     selectedGroupIdx: 0,
     showFundamentals: false,
+    watchlistSort: { key: null, dir: "desc" },
     thresholds: loadJSON("chip_thresholds_v2", { "2330": { major: 1000, minor: 10 } }),
     kline: { interval: "1d", minutePick: "60m", adjusted: false },
     majorChart: { fixedScale: false },
@@ -362,10 +365,14 @@
   }
 
   /**
-   * 批次即時動態報價更新（官方 TWSE MIS，盤中每 5 秒自動刷新並局部微閃更新 DOM）
+   * 批次即時動態報價更新（鉅亨網即時主引擎＋TWSE MIS 輔助，盤中每 5 秒自動刷新，背景絕不中斷排程）
    */
   async function pollLiveQuotes() {
-    if (document.hidden) return;
+    if (document.hidden) {
+      clearTimeout(liveTickerTimer);
+      liveTickerTimer = setTimeout(pollLiveQuotes, 10000);
+      return;
+    }
     const ids = new Set();
     if (state.activeStockId) ids.add(state.activeStockId);
     const activeGrp = state.groups[Math.min(state.selectedGroupIdx, state.groups.length - 1)];
@@ -378,12 +385,12 @@
     }
     const idParam = Array.from(ids).slice(0, 50).join(",");
     try {
-      const res = await fetch(`${API}/quotes/batch?ids=${encodeURIComponent(idParam)}`);
-      if (!res.ok) return;
+      const res = await fetch(`${API}/quotes/batch?ids=${encodeURIComponent(idParam)}&_t=${Date.now()}`, { cache: "no-store" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const batch = await res.json();
       lastMarketOpen = Boolean(batch.is_market_open);
 
-      // 1. 更新頂部大盤膠囊、首頁大盤卡片與記憶體大盤總覽
+      // 1. 更新頂部大盤膠囊、首頁大盤卡片（含即時成交額億元）與記憶體大盤總覽
       if (batch.taiex && batch.taiex.price > 0) {
         const tx = batch.taiex;
         liveMarket.taiex = tx;
@@ -392,6 +399,7 @@
           state.ranking.overview.taiex_close = tx.price;
           state.ranking.overview.taiex_change = tx.change;
           state.ranking.overview.taiex_change_pct = tx.change_pct;
+          if (tx.volume_billion > 0) state.ranking.overview.taiex_volume_billion = tx.volume_billion;
           if (tx.trade_date) state.ranking.overview.trade_date = tx.trade_date;
         }
         const up = tx.change >= 0;
@@ -410,6 +418,10 @@
           txChg.textContent = `${fmtSigned(tx.change)} (${fmtSigned(tx.change_pct, 2, "%")})`;
           txChg.className = `mono ${colorCls(tx.change)}`;
         }
+        const txVol = $("#live-taiex-vol");
+        if (txVol && tx.volume_billion > 0) {
+          txVol.textContent = `量 ${tx.volume_billion.toFixed(0)}億`;
+        }
         const dtTag = $("#live-market-date");
         if (dtTag) {
           const hm = (tx.updated_time || "").split(" ")[1]?.slice(0, 5) || "";
@@ -425,6 +437,7 @@
           state.ranking.overview.tpex_close = tp.price;
           state.ranking.overview.tpex_change = tp.change;
           state.ranking.overview.tpex_change_pct = tp.change_pct;
+          if (tp.volume_billion > 0) state.ranking.overview.tpex_volume_billion = tp.volume_billion;
         }
         const tpEl = $("#live-tpex-close");
         if (tpEl) {
@@ -438,7 +451,7 @@
         }
       }
 
-      // 2. 局部更新畫面上所有個股價格並觸發紅綠微閃動畫
+      // 2. 局部更新畫面上所有個股價格、漲跌兩行、迷你日K棒與紅綠分界走勢縮圖末點
       const quotes = batch.quotes || {};
       Object.entries(quotes).forEach(([sid, q]) => {
         const prev = liveQuotes[sid];
@@ -460,10 +473,38 @@
             : `${fmtSigned(q.change, dec)} (${fmtSigned(q.change_pct, 2, "%")})`;
           el.className = `mono ${colorCls(q.change)}`;
         });
+        document.querySelectorAll(`[data-live-chg-lines="${sid}"]`).forEach((el) => {
+          const dec = q.price >= 500 ? 1 : 2;
+          const tri = q.change > 0.0001 ? "▲" : (q.change < -0.0001 ? "▼" : "—");
+          const cls = colorCls(q.change);
+          el.innerHTML = `<div class="wl-chg-main mono ${cls}">${tri} ${Math.abs(q.change).toFixed(dec)}</div><div class="wl-chg-pct mono ${cls}">${q.change_pct > 0 ? "" : ""}${Number(q.change_pct).toFixed(2)}%</div>`;
+        });
+        document.querySelectorAll(`[data-live-kbar="${sid}"]`).forEach((el) => {
+          el.innerHTML = renderMiniKBarSVG(q.open || q.price, q.high || q.price, q.low || q.price, q.price, q.prev_close || q.price);
+        });
         document.querySelectorAll(`[data-live-vol="${sid}"]`).forEach((el) => {
           if (q.volume > 0) el.textContent = `總量 ${q.volume.toLocaleString()}張`;
         });
+        // 盤中即時更新走勢縮圖末點
+        if (lastMarketOpen && liveSparklines[sid]?.length >= 2 && q.price > 0) {
+          const pts = liveSparklines[sid];
+          if (pts[pts.length - 1] !== q.price) {
+            pts[pts.length - 1] = q.price;
+            const prevC = q.prev_close || pts[0];
+            document.querySelectorAll(`[data-live-spark="${sid}"]`).forEach((el) => {
+              const sw = Number(el.dataset.sw || 66), sh = Number(el.dataset.sh || 34);
+              el.innerHTML = renderSparklineSVG(pts, q.change >= 0, prevC, sw, sh);
+            });
+          }
+        }
       });
+
+      // 盤中每 35 秒同步重拉一次完整 1 分線縮圖，讓盤中走勢縮圖持續繪製最新波形
+      if (lastMarketOpen && Date.now() - lastSparkRefreshAt > 35000) {
+        lastSparkRefreshAt = Date.now();
+        const visibleIds = Array.from(document.querySelectorAll("[data-live-spark]")).map((el) => ({ stock_id: el.dataset.liveSpark }));
+        if (visibleIds.length) loadLiveSparklines(visibleIds, true);
+      }
 
       // 2.5 盤中即時比對本機快取的到價通知，命中時直接發送 Web Push / Telegram / LINE 推播
       if (state.settings.alerts?.length && Object.keys(quotes).length) {
@@ -561,62 +602,126 @@
     $("#modal-backdrop").classList.add("hidden");
   }
 
-  function renderSparklineSVG(values, isUp, prevClose = 0, w = 60, h = 28) {
-    if (!values || values.length < 2) {
-      return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}"><line x1="2" y1="${h / 2}" x2="${w - 2}" y2="${h / 2}" stroke="rgba(148,163,184,0.35)" stroke-dasharray="2,2" stroke-width="1"/></svg>`;
-    }
-    const allV = prevClose > 0 ? [...values, prevClose] : values;
-    const min = Math.min(...allV), max = Math.max(...allV);
-    const span = Math.max(0.01, max - min);
-    const yOf = (v) => h - 3 - ((v - min) / span) * (h - 6);
-    const pts = values.map((v, i) => `${((i / (values.length - 1)) * (w - 4) + 2).toFixed(1)},${yOf(v).toFixed(1)}`);
-    const stroke = isUp ? "var(--up)" : "var(--down)";
-    const fill = isUp ? "rgba(239,68,68,0.16)" : "rgba(34,197,94,0.16)";
-    const baseLineY = prevClose > 0 ? yOf(prevClose) : h - 2;
-    const areaPts = `${pts[0].split(",")[0]},${baseLineY.toFixed(1)} ${pts.join(" ")} ${pts[pts.length - 1].split(",")[0]},${baseLineY.toFixed(1)}`;
-    const refLine = prevClose > 0
-      ? `<line x1="2" y1="${baseLineY.toFixed(1)}" x2="${w - 2}" y2="${baseLineY.toFixed(1)}" stroke="rgba(148,163,184,0.48)" stroke-dasharray="2,2" stroke-width="0.9" />`
-      : "";
-    return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">${refLine}<polygon fill="${fill}" points="${areaPts}" /><polyline fill="none" stroke="${stroke}" stroke-width="1.5" stroke-linejoin="round" points="${pts.join(" ")}" /></svg>`;
+  let sparkClipUid = 0;
+
+  /**
+   * 迷你當日 K 棒圖示（比照《籌碼大股東》自選股最左側：紅漲／綠跌實體與上下影線）
+   */
+  function renderMiniKBarSVG(open, high, low, close, prevClose = 0) {
+    const o = Number(open || close || 0);
+    const c = Number(close || o || 0);
+    const h = Math.max(Number(high || Math.max(o, c)), o, c);
+    const l = Math.min(Number(low || Math.min(o, c)), o, c);
+    const isUp = prevClose > 0 ? c >= prevClose : c >= o;
+    const col = c === prevClose && c === o ? "#94a3b8" : (isUp ? "#ef4444" : "#22c55e");
+    const H = 36, W = 12, pad = 3;
+    const span = Math.max(0.01, h - l);
+    const yOf = (v) => pad + (1 - (v - l) / span) * (H - pad * 2);
+    const yH = yOf(h), yL = yOf(l);
+    const yTop = Math.min(yOf(o), yOf(c));
+    const bodyH = Math.max(2.5, Math.abs(yOf(o) - yOf(c)));
+    return `<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" style="flex-shrink:0"><line x1="6" y1="${yH.toFixed(1)}" x2="6" y2="${yL.toFixed(1)}" stroke="${col}" stroke-width="1.6" stroke-linecap="round"/><rect x="2.5" y="${yTop.toFixed(1)}" width="7" height="${bodyH.toFixed(1)}" rx="1" fill="${col}"/></svg>`;
   }
 
-  async function loadLiveSparklines(items) {
+  /**
+   * 高精細「昨收紅綠雙色分界」即時走勢縮圖（比照《籌碼大股東》截圖）：
+   * 透過 SVG clipPath 以昨收水平參考線切分：高於昨收繪製紅色折線＋微紅漸層，低於昨收繪製綠色折線＋微綠漸層！
+   */
+  function renderSparklineSVG(values, isUp, prevClose = 0, w = 96, h = 42) {
+    if (!values || values.length < 2) {
+      return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}"><line x1="2" y1="${(h / 2).toFixed(1)}" x2="${w - 2}" y2="${(h / 2).toFixed(1)}" stroke="rgba(148,163,184,0.45)" stroke-width="1"/></svg>`;
+    }
+    const baseVal = prevClose > 0 ? prevClose : values[0];
+    const allV = [...values, baseVal];
+    const min = Math.min(...allV), max = Math.max(...allV);
+    const span = Math.max(0.01, max - min);
+    const padY = 3;
+    const yOf = (v) => padY + (1 - (v - min) / span) * (h - padY * 2);
+    const pts = values.map((v, i) => `${((i / (values.length - 1)) * (w - 4) + 2).toFixed(1)},${yOf(v).toFixed(1)}`);
+    const yBase = Math.max(padY, Math.min(h - padY, yOf(baseVal)));
+    const firstX = pts[0].split(",")[0];
+    const lastX = pts[pts.length - 1].split(",")[0];
+    const polyStr = pts.join(" ");
+    const areaStr = `${firstX},${yBase.toFixed(1)} ${polyStr} ${lastX},${yBase.toFixed(1)}`;
+    const uid = ++sparkClipUid;
+
+    return `
+      <svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" style="display:block;overflow:visible">
+        <defs>
+          <clipPath id="sp-up-${uid}"><rect x="0" y="0" width="${w}" height="${yBase.toFixed(1)}" /></clipPath>
+          <clipPath id="sp-dn-${uid}"><rect x="0" y="${yBase.toFixed(1)}" width="${w}" height="${Math.max(0, h - yBase).toFixed(1)}" /></clipPath>
+          <linearGradient id="sp-gu-${uid}" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#ef4444" stop-opacity="0.22"/>
+            <stop offset="100%" stop-color="#ef4444" stop-opacity="0.02"/>
+          </linearGradient>
+          <linearGradient id="sp-gd-${uid}" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#22c55e" stop-opacity="0.02"/>
+            <stop offset="100%" stop-color="#22c55e" stop-opacity="0.22"/>
+          </linearGradient>
+        </defs>
+        <line x1="1" y1="${yBase.toFixed(1)}" x2="${w - 1}" y2="${yBase.toFixed(1)}" stroke="rgba(148,163,184,0.52)" stroke-width="0.9" />
+        <g clip-path="url(#sp-up-${uid})">
+          <polygon fill="url(#sp-gu-${uid})" points="${areaStr}" />
+          <polyline fill="none" stroke="#ef4444" stroke-width="1.45" stroke-linejoin="round" points="${polyStr}" />
+        </g>
+        <g clip-path="url(#sp-dn-${uid})">
+          <polygon fill="url(#sp-gd-${uid})" points="${areaStr}" />
+          <polyline fill="none" stroke="#22c55e" stroke-width="1.45" stroke-linejoin="round" points="${polyStr}" />
+        </g>
+      </svg>`;
+  }
+
+  async function loadLiveSparklines(items, forceRefresh = false) {
     if (!items || !items.length) return;
-    const missing = items.filter((it) => !liveSparklines[it.stock_id]?.length).map((it) => it.stock_id).slice(0, 50);
-    if (!missing.length) return;
+    const targets = items
+      .filter((it) => forceRefresh || !liveSparklines[it.stock_id]?.length)
+      .map((it) => it.stock_id);
+    const uniq = Array.from(new Set(targets)).slice(0, 50);
+    if (!uniq.length) return;
     try {
-      const res = await fetch(`${API}/quotes/sparklines?ids=${encodeURIComponent(missing.join(","))}`);
+      const res = await fetch(`${API}/quotes/sparklines?ids=${encodeURIComponent(uniq.join(","))}&_t=${Date.now()}`, { cache: "no-store" });
       if (!res.ok) return;
       const body = await res.json();
       const map = body.sparklines || {};
+      const metaMap = body.meta || {};
+      Object.entries(metaMap).forEach(([sid, m]) => { liveSparkMeta[sid] = m; });
       Object.entries(map).forEach(([sid, pts]) => {
         if (!Array.isArray(pts) || pts.length < 2) return;
         liveSparklines[sid] = pts;
-        const item = items.find((x) => x.stock_id === sid);
+        const item = items.find((x) => x.stock_id === sid) || stocksMap[sid];
         const lq = liveQuotes[sid];
-        const prevC = lq?.prev_close || item?.prev_close || pts[0];
+        const m = liveSparkMeta[sid];
+        const prevC = lq?.prev_close || item?.prev_close || (item ? (item.price - item.change) : pts[0]);
         const isUp = (lq ? lq.change : (item?.change ?? (pts[pts.length - 1] - prevC))) >= 0;
         document.querySelectorAll(`[data-live-spark="${sid}"]`).forEach((el) => {
-          el.innerHTML = renderSparklineSVG(pts, isUp, prevC, 56, 28);
+          const sw = Number(el.dataset.sw || 66), sh = Number(el.dataset.sh || 34);
+          el.innerHTML = renderSparklineSVG(pts, isUp, prevC, sw, sh);
         });
+        if (m) {
+          document.querySelectorAll(`[data-live-kbar="${sid}"]`).forEach((el) => {
+            el.innerHTML = renderMiniKBarSVG(lq?.open || m.open, lq?.high || m.high, lq?.low || m.low, lq?.price || m.close, prevC);
+          });
+        }
       });
     } catch {}
   }
 
-  // 更新頂部常駐大盤膠囊（優先使用即時 TWSE MIS，不被盤後舊快取覆蓋）
+  // 更新頂部常駐大盤膠囊（優先使用即時鉅亨網／TWSE MIS，不被盤後舊快取覆蓋）
   async function refreshMarketPill() {
     try {
-      const o = await apiFetch("/market/overview");
+      const o = await apiFetch("/market/overview", { cache: "no-store" });
       if (liveMarket.taiex && liveMarket.taiex.price > 0) {
         o.taiex_close = liveMarket.taiex.price;
         o.taiex_change = liveMarket.taiex.change;
         o.taiex_change_pct = liveMarket.taiex.change_pct;
+        if (liveMarket.taiex.volume_billion > 0) o.taiex_volume_billion = liveMarket.taiex.volume_billion;
         if (liveMarket.taiex.trade_date) o.trade_date = liveMarket.taiex.trade_date;
       }
       if (liveMarket.tpex && liveMarket.tpex.price > 0) {
         o.tpex_close = liveMarket.tpex.price;
         o.tpex_change = liveMarket.tpex.change;
         o.tpex_change_pct = liveMarket.tpex.change_pct;
+        if (liveMarket.tpex.volume_billion > 0) o.tpex_volume_billion = liveMarket.tpex.volume_billion;
       }
       state.ranking.overview = o;
       const pill = $("#btn-market-pill");
@@ -626,23 +731,132 @@
     } catch { }
   }
 
-  function showMarketDetailModal() {
+  /**
+   * 圖形化大盤／櫃買即時走勢與籌碼視覺儀表彈窗（取代純文字卡片）
+   */
+  function showMarketDetailModal(initialIndex = "TAIEX") {
     const o = state.ranking.overview;
     if (!o) { showToast("大盤資料載入中..."); return; }
-    openModal(`大盤籌碼詳情（${o.trade_date}）`, `
-      <div style="display:grid;gap:8px;font-size:13px">
-        <div class="card" style="display:flex;justify-content:space-between"><span>加權指數</span><strong class="mono ${colorCls(o.taiex_change)}">${o.taiex_close.toFixed(2)} (${fmtSigned(o.taiex_change_pct, 2, "%")})</strong></div>
-        <div class="card" style="display:flex;justify-content:space-between"><span>上市成交量</span><strong class="mono">${o.taiex_volume_billion.toFixed(1)} 億</strong></div>
-        <div class="card" style="display:flex;justify-content:space-between"><span>櫃買指數</span><strong class="mono ${colorCls(o.tpex_change)}">${o.tpex_close.toFixed(2)} (${fmtSigned(o.tpex_change_pct, 2, "%")})</strong></div>
-        <div class="card" style="display:flex;justify-content:space-between"><span>外資 / 投信 / 自營</span><strong class="mono">${fmtSigned(o.foreign_net_billion, 1)} / ${fmtSigned(o.trust_net_billion, 1)} / ${fmtSigned(o.dealer_net_billion, 1)} 億</strong></div>
-        <div class="card" style="display:flex;justify-content:space-between"><span>融資餘額 / 增減</span><strong class="mono">${o.margin_balance_billion.toFixed(1)} 億 (${fmtSigned(o.margin_change_billion, 1)})</strong></div>
-        <div class="card" style="display:flex;justify-content:space-between"><span>台指期外資未平倉</span><strong class="mono ${colorCls(o.tx_foreign_oi_net)}">${o.tx_foreign_oi_net} 口</strong></div>
-        <div class="card" style="display:flex;justify-content:space-between"><span>散戶小台多空比</span><strong class="mono ${colorCls(o.mtx_retail_ratio_pct)}">${fmtSigned(o.mtx_retail_ratio_pct, 2, "%")}</strong></div>
-      </div>
-    `);
+    let activeIdx = (typeof initialIndex === "string" && initialIndex.toUpperCase() === "TPEX") ? "TPEx" : "TAIEX";
+
+    const renderBiBar = (label, val, maxAbs, suffix) => {
+      const pct = Math.min(50, (Math.abs(val) / Math.max(1, maxAbs)) * 50);
+      const isPos = val >= 0;
+      return `
+        <div class="mkt-bar-row">
+          <span class="sub" style="font-weight:600">${label}</span>
+          <div class="mkt-bi-track">
+            <div class="mkt-bi-mid"></div>
+            <div class="${isPos ? "mkt-bi-pos" : "mkt-bi-neg"}" style="width:${pct.toFixed(1)}%"></div>
+          </div>
+          <strong class="mono ${colorCls(val)}" style="text-align:right;font-size:13px">${fmtSigned(val, Math.abs(val) >= 100 ? 0 : 1, suffix)}</strong>
+        </div>`;
+    };
+
+    const totalStocks = Math.max(1, (o.advancing_count || 0) + (o.unchanged_count || 0) + (o.declining_count || 0));
+    const upPct = ((o.advancing_count || 0) / totalStocks) * 100;
+    const flatPct = ((o.unchanged_count || 0) / totalStocks) * 100;
+    const maxInst = Math.max(50, Math.abs(o.foreign_net_billion), Math.abs(o.trust_net_billion), Math.abs(o.dealer_net_billion));
+
+    const mountBody = () => {
+      openModal(`大盤即時走勢與籌碼總覽`, `
+        <div class="seg-bar" style="margin-bottom:10px">
+          <button class="seg-btn ${activeIdx === "TAIEX" ? "active" : ""}" data-mkt-idx="TAIEX">加權指數 (TAIEX)</button>
+          <button class="seg-btn ${activeIdx === "TPEx" ? "active" : ""}" data-mkt-idx="TPEx">櫃買指數 (TPEx)</button>
+        </div>
+        <div id="mkt-live-header" class="card" style="margin-bottom:10px;padding:12px">
+          <div style="display:flex;justify-content:space-between;align-items:baseline">
+            <strong style="font-size:16px">${activeIdx === "TPEx" ? "櫃買指數" : "加權指數"}</strong>
+            <span class="sub mono" style="font-size:12px">${o.trade_date}</span>
+          </div>
+          <div class="sub" style="font-size:12px;margin-top:4px">載入即時走勢圖中...</div>
+        </div>
+        <div class="card" style="padding:10px 8px;margin-bottom:10px">
+          <div id="mkt-intraday-info" class="mono" style="font-size:11.5px;margin-bottom:6px;min-height:16px;color:var(--text-sub)">觸控拖曳走勢圖可檢視各分鐘點數</div>
+          <div id="mkt-intraday-chart" style="min-height:236px"><div class="loading-box" style="padding:36px 10px"><div class="spinner"></div>載入盤中即時走勢圖...</div></div>
+        </div>
+        <div class="mkt-bar-card" style="margin-bottom:10px">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <strong style="font-size:13.5px">漲跌家數分佈</strong>
+            <span class="sub mono" style="font-size:11.5px">共 ${totalStocks} 檔</span>
+          </div>
+          <div class="ratio-bar" style="height:12px;margin-bottom:2px">
+            <div class="ratio-up" style="width:${upPct.toFixed(1)}%"></div>
+            <div class="ratio-flat" style="width:${flatPct.toFixed(1)}%"></div>
+            <div class="ratio-down" style="flex:1"></div>
+          </div>
+          <div style="display:flex;justify-content:space-between;font-size:13px;font-weight:700" class="mono">
+            <span class="up">上漲 ${o.advancing_count} (${upPct.toFixed(0)}%)</span>
+            <span class="sub">平盤 ${o.unchanged_count}</span>
+            <span class="down">下跌 ${o.declining_count}</span>
+          </div>
+        </div>
+        <div class="mkt-bar-card" style="margin-bottom:10px">
+          <strong style="font-size:13.5px">三大法人買賣超（億元）</strong>
+          ${renderBiBar("外資", o.foreign_net_billion, maxInst, "億")}
+          ${renderBiBar("投信", o.trust_net_billion, maxInst, "億")}
+          ${renderBiBar("自營商", o.dealer_net_billion, maxInst, "億")}
+        </div>
+        <div class="mkt-bar-card">
+          <strong style="font-size:13.5px">融資融券與期貨籌碼儀表</strong>
+          ${renderBiBar("融資增減", o.margin_change_billion, Math.max(30, Math.abs(o.margin_change_billion)), "億")}
+          ${renderBiBar("外資期貨", o.tx_foreign_oi_net, Math.max(40000, Math.abs(o.tx_foreign_oi_net)), "口")}
+          ${renderBiBar("散戶小台", o.mtx_retail_ratio_pct, Math.max(30, Math.abs(o.mtx_retail_ratio_pct)), "%")}
+          <div style="display:flex;justify-content:space-between;font-size:12px;padding-top:4px;border-top:1px solid var(--border)" class="sub mono">
+            <span>融資餘額 ${o.margin_balance_billion.toFixed(1)} 億</span>
+            <span>融券 ${Number(o.short_balance_lots || 0).toLocaleString()} 張 (${fmtSigned(o.short_change_lots || 0, 0)})</span>
+          </div>
+        </div>
+      `);
+
+      $("#modal-body").querySelectorAll("[data-mkt-idx]").forEach((btn) => {
+        btn.onclick = () => {
+          activeIdx = btn.dataset.mktIdx;
+          mountBody();
+        };
+      });
+
+      fetch(`${API}/market/intraday?index=${encodeURIComponent(activeIdx)}&_t=${Date.now()}`, { cache: "no-store" })
+        .then((res) => res.json())
+        .then((data) => {
+          const hdrEl = $("#mkt-live-header");
+          const chartEl = $("#mkt-intraday-chart");
+          const infoEl = $("#mkt-intraday-info");
+          if (!hdrEl || !chartEl) return;
+          const q = data.quote || {};
+          const cls = colorCls(q.change || 0);
+          const tri = (q.change || 0) >= 0 ? "▲" : "▼";
+          const hm = (q.updated_time || "").split(" ")[1]?.slice(0, 5) || "";
+          hdrEl.innerHTML = `
+            <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px">
+              <div style="display:flex;align-items:baseline;gap:8px">
+                <strong class="mono ${cls}" style="font-size:26px">${Number(q.price || 0).toFixed(2)}</strong>
+                <span class="mono ${cls}" style="font-size:14px;font-weight:700">${tri} ${Math.abs(q.change || 0).toFixed(2)} (${fmtSigned(q.change_pct || 0, 2, "%")})</span>
+              </div>
+              <span class="sub mono" style="font-size:11.5px">${data.is_market_open ? `<span class="live-dot"></span>盤中 ${hm}` : (q.trade_date || o.trade_date)}</span>
+            </div>
+            <div class="grid-3 mono" style="margin-top:8px;font-size:12px;border-top:1px solid var(--border);padding-top:7px">
+              <div><span class="sub">開 </span><strong>${Number(q.open || 0).toFixed(1)}</strong></div>
+              <div><span class="sub">高 </span><strong class="up">${Number(q.high || 0).toFixed(1)}</strong></div>
+              <div><span class="sub">低 </span><strong class="down">${Number(q.low || 0).toFixed(1)}</strong></div>
+              <div><span class="sub">昨收 </span><strong>${Number(q.prev_close || 0).toFixed(1)}</strong></div>
+              <div style="grid-column:span 2"><span class="sub">成交金額 </span><strong class="gold">${Number(q.volume_billion || 0).toFixed(1)} 億元</strong></div>
+            </div>
+          `;
+          if (window.ChipCharts) {
+            window.ChipCharts.mountIntradayChart(chartEl, data, infoEl);
+          }
+        })
+        .catch(() => {
+          const chartEl = $("#mkt-intraday-chart");
+          if (chartEl) chartEl.innerHTML = '<div class="loading-box" style="padding:24px">無法載入即時走勢圖，請稍後再試</div>';
+        });
+    };
+
+    mountBody();
   }
 
-  // ==================== 1. 自選股 ====================
+  // ==================== 1. 自選股（比照《籌碼大股東》大字＋迷你日K＋紅綠分界精細走勢縮圖） ====================
 
   async function renderWatchlist(mySeq = tabRenderSeq) {
     $("#nav-title").textContent = "自選股";
@@ -656,97 +870,121 @@
       if (mySeq !== tabRenderSeq || state.tab !== "watchlist") return;
       try {
         const groupPills = state.groups.map((g, idx) => `
-        <button class="pill ${idx === state.selectedGroupIdx ? "active" : ""}" data-group-idx="${idx}">${esc(g.name)} (${g.stockIds.length})</button>
-      `).join("");
+          <button class="pill ${idx === state.selectedGroupIdx ? "active" : ""}" data-group-idx="${idx}">${esc(g.name)} (${g.stockIds.length})</button>
+        `).join("");
 
-        const rowsHtml = (grp && grp.stockIds.length) ? grp.stockIds.map((sid) => {
+        // 依欄位排序自選清單（預設維持使用者自訂順位）
+        const orderedIds = [...(grp?.stockIds || [])];
+        if (state.watchlistSort.key) {
+          const dir = state.watchlistSort.dir === "asc" ? 1 : -1;
+          orderedIds.sort((a, b) => {
+            const sa = stocksMap[a], sb = stocksMap[b];
+            const la = liveQuotes[a], lb = liveQuotes[b];
+            if (state.watchlistSort.key === "stock") return a.localeCompare(b) * dir;
+            if (state.watchlistSort.key === "price") return ((la?.price ?? sa?.price ?? 0) - (lb?.price ?? sb?.price ?? 0)) * dir;
+            if (state.watchlistSort.key === "pct") return ((la?.change_pct ?? sa?.change_pct ?? 0) - (lb?.change_pct ?? sb?.change_pct ?? 0)) * dir;
+            return 0;
+          });
+        }
+
+        const rowsHtml = orderedIds.length ? orderedIds.map((sid) => {
           const s = stocksMap[sid];
           if (!s) return "";
           const lq = liveQuotes[sid];
+          const sm = liveSparkMeta[sid];
           const dispPrice = lq ? lq.price : s.price;
           const dispChg = lq ? lq.change : s.change;
           const dispPct = lq ? lq.change_pct : s.change_pct;
-          const thr = getThr(sid);
-          const chip = s.chip_summary;
+          const prevC = lq?.prev_close || (dispPrice - dispChg);
+          const openP = lq?.open || sm?.open || prevC || dispPrice;
+          const highP = lq?.high || sm?.high || Math.max(openP, dispPrice);
+          const lowP = lq?.low || sm?.low || Math.min(openP, dispPrice);
+          const dec = dispPrice >= 500 ? 1 : 2;
+          const tri = dispChg > 0.0001 ? "▲" : (dispChg < -0.0001 ? "▼" : "—");
+          const cCls = colorCls(dispChg);
+          const sparkPts = liveSparklines[sid] || s.sparkline || [];
           const fund = s.fundamental;
 
-          const bottomBlock = !state.showFundamentals
-            ? (chip ? `
-            <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">
-              <div class="pill" style="padding:3px 8px;font-size:11px;pointer-events:none">
-                <span class="sub">大戶(&gt;${chip.major_threshold_lots}張)</span>
-                <strong class="mono"> ${chip.major_ratio_pct.toFixed(1)}%</strong>
-                <strong class="mono ${colorCls(chip.major_ratio_wow)}"> ${fmtSigned(chip.major_ratio_wow, 2, "%")}</strong>
+          if (state.showFundamentals) {
+            return `
+            <div class="wl-swipe-row" data-swipe-sid="${s.stock_id}">
+              <div class="swipe-actions">
+                <button class="swipe-act-btn swipe-act-alert" data-sw-alert="${s.stock_id}" data-stock-name="${esc(s.name)}" data-cur-price="${dispPrice}"><span>🔔</span><span>通知</span></button>
+                <button class="swipe-act-btn swipe-act-del" data-sw-del="${s.stock_id}" data-stock-name="${esc(s.name)}"><span>✕</span><span>移除</span></button>
               </div>
-              <div class="pill" style="padding:3px 8px;font-size:11px;pointer-events:none">
-                <span class="sub">散戶(&lt;${chip.minor_threshold_lots}張)</span>
-                <strong class="mono"> ${chip.minor_ratio_pct.toFixed(1)}%</strong>
-                <strong class="mono ${colorCls(chip.minor_ratio_wow)}"> ${fmtSigned(chip.minor_ratio_wow, 2, "%")}</strong>
+              <div class="wl-row-inner" style="display:block" data-open-stock="${s.stock_id}">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+                  <div>
+                    <div class="wl-name">${esc(s.name)}</div>
+                    <div class="wl-code mono">${s.stock_id} ${marketBadge(s.market)}</div>
+                  </div>
+                  <div style="text-align:right">
+                    <div class="wl-col-price mono" style="padding:0" data-live-price="${s.stock_id}">${fmtPriceBox(dispPrice, dispPct)}</div>
+                    <div class="mono ${cCls}" style="font-size:13px;font-weight:700" data-live-chg="${s.stock_id}">${tri} ${Math.abs(dispChg).toFixed(dec)} (${fmtSigned(dispPct, 2, "%")})</div>
+                  </div>
+                </div>
+                ${fund ? `
+                <div class="grid-3">
+                  <div class="card" style="padding:6px 8px;border-radius:8px"><div class="sub" style="font-size:11px">單月營收</div><div class="mono" style="font-size:13px;font-weight:700">${fund.monthly_revenue_million.toFixed(0)}M</div></div>
+                  <div class="card" style="padding:6px 8px;border-radius:8px"><div class="sub" style="font-size:11px">毛利率</div><div class="mono" style="font-size:13px;font-weight:700">${fund.gross_margin_pct.toFixed(1)}%</div></div>
+                  <div class="card" style="padding:6px 8px;border-radius:8px"><div class="sub" style="font-size:11px">營益率</div><div class="mono" style="font-size:13px;font-weight:700">${fund.operating_margin_pct.toFixed(1)}%</div></div>
+                  <div class="card" style="padding:6px 8px;border-radius:8px"><div class="sub" style="font-size:11px">淨利率</div><div class="mono" style="font-size:13px;font-weight:700">${fund.net_margin_pct.toFixed(1)}%</div></div>
+                  <div class="card" style="padding:6px 8px;border-radius:8px"><div class="sub" style="font-size:11px">ROE</div><div class="mono" style="font-size:13px;font-weight:700">${fund.roe_pct.toFixed(1)}%</div></div>
+                  <div class="card" style="padding:6px 8px;border-radius:8px"><div class="sub" style="font-size:11px">EPS</div><div class="mono" style="font-size:13px;font-weight:700">${Number(fund.eps || 0).toFixed(2)}</div></div>
+                </div>` : '<div class="sub" style="font-size:12px">基本面同步中</div>'}
               </div>
-            </div>` : "")
-            : (fund ? `
-            <div class="grid-3" style="margin-top:8px">
-              <div class="card" style="padding:6px 8px;border-radius:8px"><div class="sub" style="font-size:10px">單月營收</div><div class="mono" style="font-size:12px;font-weight:700">${fund.monthly_revenue_million.toFixed(0)}M</div></div>
-              <div class="card" style="padding:6px 8px;border-radius:8px"><div class="sub" style="font-size:10px">毛利率</div><div class="mono" style="font-size:12px;font-weight:700">${fund.gross_margin_pct.toFixed(1)}%</div></div>
-              <div class="card" style="padding:6px 8px;border-radius:8px"><div class="sub" style="font-size:10px">營益率</div><div class="mono" style="font-size:12px;font-weight:700">${fund.operating_margin_pct.toFixed(1)}%</div></div>
-              <div class="card" style="padding:6px 8px;border-radius:8px"><div class="sub" style="font-size:10px">淨利率</div><div class="mono" style="font-size:12px;font-weight:700">${fund.net_margin_pct.toFixed(1)}%</div></div>
-              <div class="card" style="padding:6px 8px;border-radius:8px"><div class="sub" style="font-size:10px">ROE</div><div class="mono" style="font-size:12px;font-weight:700">${fund.roe_pct.toFixed(1)}%</div></div>
-              <div class="card" style="padding:6px 8px;border-radius:8px"><div class="sub" style="font-size:10px">ROA</div><div class="mono" style="font-size:12px;font-weight:700">${fund.roa_pct.toFixed(1)}%</div></div>
-            </div>` : "");
+            </div>`;
+          }
 
           return `
-          <div class="swipe-row" data-swipe-sid="${s.stock_id}">
+          <div class="wl-swipe-row" data-swipe-sid="${s.stock_id}">
             <div class="swipe-actions">
               <button class="swipe-act-btn swipe-act-alert" data-sw-alert="${s.stock_id}" data-stock-name="${esc(s.name)}" data-cur-price="${dispPrice}"><span>🔔</span><span>通知</span></button>
-              <button class="swipe-act-btn swipe-act-thr" data-edit-thr="${s.stock_id}" data-stock-name="${esc(s.name)}"><span>⚖</span><span>門檻</span></button>
               <button class="swipe-act-btn swipe-act-del" data-sw-del="${s.stock_id}" data-stock-name="${esc(s.name)}"><span>✕</span><span>移除</span></button>
             </div>
-            <div class="card swipe-card" style="cursor:pointer" data-open-stock="${s.stock_id}">
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-                <div>
-                  <div style="display:flex;align-items:center;gap:5px">
-                    <strong style="font-size:15px">${esc(s.name)}</strong>${marketBadge(s.market)}
-                  </div>
-                  <div style="display:flex;align-items:center;gap:6px;margin-top:3px">
-                    <span class="sub mono" style="font-size:12px">${s.stock_id}</span>
-                    <button class="btn-ghost" style="padding:2px 6px;font-size:10px;color:var(--gold)" data-edit-thr="${s.stock_id}" data-stock-name="${esc(s.name)}">&gt;${thr.major}張 ▾</button>
-                  </div>
-                </div>
-                ${!state.showFundamentals ? renderSparklineSVG(s.sparkline, dispChg >= 0) : ""}
-                <div style="text-align:right">
-                  <div style="font-size:16px;font-weight:700" data-live-price="${s.stock_id}">${fmtPriceBox(dispPrice, dispPct)}</div>
-                  <div class="mono ${colorCls(dispChg)}" style="font-size:11px;margin-top:2px" data-live-chg="${s.stock_id}">${fmtSigned(dispChg)} (${fmtSigned(dispPct, 2, "%")})</div>
+            <div class="wl-row-inner" data-open-stock="${s.stock_id}">
+              <div class="wl-col-stock">
+                <div data-live-kbar="${s.stock_id}">${renderMiniKBarSVG(openP, highP, lowP, dispPrice, prevC)}</div>
+                <div style="min-width:0">
+                  <div class="wl-name">${esc(s.name)}</div>
+                  <div class="wl-code mono">${s.stock_id}</div>
                 </div>
               </div>
-              ${bottomBlock}
+              <div class="wl-col-price mono" data-live-price="${s.stock_id}">${fmtPriceBox(dispPrice, dispPct)}</div>
+              <div class="wl-col-chg" data-live-chg-lines="${s.stock_id}">
+                <div class="wl-chg-main mono ${cCls}">${tri} ${Math.abs(dispChg).toFixed(dec)}</div>
+                <div class="wl-chg-pct mono ${cCls}">${Number(dispPct).toFixed(2)}%</div>
+              </div>
+              <div class="wl-col-spark" data-live-spark="${s.stock_id}" data-sw="98" data-sh="42">
+                ${renderSparklineSVG(sparkPts, dispChg >= 0, prevC, 98, 42)}
+              </div>
             </div>
-          </div>
-        `;
-        }).join("") : `<div class="loading-box">此群組尚無自選股，請至「挖寶排行」點星號加入。</div>`;
+          </div>`;
+        }).join("") : `<div class="loading-box">此群組尚無自選股，請點上方「+ 搜股加入」或至挖寶排行點星號加入。</div>`;
+
+        const sortArrow = (k) => (state.watchlistSort.key === k ? (state.watchlistSort.dir === "asc" ? "▲" : "▼") : "↕");
 
         main.innerHTML = `
-        <div class="section-pad">
-          <div class="h-scroll" style="margin-bottom:10px">
+        <div class="section-pad" style="padding-bottom:6px">
+          <div class="h-scroll">
             ${groupPills}
             <button id="btn-wl-search-add" class="pill" style="border-color:rgba(245,181,46,0.45);color:var(--gold)">+ 搜股加入</button>
             <button id="btn-add-group" class="pill">+ 新增群組</button>
             <button id="btn-edit-group" class="pill">✎ 編輯清單</button>
           </div>
-          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
-            <span class="sub" style="font-size:12px">分類：${esc(grp?.category || "")}</span>
-            <div class="seg-bar" style="width:185px">
-              <button class="seg-btn ${!state.showFundamentals ? "active" : ""}" data-wl-mode="chips">籌碼走勢</button>
-              <button class="seg-btn ${state.showFundamentals ? "active" : ""}" data-wl-mode="fund">基本面</button>
-            </div>
-          </div>
-          <div class="sub" style="font-size:10px;margin-bottom:8px">💡 卡片向左滑可快速設通知／改門檻／移除自選</div>
-          ${rowsHtml}
         </div>
+        <div class="wl-table-header">
+          <button class="wl-sort-btn ${state.watchlistSort.key === "stock" ? "active" : ""}" data-wl-sort="stock">股票 <span style="font-size:10px">${sortArrow("stock")}</span></button>
+          <button class="wl-sort-btn ${state.watchlistSort.key === "price" ? "active" : ""}" style="justify-content:flex-end;padding-right:6px" data-wl-sort="price">股價 <span style="font-size:10px">${sortArrow("price")}</span></button>
+          <button class="wl-sort-btn ${state.watchlistSort.key === "pct" ? "active" : ""}" style="justify-content:flex-end;padding-right:8px" data-wl-sort="pct">漲跌幅 <span style="font-size:10px">${sortArrow("pct")}</span></button>
+          <button class="wl-sort-btn" style="justify-content:flex-end;color:${state.showFundamentals ? "var(--gold)" : "var(--text-sub)"}" id="btn-wl-toggle-mode">${state.showFundamentals ? "基本面 ⇄" : "走勢 ⇄"}</button>
+        </div>
+        <div>${rowsHtml}</div>
       `;
 
         // 綁定自選卡片 iOS 左滑手勢（不干擾上下捲動，點擊空白處自動收合）
         let swipedMoved = false;
-        main.querySelectorAll(".swipe-row").forEach((row) => {
+        main.querySelectorAll(".wl-swipe-row").forEach((row) => {
           let sx = 0, sy = 0, tracking = false;
           row.addEventListener("touchstart", (e) => {
             if (!e.touches?.length) return;
@@ -762,7 +1000,7 @@
             if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 18) {
               swipedMoved = true;
               if (dx < -28) {
-                main.querySelectorAll(".swipe-row.swiped").forEach((r) => { if (r !== row) r.classList.remove("swiped"); });
+                main.querySelectorAll(".wl-swipe-row.swiped").forEach((r) => { if (r !== row) r.classList.remove("swiped"); });
                 row.classList.add("swiped");
               } else if (dx > 24) {
                 row.classList.remove("swiped");
@@ -773,16 +1011,29 @@
         });
 
         main.querySelectorAll("[data-group-idx]").forEach((b) => { b.onclick = () => { state.selectedGroupIdx = Number(b.dataset.groupIdx); renderWatchlist(mySeq); }; });
-        main.querySelectorAll("[data-wl-mode]").forEach((b) => { b.onclick = () => { state.showFundamentals = b.dataset.wlMode === "fund"; renderWatchlist(mySeq); }; });
+        main.querySelectorAll("[data-wl-sort]").forEach((b) => {
+          b.onclick = () => {
+            const k = b.dataset.wlSort;
+            if (state.watchlistSort.key === k) {
+              if (state.watchlistSort.dir === "desc") state.watchlistSort.dir = "asc";
+              else state.watchlistSort.key = null;
+            } else {
+              state.watchlistSort = { key: k, dir: "desc" };
+            }
+            renderView();
+          };
+        });
+        const btnToggleMode = $("#btn-wl-toggle-mode");
+        if (btnToggleMode) btnToggleMode.onclick = () => { state.showFundamentals = !state.showFundamentals; renderView(); };
         main.querySelectorAll("[data-open-stock]").forEach((c) => {
           c.onclick = () => {
-            const parentRow = c.closest(".swipe-row");
+            const parentRow = c.closest(".wl-swipe-row");
             if (swipedMoved) { swipedMoved = false; return; }
             if (parentRow && parentRow.classList.contains("swiped")) {
               parentRow.classList.remove("swiped");
               return;
             }
-            openStock(c.dataset.openStock, "intraday", grp?.stockIds || []);
+            openStock(c.dataset.openStock, "intraday", orderedIds);
           };
         });
         main.querySelectorAll("[data-sw-alert]").forEach((b) => {
@@ -1129,6 +1380,7 @@
         }));
         if (mySeq === tabRenderSeq && state.tab === "watchlist") renderView();
         pollLiveQuotes();
+        loadLiveSparklines(list, lastMarketOpen);
       } catch (e) {
         if (!cachedList && mySeq === tabRenderSeq && state.tab === "watchlist") {
           main.innerHTML = `<div class="loading-box">連線伺服器中，請稍候點右上角重整。<br/><small>${esc(e.message)}</small></div>`;
@@ -1202,27 +1454,27 @@
         return `
           <div class="rank-row" data-open-stock="${item.stock_id}" data-target-tab="${item.target_tab}">
             <div class="col-left">
-              <span class="rank-num mono ${item.rank <= 3 ? "top3" : ""}" style="width:18px;flex-shrink:0">${item.rank}</span>
+              <span class="rank-num mono ${item.rank <= 3 ? "top3" : ""}" style="width:20px;flex-shrink:0;font-size:13px">${item.rank}</span>
               <div style="min-width:0">
-                <div style="font-size:13px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(item.name)}</div>
+                <div style="font-size:14.5px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(item.name)}</div>
                 <div style="display:flex;align-items:center;gap:3px;margin-top:2px">
-                  <span class="sub mono" style="font-size:10px">${item.stock_id}</span>
+                  <span class="sub mono" style="font-size:11px">${item.stock_id}</span>
                   ${marketBadge(item.market)}
                   ${item.is_disposition ? '<span class="badge badge-warn">處</span>' : (item.is_attention ? '<span class="badge badge-att">注</span>' : "")}
                 </div>
               </div>
             </div>
             <div class="col-mid">
-              <div style="font-size:13px;font-weight:700" data-live-price="${item.stock_id}">${fmtPriceBox(dispP, dispPct)}</div>
-              <div class="mono ${pCls}" style="font-size:10px;margin-top:2px;white-space:nowrap" data-live-chg="${item.stock_id}">${fmtSigned(dispChg, chgDec)} (${fmtSigned(dispPct, 2, "%")})</div>
+              <div style="font-size:15px;font-weight:700" data-live-price="${item.stock_id}">${fmtPriceBox(dispP, dispPct)}</div>
+              <div class="mono ${pCls}" style="font-size:11px;margin-top:2px;white-space:nowrap" data-live-chg="${item.stock_id}">${fmtSigned(dispChg, chgDec)} (${fmtSigned(dispPct, 2, "%")})</div>
             </div>
-            <div class="col-spark" data-live-spark="${item.stock_id}">
-              ${renderSparklineSVG(sparkPts, dispChg >= 0, prevC, 56, 28)}
+            <div class="col-spark" data-live-spark="${item.stock_id}" data-sw="62" data-sh="32">
+              ${renderSparklineSVG(sparkPts, dispChg >= 0, prevC, 62, 32)}
             </div>
             <div class="col-right">
               <div style="min-width:0">
-                <div class="mono ${mCls}" style="font-size:12.5px;font-weight:800">${esc(item.primary_display)}</div>
-                <div class="sub mono" style="font-size:9.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(item.secondary_display)}</div>
+                <div class="mono ${mCls}" style="font-size:13.5px;font-weight:800">${esc(item.primary_display)}</div>
+                <div class="sub mono" style="font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(item.secondary_display)}</div>
               </div>
               <button class="icon-btn" style="width:24px;height:24px;border-radius:7px;font-size:12px;flex-shrink:0;color:${watched ? "var(--gold)" : "var(--text-sub)"}" data-quick-star="${item.stock_id}" data-stock-name="${esc(item.name)}">${watched ? "★" : "☆"}</button>
             </div>
@@ -1232,32 +1484,32 @@
 
       const prevY = window.scrollY;
       main.innerHTML = `
-        <div class="section-pad" id="market-overview-card" style="cursor:pointer">
+        <div class="section-pad" id="market-overview-card">
           <div class="grid-2" style="margin-bottom:10px">
-            <div class="card">
-              <div style="display:flex;justify-content:space-between;font-size:11px" class="sub"><span>加權指數</span><span class="mono">量 ${o.taiex_volume_billion.toFixed(0)}億</span></div>
-              <div id="live-taiex-close" class="mono ${colorCls(o.taiex_change)}" style="font-size:19px;font-weight:800;margin:3px 0">${o.taiex_close.toFixed(2)}</div>
-              <div id="live-taiex-chg" class="mono ${colorCls(o.taiex_change)}" style="font-size:11px">${fmtSigned(o.taiex_change)} (${fmtSigned(o.taiex_change_pct, 2, "%")})</div>
+            <div class="card" id="card-taiex" style="cursor:pointer">
+              <div style="display:flex;justify-content:space-between;font-size:12px" class="sub"><span>加權指數 📈</span><span id="live-taiex-vol" class="mono">量 ${o.taiex_volume_billion.toFixed(0)}億</span></div>
+              <div id="live-taiex-close" class="mono ${colorCls(o.taiex_change)}" style="font-size:21px;font-weight:800;margin:4px 0">${o.taiex_close.toFixed(2)}</div>
+              <div id="live-taiex-chg" class="mono ${colorCls(o.taiex_change)}" style="font-size:12.5px;font-weight:600">${fmtSigned(o.taiex_change)} (${fmtSigned(o.taiex_change_pct, 2, "%")})</div>
             </div>
-            <div class="card">
-              <div style="display:flex;justify-content:space-between;font-size:11px" class="sub"><span>櫃買指數</span><span id="live-market-date" class="mono">${lastMarketOpen ? `<span class="live-dot"></span>盤中 ${liveHm}` : o.trade_date.slice(5)}</span></div>
-              <div id="live-tpex-close" class="mono ${colorCls(o.tpex_change)}" style="font-size:19px;font-weight:800;margin:3px 0">${o.tpex_close.toFixed(2)}</div>
-              <div id="live-tpex-chg" class="mono ${colorCls(o.tpex_change)}" style="font-size:11px">${fmtSigned(o.tpex_change)} (${fmtSigned(o.tpex_change_pct, 2, "%")})</div>
+            <div class="card" id="card-tpex" style="cursor:pointer">
+              <div style="display:flex;justify-content:space-between;font-size:12px" class="sub"><span>櫃買指數 📈</span><span id="live-market-date" class="mono">${lastMarketOpen ? `<span class="live-dot"></span>盤中 ${liveHm}` : o.trade_date.slice(5)}</span></div>
+              <div id="live-tpex-close" class="mono ${colorCls(o.tpex_change)}" style="font-size:21px;font-weight:800;margin:4px 0">${o.tpex_close.toFixed(2)}</div>
+              <div id="live-tpex-chg" class="mono ${colorCls(o.tpex_change)}" style="font-size:12.5px;font-weight:600">${fmtSigned(o.tpex_change)} (${fmtSigned(o.tpex_change_pct, 2, "%")})</div>
             </div>
           </div>
-          <div class="card">
+          <div class="card" id="card-mkt-chips" style="cursor:pointer">
             <div class="ratio-bar">
               <div class="ratio-up" style="width:${upPct.toFixed(1)}%"></div>
               <div class="ratio-flat" style="width:${flatPct.toFixed(1)}%"></div>
               <div class="ratio-down" style="flex:1"></div>
             </div>
-            <div style="display:flex;justify-content:space-between;font-size:11px;margin-bottom:10px" class="mono">
+            <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:10px;font-weight:600" class="mono">
               <span class="up">漲 ${o.advancing_count}</span><span class="sub">平 ${o.unchanged_count}</span><span class="down">跌 ${o.declining_count}</span>
             </div>
             <div class="grid-3" style="border-top:1px solid var(--border);padding-top:9px">
-              <div><div class="sub" style="font-size:10px">三大法人</div><div class="mono ${colorCls(totInst)}" style="font-size:12px;font-weight:700">${fmtSigned(totInst, 1, "億")}</div></div>
-              <div><div class="sub" style="font-size:10px">外資買賣超</div><div class="mono ${colorCls(o.foreign_net_billion)}" style="font-size:12px;font-weight:700">${fmtSigned(o.foreign_net_billion, 1, "億")}</div></div>
-              <div><div class="sub" style="font-size:10px">投信買賣超</div><div class="mono ${colorCls(o.trust_net_billion)}" style="font-size:12px;font-weight:700">${fmtSigned(o.trust_net_billion, 1, "億")}</div></div>
+              <div><div class="sub" style="font-size:11px">三大法人</div><div class="mono ${colorCls(totInst)}" style="font-size:13.5px;font-weight:700">${fmtSigned(totInst, 1, "億")}</div></div>
+              <div><div class="sub" style="font-size:11px">外資買賣超</div><div class="mono ${colorCls(o.foreign_net_billion)}" style="font-size:13.5px;font-weight:700">${fmtSigned(o.foreign_net_billion, 1, "億")}</div></div>
+              <div><div class="sub" style="font-size:11px">投信買賣超</div><div class="mono ${colorCls(o.trust_net_billion)}" style="font-size:13.5px;font-weight:700">${fmtSigned(o.trust_net_billion, 1, "億")}</div></div>
             </div>
           </div>
         </div>
@@ -1302,7 +1554,12 @@
       `;
       if (prevY > 0) window.scrollTo({ top: prevY, behavior: "instant" });
 
-      $("#market-overview-card").onclick = showMarketDetailModal;
+      const cTaiex = $("#card-taiex");
+      const cTpex = $("#card-tpex");
+      const cMktChips = $("#card-mkt-chips");
+      if (cTaiex) cTaiex.onclick = () => showMarketDetailModal("TAIEX");
+      if (cTpex) cTpex.onclick = () => showMarketDetailModal("TPEx");
+      if (cMktChips) cMktChips.onclick = () => showMarketDetailModal("TAIEX");
       main.querySelectorAll("[data-mkt]").forEach((b) => { b.onclick = () => { r.market = b.dataset.mkt; renderRanking(mySeq); }; });
       main.querySelectorAll("[data-rank-cat]").forEach((b) => {
         b.onclick = () => {
@@ -2784,7 +3041,7 @@
 
   document.querySelectorAll(".tab-btn").forEach((b) => { b.onclick = () => switchTab(b.dataset.tab); });
   $("#btn-auth-account").onclick = () => (auth.user ? switchTab("settings") : openAuthModal("login"));
-  $("#btn-market-pill").onclick = showMarketDetailModal;
+  $("#btn-market-pill").onclick = () => showMarketDetailModal("TAIEX");
   $("#btn-search-global").onclick = openSearchModal;
   $("#btn-refresh").onclick = () => { showToast("更新最新資料中..."); refreshMarketPill(); switchTab(state.tab); };
   $("#btn-go-vip").onclick = () => (auth.user ? showToast("VIP 訂閱將於商用上架後開放！") : openAuthModal("register"));
@@ -2832,6 +3089,14 @@
   refreshMarketPill();
   apiFetch("/alerts").then((a) => { state.settings.alerts = a; }).catch(() => { });
   pollLiveQuotes();
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) pollLiveQuotes(); });
+  const onResumeLive = () => {
+    if (!document.hidden) {
+      refreshMarketPill();
+      pollLiveQuotes();
+    }
+  };
+  document.addEventListener("visibilitychange", onResumeLive);
+  window.addEventListener("focus", onResumeLive);
+  window.addEventListener("pageshow", onResumeLive);
   switchTab("ranking");
 })();

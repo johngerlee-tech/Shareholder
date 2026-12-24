@@ -14,7 +14,9 @@ TEST_DB_FILE = Path(tempfile.gettempdir()) / "test_chip_shareholder.db"
 os.environ["CHIP_DATABASE_URL"] = f"sqlite:///{TEST_DB_FILE.as_posix()}"
 os.environ["CHIP_ENABLE_SCHEDULER"] = "false"
 
+# pyrefly: ignore[missing-import]
 import pytest
+# pyrefly: ignore[missing-import]
 from fastapi.testclient import TestClient
 
 from main import app
@@ -187,6 +189,7 @@ def test_render_cloud_readiness(client: TestClient, monkeypatch):
 
 
 def test_postgres_strict_fk_and_bigint_columns():
+    # pyrefly: ignore[missing-import]
     from sqlalchemy import BigInteger, text
     from database import SessionLocal
     from models.entities import DailyPrice, Stock, WeeklyTDCCChip
@@ -775,6 +778,7 @@ def test_route1_official_scrapers_and_route2_push_swipe_charts(client: TestClien
 
 def test_auth_register_login_google_free_plan_and_watchlist_sync(client: TestClient):
     from database import SessionLocal
+    # pyrefly: ignore[missing-import]
     from services.auth_service import login_with_google_id_token
 
     # 1. 認證設定端點
@@ -972,6 +976,7 @@ def test_institutional_precision_gov_bank_and_major_broker_rankings(client: Test
     from datetime import date
     from database import SessionLocal
     from models.entities import DailyInstitutional
+    # pyrefly: ignore[missing-import]
     from scrapers.gov_major_scraper import (
         parse_dj_ranking_html,
         parse_histock_broker8_html,
@@ -1117,6 +1122,77 @@ def test_institutional_precision_gov_bank_and_major_broker_rankings(client: Test
     assert '["gov_bank_net", "官股買賣超"' in app_js
     assert '["major_broker_net", "主力買賣超"' in app_js
     assert "[1, 3, 5, 10, 20]" in app_js
+
+
+def test_norway_tdcc_1000_cnyes_realtime_market_intraday_and_watchlist_v16(client: TestClient):
+    from datetime import date
+    from database import SessionLocal
+    from models.entities import WeeklyTDCCChip
+    from scrapers.tdcc_scraper import parse_norway_tdcc_1000_html, sync_tdcc_major_history_from_norway
+    from services.realtime_and_news import fetch_cnyes_batch_quotes
+
+    # 1. 神秘金字塔全市場 >1000張 HTML 解析與補齊驗證
+    sample_norway = """
+    <table>
+      <tr><td>編號</td><td>股票</td><td>類別</td><td>(%)差異</td><td>2026 1218</td><td>1211</td><td>1204</td></tr>
+      <tr><td>1</td><td><a href="StockHolders.aspx?stock=2330">2330 台積電</a></td><td>半導體</td><td>+6.93</td><td>+6.93 86.82</td><td>+0.10 79.89</td><td>-0.05 79.79</td></tr>
+      <tr><td>2</td><td><a href="StockHolders.aspx?stock=8069">8069 元太</a></td><td>光電</td><td>+2.50</td><td>+2.50 55.20</td><td>+0.20 52.70</td><td>+0.10 52.50</td></tr>
+    </table>
+    """
+    wk_dates, recs = parse_norway_tdcc_1000_html(sample_norway, default_year=2026)
+    assert wk_dates[:2] == [date(2026, 12, 18), date(2026, 12, 11)]
+    assert len(recs) == 2 and recs[0]["stock_id"] == "2330" and recs[0]["latest_wow"] == 6.93
+
+    db = SessionLocal()
+    try:
+        db.query(WeeklyTDCCChip).filter(
+            WeeklyTDCCChip.stock_id == "2330",
+            WeeklyTDCCChip.data_date == date(2026, 12, 11),
+            WeeklyTDCCChip.level == 15,
+        ).delete()
+        db.commit()
+        synced = sync_tdcc_major_history_from_norway(db, weeks=2, html_override=sample_norway)
+        assert synced >= 1
+        prev_row = db.query(WeeklyTDCCChip).filter_by(stock_id="2330", data_date=date(2026, 12, 11), level=15).first()
+        assert prev_row is not None and abs(prev_row.ratio_pct - 79.89) < 0.01
+    finally:
+        db.close()
+
+    # 2. 鉅亨網即時批次報價解析（加權＋櫃買＋個股含成交金額億元）
+    cnyes_mock = {
+        "statusCode": 200,
+        "data": [
+            {"0": "TWS:TSE01:INDEX", "6": 38040.02, "11": 768.89, "56": 2.06, "12": 38215.63, "13": 37460.48, "19": 37460.48, "21": 37271.13, "200013": 7991929, "200067": 5.88294e11, "200007": 1798090405, "200009": "集中市場加權指數"},
+            {"0": "TWS:OTC01:INDEX", "6": 290.22, "11": 0.28, "56": 0.10, "12": 293.91, "13": 286.76, "19": 290.96, "21": 289.94, "200013": 1336051, "200067": 1.41468e11, "200007": 1798090380, "200009": "櫃買市場加權指數"},
+            {"0": "TWS:2330:STOCK", "200010": "2330", "6": 2120.0, "11": 55.0, "56": 2.66, "12": 2140.0, "13": 2095.0, "19": 2100.0, "21": 2065.0, "200013": 14879, "200007": 1798090200, "200009": "台積電"},
+        ],
+    }
+    parsed_live = fetch_cnyes_batch_quotes(["2330"], payload_override=cnyes_mock)
+    assert parsed_live["taiex"]["price"] == 38040.02 and parsed_live["taiex"]["volume_billion"] == 5882.9
+    assert parsed_live["tpex"]["price"] == 290.22 and parsed_live["tpex"]["volume_billion"] == 1414.7
+    assert parsed_live["quotes"]["2330"]["price"] == 2120.0 and parsed_live["quotes"]["2330"]["volume"] == 14879
+
+    # 3. 驗證大盤即時分時 API（加權／櫃買）與 no-store 標頭
+    for idx_name in ("TAIEX", "TPEx"):
+        rm = client.get(f"/api/v1/market/intraday?index={idx_name}")
+        assert rm.status_code == 200
+        assert "no-store" in rm.headers.get("cache-control", "")
+        body = rm.json()
+        assert body["index"] == idx_name
+        assert body["quote"]["price"] > 0 and len(body["points"]) >= 2
+
+    rov = client.get("/api/v1/market/overview")
+    assert rov.status_code == 200 and "no-store" in rov.headers.get("cache-control", "")
+
+    # 4. 確認 PWA v16 前端：紅綠分界走勢縮圖、迷你日K棒、移除自選大戶/散戶列、圖形化大盤彈窗與背景不中斷輪詢
+    app_js = client.get("/app/app.js").text
+    assert "sp-up-" in app_js and "sp-dn-" in app_js
+    assert "renderMiniKBarSVG" in app_js
+    assert "wl-table-header" in app_js and "wl-row-inner" in app_js
+    assert "大戶(&gt;" not in app_js
+    assert "/market/intraday?index=" in app_js and "mkt-bi-pos" in app_js
+    assert 'cache: "no-store"' in app_js and "pageshow" in app_js
+
 
 
 

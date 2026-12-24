@@ -204,42 +204,67 @@ window.ChipCharts = (() => {
     ctx.fillStyle = COL.down;
     ctx.fillText(`${loPct.toFixed(1)}%`, W - padR + 4, padT + priceH - 1);
 
-    // 畫分時折線＋填充＋均價線＋紅綠方向量柱＋最新價脈衝點
+    // 畫分時折線＋紅綠雙色分界填充（以昨收 yPrev 為界：上方紅色、下方綠色）＋均價線＋量柱＋最新價脈衝點
     if (pts.length >= 2) {
       const lastPt = pts[pts.length - 1];
       const lastUp = lastPt.price >= prevC;
       const lineCol = lastUp ? COL.up : COL.down;
 
-      const grad = ctx.createLinearGradient(0, padT, 0, padT + priceH);
-      grad.addColorStop(0, lastUp ? "rgba(239,68,68,0.24)" : "rgba(34,197,94,0.24)");
-      grad.addColorStop(1, "rgba(0,0,0,0)");
-      ctx.beginPath();
-      pts.forEach((p, i) => {
-        const x = xOf(i), y = yOf(p.price);
-        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-      });
-      ctx.lineTo(xOf(pts.length - 1), yPrev);
-      ctx.lineTo(xOf(0), yPrev);
-      ctx.closePath();
-      ctx.fillStyle = grad;
-      ctx.fill();
+      const traceLinePath = () => {
+        ctx.beginPath();
+        pts.forEach((p, i) => {
+          const x = xOf(i), y = yOf(p.price);
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        });
+      };
 
-      // 均價線（VWAP 金白色）
+      const traceAreaPath = () => {
+        traceLinePath();
+        ctx.lineTo(xOf(pts.length - 1), yPrev);
+        ctx.lineTo(xOf(0), yPrev);
+        ctx.closePath();
+      };
+
+      // 上半部（高於昨收）：紅色線＋紅色漸層面積
+      ctx.save();
       ctx.beginPath();
-      ctx.strokeStyle = "rgba(245,181,46,0.88)";
+      ctx.rect(padL, padT - 4, plotW + 2, Math.max(0, yPrev - (padT - 4)));
+      ctx.clip();
+      const gradUp = ctx.createLinearGradient(0, padT, 0, yPrev);
+      gradUp.addColorStop(0, "rgba(239,68,68,0.28)");
+      gradUp.addColorStop(1, "rgba(239,68,68,0.03)");
+      traceAreaPath();
+      ctx.fillStyle = gradUp;
+      ctx.fill();
+      traceLinePath();
+      ctx.strokeStyle = COL.up;
+      ctx.lineWidth = 1.9;
+      ctx.stroke();
+      ctx.restore();
+
+      // 下半部（低於昨收）：綠色線＋綠色漸層面積
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(padL, yPrev, plotW + 2, Math.max(0, padT + priceH + 4 - yPrev));
+      ctx.clip();
+      const gradDn = ctx.createLinearGradient(0, yPrev, 0, padT + priceH);
+      gradDn.addColorStop(0, "rgba(34,197,94,0.04)");
+      gradDn.addColorStop(1, "rgba(34,197,94,0.28)");
+      traceAreaPath();
+      ctx.fillStyle = gradDn;
+      ctx.fill();
+      traceLinePath();
+      ctx.strokeStyle = COL.down;
+      ctx.lineWidth = 1.9;
+      ctx.stroke();
+      ctx.restore();
+
+      // 均價線（VWAP 金色）
+      ctx.beginPath();
+      ctx.strokeStyle = "rgba(245,181,46,0.85)";
       ctx.lineWidth = 1.25;
       pts.forEach((p, i) => {
         const x = xOf(i), y = yOf(p.avg_price || p.price);
-        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-      });
-      ctx.stroke();
-
-      // 分時價線
-      ctx.beginPath();
-      ctx.strokeStyle = lineCol;
-      ctx.lineWidth = 1.85;
-      pts.forEach((p, i) => {
-        const x = xOf(i), y = yOf(p.price);
         if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
       });
       ctx.stroke();

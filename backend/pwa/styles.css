@@ -795,6 +795,165 @@ html, body {
   color: var(--text-sub);
   font-size: 13px;
 }
+
+/* 自選股專業看盤大字表列（比照《籌碼大股東》截圖：迷你K棒＋股名代號｜大字股價｜兩行漲跌幅｜紅綠分界即時走勢縮圖） */
+.wl-table-header {
+  display: grid;
+  grid-template-columns: 31% 21% 21% 27%;
+  align-items: center;
+  padding: 9px 12px 7px;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-sub);
+  background: var(--bg);
+}
+.wl-sort-btn {
+  background: none;
+  border: none;
+  color: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 0;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.wl-sort-btn.active {
+  color: var(--gold);
+}
+.wl-swipe-row {
+  position: relative;
+  overflow: hidden;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+}
+.wl-swipe-row .swipe-actions {
+  position: absolute;
+  inset: 0 0 0 auto;
+  display: flex;
+  z-index: 1;
+}
+.wl-swipe-row .swipe-act-btn {
+  width: 62px;
+  border-radius: 0;
+}
+.wl-swipe-row.swiped .wl-row-inner {
+  transform: translateX(-124px);
+}
+.wl-row-inner {
+  position: relative;
+  z-index: 2;
+  display: grid;
+  grid-template-columns: 31% 21% 21% 27%;
+  align-items: center;
+  padding: 11px 12px;
+  background: var(--bg);
+  cursor: pointer;
+  transition: transform 0.2s ease;
+  will-change: transform;
+}
+.wl-row-inner:active {
+  background: var(--bg-elevated);
+}
+.wl-col-stock {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.wl-name {
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--text);
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.wl-code {
+  font-size: 13px;
+  color: var(--text-sub);
+  margin-top: 3px;
+  letter-spacing: 0.2px;
+}
+.wl-col-price {
+  text-align: right;
+  padding-right: 6px;
+  font-size: 21px;
+  font-weight: 700;
+  line-height: 1.15;
+}
+.wl-col-chg {
+  text-align: right;
+  padding-right: 8px;
+  line-height: 1.25;
+}
+.wl-chg-main {
+  font-size: 15px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.wl-chg-pct {
+  font-size: 15px;
+  font-weight: 700;
+  margin-top: 2px;
+  white-space: nowrap;
+}
+.wl-col-spark {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+/* 大盤圖形化籌碼視覺條 */
+.mkt-bar-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 12px;
+  display: grid;
+  gap: 10px;
+}
+.mkt-bar-row {
+  display: grid;
+  grid-template-columns: 64px 1fr 78px;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.mkt-bi-track {
+  position: relative;
+  height: 12px;
+  background: var(--bg-elevated);
+  border-radius: 999px;
+  overflow: hidden;
+}
+.mkt-bi-mid {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: rgba(148, 163, 184, 0.45);
+}
+.mkt-bi-pos {
+  position: absolute;
+  left: 50%;
+  top: 1px;
+  bottom: 1px;
+  background: linear-gradient(90deg, #ef4444, #f87171);
+  border-radius: 0 999px 999px 0;
+}
+.mkt-bi-neg {
+  position: absolute;
+  right: 50%;
+  top: 1px;
+  bottom: 1px;
+  background: linear-gradient(270deg, #22c55e, #4ade80);
+  border-radius: 999px 0 0 999px;
+}
 .spinner {
   width: 28px;
   height: 28px;

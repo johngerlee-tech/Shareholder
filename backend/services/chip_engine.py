@@ -32,7 +32,7 @@ from models.schemas import (
     WeeklyChipHistoryPointDTO,
 )
 from scrapers.gov_major_scraper import fetch_dj_ranking, sync_gov_bank_day
-from scrapers.tdcc_scraper import TDCC_LEVEL_LABELS, TDCC_LEVEL_MIN_LOTS
+from scrapers.tdcc_scraper import TDCC_LEVEL_LABELS, TDCC_LEVEL_MIN_LOTS, sync_tdcc_major_history_from_norway
 from services.cache import cache_service
 
 
@@ -741,6 +741,31 @@ def compute_rankings(
     ]
     eligible_ids = [s.stock_id for s in eligible_stocks]
 
+    # 千張大股東排行冷啟動保護：若正式庫上週千張資料不足 500 檔，立即單次同步全市場（~1,983 檔）確保即時出現真實週增減%
+    if dimension == "tdcc_major" and db.bind is not None and db.bind.dialect.name == "postgresql":
+        tdcc_top2 = [
+            r[0]
+            for r in db.query(WeeklyTDCCChip.data_date)
+            .distinct()
+            .order_by(WeeklyTDCCChip.data_date.desc())
+            .limit(2)
+            .all()
+        ]
+        need_full_prev = len(tdcc_top2) < 2
+        if not need_full_prev:
+            prev_cnt = (
+                db.query(WeeklyTDCCChip.stock_id)
+                .filter(WeeklyTDCCChip.data_date == tdcc_top2[1], WeeklyTDCCChip.level == 15)
+                .distinct()
+                .count()
+            )
+            need_full_prev = prev_cnt < 500
+        if need_full_prev:
+            try:
+                sync_tdcc_major_history_from_norway(db, weeks=4)
+            except Exception:
+                pass
+
     tdcc_map = (
         _batch_tdcc_summaries(db, eligible_ids, major_threshold_lots=major_threshold_lots, weeks=2)
         if dimension == "tdcc_major"
@@ -1106,6 +1131,12 @@ def compute_rankings(
                     "target_tab": "chips",
                 }
             )
+
+    # 千張大股東週增減排行：當市場已有真實變動標的（>=10 檔）時，過濾掉 0.00% 無變動標的，讓榜首與前 50 名全為真實增持／減持股
+    if dimension == "tdcc_major":
+        movers = [c for c in candidates if (c["primary_value"] > 0.0001 if want_buy else c["primary_value"] < -0.0001)]
+        if len(movers) >= 10:
+            candidates = movers
 
     reverse = True if dimension in ("foreign_streak", "trust_streak") else (sort_order.lower() != "asc")
     candidates.sort(key=lambda x: x["sort_key"], reverse=reverse)

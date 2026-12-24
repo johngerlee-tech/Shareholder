@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
@@ -96,8 +96,10 @@ from services.realtime_and_news import (
     fetch_batch_intraday_sparklines,
     fetch_batch_realtime_quotes,
     fetch_intraday_data,
+    fetch_market_intraday,
     fetch_media_news,
     fetch_multi_interval_kline,
+    is_taiwan_market_open,
 )
 
 router = APIRouter()
@@ -310,24 +312,40 @@ def admin_put_permissions(
 
 @router.get("/quotes/batch", tags=["Realtime"])
 def get_batch_realtime_quotes(
-    ids: str = Query("", description="逗號分隔之股票代碼清單（最多 40 檔），同時回傳即時加權與櫃買指數"),
+    response: Response,
+    ids: str = Query("", description="逗號分隔之股票代碼清單（最多 50 檔），同時回傳即時加權與櫃買指數"),
     db: Session = Depends(get_db),
 ):
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     id_list = [x.strip() for x in ids.split(",") if x.strip()]
     return fetch_batch_realtime_quotes(db, id_list)
 
 
 @router.get("/quotes/sparklines", tags=["Realtime"])
 def get_batch_intraday_sparklines(
-    ids: str = Query("", description="逗號分隔之股票代碼清單（最多 50 檔），回傳當日 5 分鐘即時走勢縮圖"),
+    response: Response,
+    ids: str = Query("", description="逗號分隔之股票代碼清單（最多 50 檔），回傳當日即時分時走勢縮圖與當日 OHLC"),
     db: Session = Depends(get_db),
 ):
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     id_list = [x.strip() for x in ids.split(",") if x.strip()]
     return fetch_batch_intraday_sparklines(db, id_list)
 
 
+@router.get("/market/intraday", tags=["Market"])
+def get_market_intraday_chart(
+    response: Response,
+    index: str = Query("TAIEX", pattern="^(TAIEX|TPEx|TPEX|OTC)$"),
+    db: Session = Depends(get_db),
+):
+    """取得加權指數（TAIEX）或櫃買指數（TPEx）盤中 1 分鐘即時走勢圖與即時行情"""
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    return fetch_market_intraday(db, index_code=index)
+
+
 @router.get("/market/overview", response_model=MarketOverviewDTO, tags=["Market"])
-def get_market_overview(db: Session = Depends(get_db)):
+def get_market_overview(response: Response, db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     is_pg = engine.dialect.name == "postgresql"
     cache_key = "market:overview:live" if is_pg else "market:overview"
     cached = cache_service.get_json(cache_key)
@@ -343,11 +361,13 @@ def get_market_overview(db: Session = Depends(get_db)):
     taiex_close = row.taiex_close
     taiex_change = row.taiex_change
     taiex_change_pct = row.taiex_change_pct
+    taiex_volume_billion = row.taiex_volume_billion
     tpex_close = row.tpex_close
     tpex_change = row.tpex_change
     tpex_change_pct = row.tpex_change_pct
+    tpex_volume_billion = row.tpex_volume_billion
 
-    # 雲端正式環境：即時覆寫官方 TWSE MIS 大盤／櫃買即時點數與日期，早上開盤一打開就是今天最新即時狀態！
+    # 雲端正式環境：即時覆寫鉅亨網／TWSE MIS 大盤與櫃買即時點數、成交額（億元）與日期，盤中打開即見最新跳動！
     if is_pg:
         try:
             from datetime import date as _date
@@ -358,6 +378,8 @@ def get_market_overview(db: Session = Depends(get_db)):
                 taiex_close = tx["price"]
                 taiex_change = tx["change"]
                 taiex_change_pct = tx["change_pct"]
+                if tx.get("volume_billion", 0) > 0:
+                    taiex_volume_billion = tx["volume_billion"]
                 if tx.get("trade_date"):
                     try:
                         live_d = _date.fromisoformat(tx["trade_date"])
@@ -369,6 +391,8 @@ def get_market_overview(db: Session = Depends(get_db)):
                 tpex_close = tp["price"]
                 tpex_change = tp["change"]
                 tpex_change_pct = tp["change_pct"]
+                if tp.get("volume_billion", 0) > 0:
+                    tpex_volume_billion = tp["volume_billion"]
         except Exception:
             pass
 
@@ -378,11 +402,11 @@ def get_market_overview(db: Session = Depends(get_db)):
         taiex_close=taiex_close,
         taiex_change=taiex_change,
         taiex_change_pct=taiex_change_pct,
-        taiex_volume_billion=row.taiex_volume_billion,
+        taiex_volume_billion=taiex_volume_billion,
         tpex_close=tpex_close,
         tpex_change=tpex_change,
         tpex_change_pct=tpex_change_pct,
-        tpex_volume_billion=row.tpex_volume_billion,
+        tpex_volume_billion=tpex_volume_billion,
         advancing_count=row.advancing_count,
         declining_count=row.declining_count,
         unchanged_count=row.unchanged_count,
@@ -397,7 +421,8 @@ def get_market_overview(db: Session = Depends(get_db)):
         tx_foreign_oi_change=row.tx_foreign_oi_change,
         mtx_retail_ratio_pct=row.mtx_retail_ratio_pct,
     )
-    cache_service.set_json(cache_key, dto.model_dump(mode="json"), ttl_seconds=8 if is_pg else 120)
+    ttl = (3 if is_taiwan_market_open() else 15) if is_pg else 120
+    cache_service.set_json(cache_key, dto.model_dump(mode="json"), ttl_seconds=ttl)
     return dto
 
 
