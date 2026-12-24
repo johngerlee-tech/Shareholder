@@ -29,7 +29,11 @@ from scrapers.route1_official_scraper import (
     sync_taifex_futures_chips,
     sync_tpex_emerging_prices,
 )
-from scrapers.tdcc_scraper import sync_tdcc_major_history_from_norway, sync_tdcc_weekly_data
+from scrapers.tdcc_scraper import (
+    sync_tdcc_major_history_from_bundle,
+    sync_tdcc_major_history_from_norway,
+    sync_tdcc_weekly_data,
+)
 from scrapers.twse_tpex_scraper import (
     sync_tpex_daily_prices,
     sync_tpex_institutional,
@@ -118,6 +122,7 @@ def _run_catchup_worker(
                 _safe_run("sbl", sync_twse_sbl, db)
             if include_tdcc:
                 _safe_run("tdcc", sync_tdcc_weekly_data, db)
+                _safe_run("tdcc_bundle_1000", sync_tdcc_major_history_from_bundle, db, 6)
                 _safe_run("tdcc_norway_1000", sync_tdcc_major_history_from_norway, db, 4)
                 _safe_run("tdcc_prev_week", backfill_prev_week_tdcc_top_stocks, db, 160)
             if sync_fundamentals:

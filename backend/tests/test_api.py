@@ -1090,16 +1090,18 @@ def test_institutional_precision_gov_bank_and_major_broker_rankings(client: Test
     assert g5.json()["items"][0]["primary_value"] == 829091.0  # 598,904 + 230,187
     assert g_sell.json()["items"][0]["stock_id"] == "2317"
 
-    # 4. 驗證精誠 JustData 主力買賣超 HTML 解析與 major_broker_net API 排行
+    # 4. 驗證精誠 JustData 主力買賣超 HTML 解析與 major_broker_net API 排行（並自動過濾 ETF／債券 ETF）
     dj_html = """
     <div>日期：12/23</div>
     <table>
-      <tr><td>1</td><td><a href="javascript:Link2Stk('2330')">2330 台積電</a></td><td>1,085.0</td><td>+15.0</td><td>+1.40%</td><td>25,178</td><td>11,875</td><td>13,303</td></tr>
-      <tr><td>2</td><td><a href="javascript:Link2Stk('2454')">2454 聯發科</a></td><td>1,350.0</td><td>+20.0</td><td>+1.50%</td><td>14,990</td><td>4,972</td><td>10,018</td></tr>
+      <tr><td>1</td><td><a href="javascript:Link2Stk('00937B')">00937B 群益ESG投等債20+</a></td><td>15.8</td><td>+0.1</td><td>+0.60%</td><td>50,000</td><td>10,000</td><td>40,000</td></tr>
+      <tr><td>2</td><td><a href="javascript:Link2Stk('0050')">0050 元大台灣50</a></td><td>195.0</td><td>+2.0</td><td>+1.03%</td><td>45,000</td><td>15,000</td><td>30,000</td></tr>
+      <tr><td>3</td><td><a href="javascript:Link2Stk('2330')">2330 台積電</a></td><td>1,085.0</td><td>+15.0</td><td>+1.40%</td><td>25,178</td><td>11,875</td><td>13,303</td></tr>
+      <tr><td>4</td><td><a href="javascript:Link2Stk('2454')">2454 聯發科</a></td><td>1,350.0</td><td>+20.0</td><td>+1.50%</td><td>14,990</td><td>4,972</td><td>10,018</td></tr>
     </table>
     """
     dj_dt, dj_rows = parse_dj_ranking_html(dj_html, default_year=2026)
-    assert dj_dt == date(2026, 12, 23) and len(dj_rows) == 2 and dj_rows[0]["net_lots"] == 13303
+    assert dj_dt == date(2026, 12, 23) and len(dj_rows) == 4 and dj_rows[2]["net_lots"] == 13303
 
     monkeypatch.setattr(
         "services.chip_engine.fetch_dj_ranking",
@@ -1113,6 +1115,7 @@ def test_institutional_precision_gov_bank_and_major_broker_rankings(client: Test
     assert mj.status_code == 200
     mj_items = mj.json()["items"]
     assert len(mj_items) == 2
+    assert all(not it["stock_id"].startswith("0") and len(it["stock_id"]) == 4 for it in mj_items)
     assert mj_items[0]["stock_id"] == "2330" and mj_items[0]["primary_value"] == 13303.0
     assert mj_items[0]["primary_label"] == "主力5日"
 
@@ -1155,6 +1158,18 @@ def test_norway_tdcc_1000_cnyes_realtime_market_intraday_and_watchlist_v16(clien
         assert synced >= 1
         prev_row = db.query(WeeklyTDCCChip).filter_by(stock_id="2330", data_date=date(2026, 12, 11), level=15).first()
         assert prev_row is not None and abs(prev_row.ratio_pct - 79.89) < 0.01
+
+        # 驗證本機壓縮基準檔（27 KB，全市場 1,983 檔）秒補不靠外網且精準寫入
+        from scrapers.tdcc_scraper import sync_tdcc_major_history_from_bundle
+        db.query(WeeklyTDCCChip).filter(
+            WeeklyTDCCChip.stock_id == "2330",
+            WeeklyTDCCChip.data_date == date(2026, 12, 11),
+            WeeklyTDCCChip.level == 15,
+        ).delete()
+        db.commit()
+        assert sync_tdcc_major_history_from_bundle(db, weeks=6) >= 1
+        b_row = db.query(WeeklyTDCCChip).filter_by(stock_id="2330", data_date=date(2026, 12, 11), level=15).first()
+        assert b_row is not None and abs(b_row.ratio_pct - 84.15) < 0.05
     finally:
         db.close()
 

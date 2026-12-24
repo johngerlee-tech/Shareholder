@@ -5,7 +5,9 @@ import urllib.parse
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+# pyrefly: ignore[missing-import]
 import httpx
+# pyrefly: ignore[missing-import]
 from sqlalchemy.orm import Session
 
 from models.entities import DailyPrice, MarketOverview, Stock, StockNews

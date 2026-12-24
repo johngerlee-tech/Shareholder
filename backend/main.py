@@ -11,6 +11,7 @@ from api.routes import router
 from config import get_settings
 from database import SessionLocal, engine, init_db
 from scrapers.scheduler import create_scheduler
+from scrapers.tdcc_scraper import sync_tdcc_major_history_from_bundle
 from seed_data import seed_sample_database
 from services.auto_sync import maybe_trigger_daily_catchup
 from services.history_sync import purge_demo_seed_data
@@ -21,11 +22,15 @@ async def lifespan(_app: FastAPI):
     settings = get_settings()
     init_db()
     if engine.dialect.name == "postgresql":
-        # 雲端正式庫：自動清除任何殘留模擬假種子，並於背景檢查補更至今日最新真實資料
+        # 雲端正式庫：自動清除任何殘留模擬假種子，秒速補齊全市場前週千張集保基準，並於背景檢查補更至今日最新真實資料
         db = SessionLocal()
         try:
             res = purge_demo_seed_data(db, only_if_detected=True)
             purged = bool(res.get("purged"))
+            try:
+                sync_tdcc_major_history_from_bundle(db, weeks=6)
+            except Exception:
+                pass
         finally:
             db.close()
         maybe_trigger_daily_catchup(include_tdcc=purged, force=purged)

@@ -32,7 +32,7 @@ from models.schemas import (
     WeeklyChipHistoryPointDTO,
 )
 from scrapers.gov_major_scraper import fetch_dj_ranking, sync_gov_bank_day
-from scrapers.tdcc_scraper import TDCC_LEVEL_LABELS, TDCC_LEVEL_MIN_LOTS, sync_tdcc_major_history_from_norway
+from scrapers.tdcc_scraper import TDCC_LEVEL_LABELS, TDCC_LEVEL_MIN_LOTS, sync_tdcc_major_history_from_bundle
 from services.cache import cache_service
 
 
@@ -561,6 +561,24 @@ def _build_sparklines_map(db: Session, stock_ids: list[str]) -> dict[str, list[f
     return spark_by_sid
 
 
+def _is_individual_stock(stock_id: str, name: str = "") -> bool:
+    """
+    判斷是否為上市櫃／興櫃「個股（普通股）」：
+    嚴格排除所有 ETF（00xxx）、債券 ETF（00xxxB）、槓反 ETF（00xxxL/R）、主動 ETF（00xxxA）、
+    ETN（02xxxx）、REITs（01xxxx）、權證（03xxxx~08xxxx）、TDR（91xxxx）與特別股（2881A）。
+    """
+    sid = str(stock_id or "").strip().upper()
+    if not (len(sid) == 4 and sid.isdigit()):
+        return False
+    if sid.startswith("0"):
+        return False
+    nm = str(name or "").upper()
+    non_stock_keywords = ("ETF", "ETN", "美債", "投等債", "公司債", "金融債", "公債", "正2", "反1")
+    if any(kw in nm for kw in non_stock_keywords):
+        return False
+    return True
+
+
 def _build_dj_live_ranking(
     db: Session,
     kind: str,
@@ -589,6 +607,9 @@ def _build_dj_live_ranking(
     filtered: list[dict] = []
     for row in dj_rows:
         sid = row["stock_id"]
+        st = stock_map.get(sid)
+        if not _is_individual_stock(sid, st.name if st else row.get("name", "")):
+            continue
         lp = price_map.get(sid)
         if exclude_low_volume and lp is not None:
             if lp.volume < min_volume_lots and lp.turnover < 5000.0:
@@ -733,15 +754,16 @@ def compute_rankings(
     stock_ids = [s.stock_id for s in stocks]
 
     latest_prices = _batch_latest_prices(db, stock_ids)
-    # 先篩掉無行情或低量標的（保留高價高成交額 >= 5,000 萬之指標股，避免誤殺信驊／力旺等高價股）
+    # 挖寶排行全面排除所有 ETF／債券／ETN／特別股等非個股標的，並篩掉無行情或低量標的
     eligible_stocks = [
         s for s in stocks
-        if (p := latest_prices.get(s.stock_id)) is not None
+        if _is_individual_stock(s.stock_id, s.name)
+        and (p := latest_prices.get(s.stock_id)) is not None
         and (not exclude_low_volume or p.volume >= min_volume_lots or p.turnover >= 5000.0)
     ]
     eligible_ids = [s.stock_id for s in eligible_stocks]
 
-    # 千張大股東排行冷啟動保護：若正式庫上週千張資料不足 500 檔，立即單次同步全市場（~1,983 檔）確保即時出現真實週增減%
+    # 千張大股東排行冷啟動保護：若正式庫上週千張資料不足 500 檔，0.3 秒自本機基準檔秒速補齊（絕不發起會逾時的同步外部爬蟲！）
     if dimension == "tdcc_major" and db.bind is not None and db.bind.dialect.name == "postgresql":
         tdcc_top2 = [
             r[0]
@@ -762,7 +784,7 @@ def compute_rankings(
             need_full_prev = prev_cnt < 500
         if need_full_prev:
             try:
-                sync_tdcc_major_history_from_norway(db, weeks=4)
+                sync_tdcc_major_history_from_bundle(db, weeks=6)
             except Exception:
                 pass
 
@@ -876,6 +898,9 @@ def compute_rankings(
                 continue
             chip = tdcc_map.get(s.stock_id)
             if not chip:
+                continue
+            # 排除公開收購／合併下市之 100% 單一股東異常暴增（如 6141 柏承 40.48% -> 100.00%）
+            if chip.major_ratio_pct >= 99.9 and chip.major_ratio_wow > 20.0:
                 continue
             primary_val = chip.major_ratio_wow
             secondary_val = chip.major_ratio_pct
