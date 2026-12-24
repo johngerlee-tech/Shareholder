@@ -42,11 +42,11 @@ def _finmind_get(dataset: str, stock_id: str, start_date: str) -> list[dict]:
     base_params = {"dataset": dataset, "data_id": stock_id, "start_date": start_date}
 
     def _do_req(use_token: bool) -> tuple[int, dict]:
-        params = dict(base_params)
+        req_headers = dict(HTTP_HEADERS)
         if use_token and token:
-            params["token"] = token
-        with httpx.Client(timeout=12.0, headers=HTTP_HEADERS) as client:
-            r = client.get(FINMIND_URL, params=params)
+            req_headers["Authorization"] = f"Bearer {token}"
+        with httpx.Client(timeout=12.0, headers=req_headers) as client:
+            r = client.get(FINMIND_URL, params=base_params)
             try:
                 body = r.json()
             except Exception:
@@ -59,12 +59,15 @@ def _finmind_get(dataset: str, stock_id: str, start_date: str) -> list[dict]:
         status_code, body = _do_req(use_tok)
         if status_code == 200 and body.get("status") == 200:
             rows = body.get("data") or []
+        elif status_code == 403:
+            # 403 可能為 FinMind 暫時 IP 防護封鎖，避免重試延長封鎖時間
+            logger.warning("FinMind %s returned 403 for %s (msg=%s)", dataset, stock_id, body.get("msg"))
         elif use_tok:
             logger.warning(
                 "FinMind %s rejected token for %s (http=%s, status=%s, msg=%s); falling back to anonymous request",
                 dataset, stock_id, status_code, body.get("status"), body.get("msg"),
             )
-            if status_code in (400, 401, 402, 403):
+            if status_code in (400, 401, 402):
                 cache_service.set_json("finmind:bad_token", True, ttl_seconds=600)
             status_code2, body2 = _do_req(False)
             if status_code2 == 200 and body2.get("status") == 200:

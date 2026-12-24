@@ -237,17 +237,17 @@ def _finmind_query(dataset: str, stock_id: str, start_date: str) -> list[dict]:
         token = token[7:].strip()
     base_params = {"dataset": dataset, "data_id": stock_id, "start_date": start_date}
     try:
-        with httpx.Client(timeout=12.0, headers=HTTP_HEADERS) as client:
-            params = dict(base_params)
-            if token:
-                params["token"] = token
-            r = client.get(FINMIND_URL, params=params)
+        req_headers = dict(HTTP_HEADERS)
+        if token:
+            req_headers["Authorization"] = f"Bearer {token}"
+        with httpx.Client(timeout=12.0, headers=req_headers) as client:
+            r = client.get(FINMIND_URL, params=base_params)
             if r.status_code == 200:
                 body = r.json()
                 if body.get("status") == 200:
                     return body.get("data") or []
-            if token:
-                r2 = client.get(FINMIND_URL, params=base_params)
+            if token and r.status_code != 403:
+                r2 = client.get(FINMIND_URL, params=base_params, headers=HTTP_HEADERS)
                 if r2.status_code == 200:
                     body2 = r2.json()
                     if body2.get("status") == 200:

@@ -1731,14 +1731,13 @@ def compute_broker_daily_report(
     if fm_token and latest_p and not cache_service.get_json("finmind:broker_sponsor_denied"):
         try:
             start_d = (latest_p.trade_date - timedelta(days=max(days * 2, 5))).isoformat()
-            with httpx.Client(timeout=15.0) as client:
+            with httpx.Client(timeout=15.0, headers={"Authorization": f"Bearer {fm_token}"}) as client:
                 r = client.get(
                     "https://api.finmindtrade.com/api/v4/data",
                     params={
                         "dataset": "TaiwanStockTradingDailyReport",
                         "data_id": stock_id,
                         "start_date": start_d,
-                        "token": fm_token,
                     },
                 )
                 body = r.json() if r.status_code == 200 else {}
@@ -1865,14 +1864,13 @@ def compute_broker_main_force_series(
     if fm_token and bars and not cache_service.get_json("finmind:broker_sponsor_denied"):
         start_d = str(bars[0]["time"])[:10]
         try:
-            with httpx.Client(timeout=18.0) as client:
+            with httpx.Client(timeout=18.0, headers={"Authorization": f"Bearer {fm_token}"}) as client:
                 r = client.get(
                     "https://api.finmindtrade.com/api/v4/data",
                     params={
                         "dataset": "TaiwanStockTradingDailyReport",
                         "data_id": stock_id,
                         "start_date": start_d,
-                        "token": fm_token,
                     },
                 )
                 body = r.json() if r.status_code == 200 else {}
