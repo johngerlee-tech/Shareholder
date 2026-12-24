@@ -93,6 +93,20 @@ def _latest_complete_price_date(db, market: str, min_rows: int):
     return row[0] if row else None
 
 
+def _safe_run(name: str, fn, *args, **kwargs):
+    """安全執行單一爬蟲步驟：紀錄例外並回滾 DB session，避免單一官方端點異常中斷整輪自動補更"""
+    try:
+        return fn(*args, **kwargs)
+    except Exception:
+        logger.exception("Auto-catchup step '%s' failed", name)
+        if args and hasattr(args[0], "rollback"):
+            try:
+                args[0].rollback()
+            except Exception:
+                pass
+        return None
+
+
 def _run_catchup_worker(
     sync_prices: bool = True,
     sync_market_ov: bool = False,
@@ -219,6 +233,11 @@ def maybe_trigger_daily_catchup(include_tdcc: bool = False, force: bool = False)
                     if now_tw.weekday() < 5 and hm >= 1435:
                         if twse_price_d < now_tw.date() or (tpex_price_d is None or tpex_price_d < now_tw.date()):
                             need_prices = True
+                            if hm >= 1535:
+                                need_market_ov = True
+                                need_inst = True
+                            if hm >= 2100:
+                                need_margin = True
                         if emg_price_d is None or emg_price_d < now_tw.date():
                             need_emerging = True
                     if emg_cnt < 50:

@@ -1523,6 +1523,15 @@ def test_pre_launch_qa_zero_fake_data_isolation_tpex_and_dj_brokers(client: Test
     assert client.delete(f"/api/v1/tracked-brokers/{ba.json()['id']}", headers=ha).status_code == 200
     assert len(client.get("/api/v1/tracked-brokers", headers=hb).json()) == 1
 
+    # 7. auto_sync._safe_run 與 FinMind token 清理輔助函式驗證
+    from services.auto_sync import _safe_run
+    from services.fundamentals_service import _clean_finmind_token
+
+    assert _safe_run("ok_step", lambda x: x + 1, 41) == 42
+    assert _safe_run("fail_step", lambda: (_ for _ in ()).throw(RuntimeError("boom"))) is None
+    assert _clean_finmind_token('  "Bearer abc123"  ') == "abc123"
+
+
 
 
 

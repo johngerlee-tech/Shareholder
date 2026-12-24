@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from config import get_settings
 from models.entities import (
+    BrokerBranchTrade,
     DailyInstitutional,
     DailyPrice,
     MarketOverview,
@@ -231,16 +232,26 @@ def fetch_twse_stock_day_fallback(
 
 def _finmind_query(dataset: str, stock_id: str, start_date: str) -> list[dict]:
     settings = get_settings()
-    params = {"dataset": dataset, "data_id": stock_id, "start_date": start_date}
-    if settings.finmind_token:
-        params["token"] = settings.finmind_token
+    token = (settings.finmind_token or "").strip().strip('"').strip("'")
+    if token.lower().startswith("bearer "):
+        token = token[7:].strip()
+    base_params = {"dataset": dataset, "data_id": stock_id, "start_date": start_date}
     try:
         with httpx.Client(timeout=12.0, headers=HTTP_HEADERS) as client:
+            params = dict(base_params)
+            if token:
+                params["token"] = token
             r = client.get(FINMIND_URL, params=params)
             if r.status_code == 200:
                 body = r.json()
                 if body.get("status") == 200:
                     return body.get("data") or []
+            if token:
+                r2 = client.get(FINMIND_URL, params=base_params)
+                if r2.status_code == 200:
+                    body2 = r2.json()
+                    if body2.get("status") == 200:
+                        return body2.get("data") or []
     except Exception as exc:
         logger.debug("FinMind %s error for %s: %s", dataset, stock_id, exc)
     return []
@@ -249,8 +260,27 @@ def _finmind_query(dataset: str, stock_id: str, start_date: str) -> list[dict]:
 def purge_demo_seed_data(db: Session, only_if_detected: bool = True) -> dict[str, int]:
     """
     偵測並清除早期開發種子（seed_data.py）遺留的模擬假歷史數據：
-    特徵：2330 在 2026-12-18 收盤為模擬值 1085.0 且資料庫已混入真實大於 1500 元的資料（或強制清理）。
+    特徵：2330 在 2026-12-18 收盤為模擬值 1085.0 且資料庫已混入真實大於 1500 元的資料（或強制清理）；
+    並額外檢查殘留的模擬券商分點種子（2330 avg_price 約 1076 元）。
     """
+    cutoff = date(2026, 12, 18)
+    # 永遠檢查並清除早期 seed_data.py 殘留在 broker_branch_trades 的假分點列
+    fake_broker_2330 = (
+        db.query(BrokerBranchTrade)
+        .filter(
+            BrokerBranchTrade.stock_id == "2330",
+            BrokerBranchTrade.avg_price >= 1000.0,
+            BrokerBranchTrade.avg_price <= 1150.0,
+        )
+        .first()
+    )
+    broker_del = 0
+    if fake_broker_2330 is not None or not only_if_detected:
+        broker_del = db.query(BrokerBranchTrade).filter(BrokerBranchTrade.trade_date <= cutoff).delete()
+        if broker_del:
+            db.commit()
+            logger.info("Purged legacy demo BrokerBranchTrade rows: %d", broker_del)
+
     if only_if_detected:
         fake_2330 = (
             db.query(DailyPrice)
@@ -261,9 +291,8 @@ def purge_demo_seed_data(db: Session, only_if_detected: bool = True) -> dict[str
         is_fake_price = fake_2330 is not None and abs(fake_2330.close - 1085.0) < 0.5
         is_fake_ov = fake_ov is not None and abs(fake_ov.taiex_close - 23482.65) < 0.5
         if not (is_fake_price or is_fake_ov):
-            return {"purged": 0}
+            return {"purged": 0, "brokers_deleted": broker_del}
 
-    cutoff = date(2026, 12, 18)
     dp_del = db.query(DailyPrice).filter(DailyPrice.trade_date <= cutoff).delete()
     di_del = db.query(DailyInstitutional).filter(DailyInstitutional.trade_date <= cutoff).delete()
     ov_del = db.query(MarketOverview).filter(MarketOverview.trade_date <= cutoff).delete()
@@ -278,8 +307,8 @@ def purge_demo_seed_data(db: Session, only_if_detected: bool = True) -> dict[str
     db.commit()
     _HISTORY_SYNCED_AT.clear()
     logger.info(
-        "Purged demo seed rows: prices=%d, inst=%d, overview=%d, tdcc=%d, news=%d",
-        dp_del, di_del, ov_del, tdcc_del, news_del,
+        "Purged demo seed rows: prices=%d, inst=%d, overview=%d, tdcc=%d, news=%d, brokers=%d",
+        dp_del, di_del, ov_del, tdcc_del, news_del, broker_del,
     )
     return {
         "purged": 1,
@@ -288,6 +317,7 @@ def purge_demo_seed_data(db: Session, only_if_detected: bool = True) -> dict[str
         "overview_deleted": ov_del,
         "tdcc_deleted": tdcc_del,
         "news_deleted": news_del,
+        "brokers_deleted": broker_del,
     }
 
 

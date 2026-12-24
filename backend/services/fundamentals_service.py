@@ -23,21 +23,59 @@ CNYES_HISTORY_URL = "https://ws.api.cnyes.com/ws/api/v1/charting/history"
 TAIPEI_TZ = timezone(timedelta(hours=8))
 
 
+def _clean_finmind_token(raw_token: str | None) -> str:
+    tok = (raw_token or "").strip().strip('"').strip("'")
+    if tok.lower().startswith("bearer "):
+        tok = tok[7:].strip()
+    return tok
+
+
 def _finmind_get(dataset: str, stock_id: str, start_date: str) -> list[dict]:
+    raw_cache_key = f"finmind:raw:{dataset}:{stock_id}:{start_date}"
+    cached_rows = cache_service.get_json(raw_cache_key)
+    if cached_rows is not None:
+        return cached_rows
+
     settings = get_settings()
-    params = {"dataset": dataset, "data_id": stock_id, "start_date": start_date}
-    if settings.finmind_token:
-        params["token"] = settings.finmind_token
-    try:
+    token = _clean_finmind_token(settings.finmind_token)
+    skip_token = bool(token and cache_service.get_json("finmind:bad_token"))
+    base_params = {"dataset": dataset, "data_id": stock_id, "start_date": start_date}
+
+    def _do_req(use_token: bool) -> tuple[int, dict]:
+        params = dict(base_params)
+        if use_token and token:
+            params["token"] = token
         with httpx.Client(timeout=12.0, headers=HTTP_HEADERS) as client:
             r = client.get(FINMIND_URL, params=params)
-            if r.status_code == 200:
+            try:
                 body = r.json()
-                if body.get("status") == 200:
-                    return body.get("data") or []
+            except Exception:
+                body = {}
+            return r.status_code, body
+
+    rows: list[dict] = []
+    try:
+        use_tok = bool(token and not skip_token)
+        status_code, body = _do_req(use_tok)
+        if status_code == 200 and body.get("status") == 200:
+            rows = body.get("data") or []
+        elif use_tok:
+            logger.warning(
+                "FinMind %s rejected token for %s (http=%s, status=%s, msg=%s); falling back to anonymous request",
+                dataset, stock_id, status_code, body.get("status"), body.get("msg"),
+            )
+            if status_code in (400, 401, 402, 403):
+                cache_service.set_json("finmind:bad_token", True, ttl_seconds=600)
+            status_code2, body2 = _do_req(False)
+            if status_code2 == 200 and body2.get("status") == 200:
+                rows = body2.get("data") or []
     except Exception as exc:
         logger.debug("FinMind %s fetch failed for %s: %s", dataset, stock_id, exc)
-    return []
+
+    if rows:
+        ttl = 7200 if dataset == "TaiwanStockPrice" else 43200
+        cache_service.set_json(raw_cache_key, rows, ttl_seconds=ttl)
+    return rows
 
 
 def _monthly_close_map(db: Session, stock_id: str) -> dict[str, float]:
@@ -208,7 +246,7 @@ def fetch_earnings_series(db: Session, stock_id: str, mode: str = "quarter") -> 
     if cached:
         return cached
 
-    rows = _finmind_get("TaiwanStockFinancialStatements", stock_id, start_date="2021-01-01")
+    rows = _finmind_get("TaiwanStockFinancialStatements", stock_id, start_date="2015-01-01")
     month_prices = _monthly_close_map(db, stock_id)
     fallback_p = _latest_stock_price(db, stock_id)
 
@@ -220,6 +258,8 @@ def fetch_earnings_series(db: Session, stock_id: str, mode: str = "quarter") -> 
         if len(d_str) < 7:
             continue
         y = int(d_str[:4])
+        if y < 2021:
+            continue
         m = int(d_str[5:7])
         q = (m - 1) // 3 + 1
         q_key = f"{y}Q{q}"

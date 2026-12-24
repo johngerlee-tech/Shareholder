@@ -1722,9 +1722,13 @@ def compute_broker_daily_report(
     )
     ref_date = latest_p.trade_date if latest_p else None
 
-    # 1. 若已設定 FinMind Token（Sponsor 方案），優先抓 FinMind 真實分點日報
+    # 1. 若已設定 FinMind Token（Sponsor 方案），優先抓 FinMind 真實分點日報；
+    #    若免費註冊帳號回傳 400/401/402/403，快取拒絕標記 6 小時，避免浪費免費配額與拖慢回應。
     settings = get_settings()
-    if settings.finmind_token and latest_p:
+    fm_token = (settings.finmind_token or "").strip().strip('"').strip("'")
+    if fm_token.lower().startswith("bearer "):
+        fm_token = fm_token[7:].strip()
+    if fm_token and latest_p and not cache_service.get_json("finmind:broker_sponsor_denied"):
         try:
             start_d = (latest_p.trade_date - timedelta(days=max(days * 2, 5))).isoformat()
             with httpx.Client(timeout=15.0) as client:
@@ -1734,11 +1738,14 @@ def compute_broker_daily_report(
                         "dataset": "TaiwanStockTradingDailyReport",
                         "data_id": stock_id,
                         "start_date": start_d,
-                        "token": settings.finmind_token,
+                        "token": fm_token,
                     },
                 )
-                if r.status_code == 200 and r.json().get("status") == 200:
-                    raw = r.json().get("data") or []
+                body = r.json() if r.status_code == 200 else {}
+                if r.status_code in (400, 401, 402, 403) or (r.status_code == 200 and body.get("status") != 200):
+                    cache_service.set_json("finmind:broker_sponsor_denied", True, ttl_seconds=21600)
+                elif r.status_code == 200 and body.get("status") == 200:
+                    raw = body.get("data") or []
                     if raw:
                         distinct_dates = sorted({x["date"] for x in raw})[-days:]
                         date_set = set(distinct_dates)
@@ -1851,8 +1858,11 @@ def compute_broker_main_force_series(
 
     top_n = top_n if top_n in (3, 5, 10, 15, 20) else 3
     settings = get_settings()
+    fm_token = (settings.finmind_token or "").strip().strip('"').strip("'")
+    if fm_token.lower().startswith("bearer "):
+        fm_token = fm_token[7:].strip()
 
-    if settings.finmind_token and bars:
+    if fm_token and bars and not cache_service.get_json("finmind:broker_sponsor_denied"):
         start_d = str(bars[0]["time"])[:10]
         try:
             with httpx.Client(timeout=18.0) as client:
@@ -1862,11 +1872,14 @@ def compute_broker_main_force_series(
                         "dataset": "TaiwanStockTradingDailyReport",
                         "data_id": stock_id,
                         "start_date": start_d,
-                        "token": settings.finmind_token,
+                        "token": fm_token,
                     },
                 )
-                if r.status_code == 200 and r.json().get("status") == 200:
-                    raw = r.json().get("data") or []
+                body = r.json() if r.status_code == 200 else {}
+                if r.status_code in (400, 401, 402, 403) or (r.status_code == 200 and body.get("status") != 200):
+                    cache_service.set_json("finmind:broker_sponsor_denied", True, ttl_seconds=21600)
+                elif r.status_code == 200 and body.get("status") == 200:
+                    raw = body.get("data") or []
                     if raw:
                         by_day: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
                         for row in raw:
