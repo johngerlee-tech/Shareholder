@@ -1728,9 +1728,10 @@ def compute_inst_and_margin_series(db: Session, stock_id: str, bars: list[dict])
             }
         )
 
-    # 籌碼分布環形圖統計（對標 IMG_0182）
+    # 籌碼分布環形圖統計（對標 IMG_0182；董監持股為公開資訊觀測站月申報，無當日變動）
     total_lots = max(1, stock.issued_shares if stock and stock.issued_shares > 0 else 100000)
     insider_pct = round(fund.insider_holding_pct, 2) if fund else 0.0
+    insider_change_pct = round(fund.insider_change_pct, 2) if fund else 0.0
     foreign_pct = round(stock.foreign_holding_pct, 2) if stock else 0.0
     margin_pct = round(min(100.0, (last_m_bal / total_lots) * 100.0), 2)
     last_pt = points[-1] if points else {}
@@ -1740,13 +1741,52 @@ def compute_inst_and_margin_series(db: Session, stock_id: str, bars: list[dict])
     distribution = {
         "total_lots": total_lots,
         "trade_date": str(last_pt.get("time", "")),
+        "note": "董監持股為公開資訊觀測站每月申報（無當日變動）；因董監可能兼具外資身分，各項佔比合計可能不等於 100%。",
         "slices": [
-            {"label": "董監／內部人", "color": "#3b82f6", "pct": insider_pct, "lots": int(total_lots * insider_pct / 100.0), "change_lots": 0},
-            {"label": "外資", "color": "#a855f7", "pct": foreign_pct, "lots": int(total_lots * foreign_pct / 100.0), "change_lots": int(last_pt.get("foreign_net", 0))},
-            {"label": "投信（當日動向）", "color": "#ec4899", "pct": 0.0, "lots": 0, "change_lots": int(last_pt.get("trust_net", 0))},
-            {"label": "自營商（當日動向）", "color": "#fb923c", "pct": 0.0, "lots": 0, "change_lots": int(last_pt.get("dealer_net", 0))},
-            {"label": "融資", "color": "#facc15", "pct": margin_pct, "lots": last_m_bal, "change_lots": int(last_pt.get("margin_change", 0))},
-            {"label": "其他流通籌碼", "color": "#475569", "pct": other_pct, "lots": max(0, int(total_lots * other_pct / 100.0)), "change_lots": 0},
+            {
+                "label": "全體董監（月報）",
+                "color": "#3b82f6",
+                "pct": insider_pct,
+                "lots": int(round(total_lots * insider_pct / 100.0)),
+                "change_lots": 0,
+                "change_text": "月申報",
+                "change_pct": insider_change_pct,
+            },
+            {
+                "label": "外資",
+                "color": "#a855f7",
+                "pct": foreign_pct,
+                "lots": int(round(total_lots * foreign_pct / 100.0)),
+                "change_lots": int(last_pt.get("foreign_net", 0)),
+            },
+            {
+                "label": "投信（當日動向）",
+                "color": "#ec4899",
+                "pct": 0.0,
+                "lots": 0,
+                "change_lots": int(last_pt.get("trust_net", 0)),
+            },
+            {
+                "label": "自營商（當日動向）",
+                "color": "#fb923c",
+                "pct": 0.0,
+                "lots": 0,
+                "change_lots": int(last_pt.get("dealer_net", 0)),
+            },
+            {
+                "label": "融資",
+                "color": "#facc15",
+                "pct": margin_pct,
+                "lots": last_m_bal,
+                "change_lots": int(last_pt.get("margin_change", 0)),
+            },
+            {
+                "label": "其他流通籌碼",
+                "color": "#475569",
+                "pct": other_pct,
+                "lots": max(0, int(round(total_lots * other_pct / 100.0))),
+                "change_lots": 0,
+            },
         ],
     }
 

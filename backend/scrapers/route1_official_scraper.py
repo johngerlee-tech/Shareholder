@@ -263,6 +263,56 @@ def _pick_first_float(row: dict, keys: tuple[str, ...]) -> float | None:
     return None
 
 
+def aggregate_board_insider_holdings(rows: list[dict]) -> dict[str, tuple[int, int]]:
+    """
+    依公開資訊觀測站「全體董監事持股」口徑彙總（與 TEJ／富邦 DJ／Yahoo 股市一致）：
+    1. 僅計入「董事長／董事／監察人」本人（排除法人代表人重複列報、經理人與大股東重複身分）。
+    2. 同一公司同一法人董事若佔多席董事（例如樺漢科技於 6416 佔 2 席董事＋1 筆大股東），
+       依 (公司代號, 姓名) 去重取單一持股數，杜絕 2 倍／3 倍灌水。
+    3. 同時相容 TWSE 欄位名「選任時持股 」（尾端空白）與 TPEx「選任時持股」。
+    回傳：{stock_id: (cur_shares, init_shares)}
+    """
+    by_stock_cur: dict[str, dict[str, int]] = defaultdict(dict)
+    by_stock_init: dict[str, dict[str, int]] = defaultdict(dict)
+
+    for row in rows or []:
+        sid = str(row.get("公司代號") or row.get("SecuritiesCompanyCode") or "").strip()
+        if not sid:
+            continue
+        title = str(row.get("職稱") or "").strip()
+        # 全體董監持股口徑：含董事長、董事、獨立董事、監察人本人；排除法人代表人、經理人、大股東重複列
+        if not any(k in title for k in ("董事長", "董事", "監察人")) or "代表人" in title:
+            continue
+        name = str(row.get("姓名") or "").strip()
+        if not name:
+            continue
+        cur_s = max(0, _to_int(row.get("目前持股")))
+        raw_init = row.get("選任時持股 ") if "選任時持股 " in row else row.get("選任時持股")
+        init_s = max(0, _to_int(raw_init))
+        prev_cur = by_stock_cur[sid].get(name, 0)
+        if cur_s > prev_cur or name not in by_stock_cur[sid]:
+            by_stock_cur[sid][name] = max(prev_cur, cur_s)
+        prev_init = by_stock_init[sid].get(name, 0)
+        if init_s > prev_init or name not in by_stock_init[sid]:
+            by_stock_init[sid][name] = max(prev_init, init_s)
+
+    return {
+        sid: (sum(cur_map.values()), sum(by_stock_init[sid].values()))
+        for sid, cur_map in by_stock_cur.items()
+    }
+
+
+def _mark_insider_dedup_synced(db: Session) -> None:
+    from models.entities import SystemConfig
+
+    cfg = db.query(SystemConfig).filter_by(key="insider_dedup_v2").first()
+    val = '{"version":2,"rule":"board_dedup_by_name"}'
+    if cfg:
+        cfg.value_json = val
+    else:
+        db.add(SystemConfig(key="insider_dedup_v2", value_json=val, updated_by="system"))
+
+
 def sync_official_fundamentals(
     db: Session,
     twse_rev_override: list[dict] | None = None,
@@ -326,6 +376,7 @@ def sync_official_fundamentals(
                 "pe_ratio": 0.0,
                 "insider_holding_pct": 0.0,
                 "insider_change_pct": 0.0,
+                "_has_insider": False,
                 "_net_income_k": 0.0,
                 "_quarter": 3,
                 "_capital_k": 0.0,
@@ -448,21 +499,12 @@ def sync_official_fundamentals(
         if pe > 0:
             _get(sid)["pe_ratio"] = round(pe, 2)
 
-    # 6. 董監事及內部人持股（按公司彙總目前持股與選任持股，除以總發行股數）
-    insider_cur: dict[str, int] = defaultdict(int)
-    insider_init: dict[str, int] = defaultdict(int)
-    for row in (twse_ins or []) + (tpex_ins or []):
-        sid = str(row.get("公司代號") or row.get("SecuritiesCompanyCode") or "").strip()
-        if sid not in stock_map:
-            continue
-        cur_s = _to_int(row.get("目前持股"))
-        init_s = _to_int(row.get("選任時持股 ") if "選任時持股 " in row else row.get("選任時持股"))
-        insider_cur[sid] += max(0, cur_s)
-        insider_init[sid] += max(0, init_s)
+    # 6. 全體董監持股（去重法人多席董事與經理人重複列報，對齊公開資訊觀測站／TEJ 口徑）
+    board_holdings = aggregate_board_insider_holdings((twse_ins or []) + (tpex_ins or []))
 
     insider_cnt = 0
-    for sid, cur_shares in insider_cur.items():
-        if cur_shares <= 0:
+    for sid, (cur_shares, init_shares) in board_holdings.items():
+        if sid not in stock_map:
             continue
         st = stock_map[sid]
         rec = _get(sid)
@@ -475,17 +517,20 @@ def sync_official_fundamentals(
         if total_shares <= 0:
             continue
         cur_pct = min(99.5, round((cur_shares / total_shares) * 100.0, 2))
-        init_shares = insider_init.get(sid, cur_shares)
-        init_pct = min(99.5, round((init_shares / total_shares) * 100.0, 2))
+        init_pct = min(99.5, round((init_shares / total_shares) * 100.0, 2)) if init_shares > 0 else cur_pct
         rec["insider_holding_pct"] = cur_pct
-        rec["insider_change_pct"] = round(max(-20.0, min(20.0, cur_pct - init_pct)), 2)
+        rec["insider_change_pct"] = round(max(-50.0, min(50.0, cur_pct - init_pct)), 2)
+        rec["_has_insider"] = True
         insider_cnt += 1
 
     # 批次載入既有 Fundamental 紀錄並寫入最新官方期別
+    all_existing = db.query(Fundamental).all()
     existing_map: dict[tuple[str, str], Fundamental] = {
-        (f.stock_id, f.period): f
-        for f in db.query(Fundamental).all()
+        (f.stock_id, f.period): f for f in all_existing
     }
+    existing_by_sid: dict[str, list[Fundamental]] = defaultdict(list)
+    for f in all_existing:
+        existing_by_sid[f.stock_id].append(f)
 
     to_insert: list[Fundamental] = []
     updated = 0
@@ -511,7 +556,7 @@ def sync_official_fundamentals(
                 ef.eps = rec["eps"]
             if rec["pe_ratio"] > 0:
                 ef.pe_ratio = rec["pe_ratio"]
-            if rec["insider_holding_pct"] > 0:
+            if rec["_has_insider"]:
                 ef.insider_holding_pct = rec["insider_holding_pct"]
                 ef.insider_change_pct = rec["insider_change_pct"]
         else:
@@ -532,11 +577,19 @@ def sync_official_fundamentals(
             )
             to_insert.append(f_obj)
             existing_map[key] = f_obj
+        # 同步修正該個股所有已存期別的董監持股，避免舊期別或較高期別字串殘留未去重灌水值
+        if rec["_has_insider"]:
+            for old_f in existing_by_sid.get(sid, []):
+                old_f.insider_holding_pct = rec["insider_holding_pct"]
+                old_f.insider_change_pct = rec["insider_change_pct"]
         updated += 1
 
     if to_insert:
         for i in range(0, len(to_insert), 1000):
             db.bulk_save_objects(to_insert[i : i + 1000])
+
+    if insider_cnt > 0:
+        _mark_insider_dedup_synced(db)
 
     db.commit()
     logger.info(

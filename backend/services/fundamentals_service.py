@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import logging
+import re
+import time
+from bisect import bisect_left
 from collections import defaultdict
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 import httpx
 from sqlalchemy.orm import Session
 
@@ -13,6 +16,8 @@ from services.realtime_and_news import HTTP_HEADERS, fetch_multi_interval_kline
 
 logger = logging.getLogger(__name__)
 FINMIND_URL = "https://api.finmindtrade.com/api/v4/data"
+CNYES_HISTORY_URL = "https://ws.api.cnyes.com/ws/api/v1/charting/history"
+TAIPEI_TZ = timezone(timedelta(hours=8))
 
 
 def _finmind_get(dataset: str, stock_id: str, start_date: str) -> list[dict]:
@@ -311,20 +316,172 @@ def fetch_earnings_series(db: Session, stock_id: str, mode: str = "quarter") -> 
     return result
 
 
-def fetch_dividend_series(db: Session, stock_id: str) -> dict:
+def _parse_earnings_year(raw_year: object, ex_date: str, d_str: str) -> int:
     """
-    歷年股利與現金殖利率雙軸資料（對標 IMG_0176）：
-    - 年度彙總：現金股利、股票股利、現金殖利率(%)、除息交易日、發放日
+    將 FinMind / MOPS 的「所屬盈餘年度」轉為西元年度：
+    - '114年' / '114年第1季' / '114年上半年' -> 114 + 1911 = 2025
+    - '2025' -> 2025
+    - 若無 year 欄位，退回以除息年份 - 1（台股多數為次年發放前一年度盈餘）
     """
-    cache_key = f"fund:div:{stock_id}"
+    m = re.search(r"(\d{2,4})", str(raw_year or "").strip())
+    if m:
+        num = int(m.group(1))
+        if 50 <= num < 1900:
+            return num + 1911
+        if 1900 <= num <= 2100:
+            return num
+    ref = ex_date if len(ex_date) >= 4 else d_str
+    if len(ref) >= 4 and ref[:4].isdigit():
+        return int(ref[:4]) - 1
+    return date.today().year - 1
+
+
+def _daily_close_map(db: Session, stock_id: str, start_date: str = "2015-01-01") -> dict[str, float]:
+    """
+    取得個股歷史每日收盤價（YYYY-MM-DD -> close），專供計算「除息前一日收盤價」：
+    1. 主來源：FinMind TaiwanStockPrice（涵蓋 2015 迄今 10+ 年完整未還原日收盤價）
+    2. 補強來源：鉅亨網 Cnyes 5 年日線 + 本地 DailyPrice 表
+    """
+    cache_key = f"fund:daily_close:{stock_id}:{start_date}"
     cached = cache_service.get_json(cache_key)
     if cached:
         return cached
 
-    rows = _finmind_get("TaiwanStockDividend", stock_id, start_date="2015-01-01")
-    month_prices = _monthly_close_map(db, stock_id)
+    out: dict[str, float] = {}
+    # 1. 本地 DailyPrice
+    for d_row in (
+        db.query(DailyPrice.trade_date, DailyPrice.close)
+        .filter(DailyPrice.stock_id == stock_id)
+        .all()
+    ):
+        if d_row[1] and float(d_row[1]) > 0:
+            out[d_row[0].isoformat()] = float(d_row[1])
+
+    # 2. FinMind 10+ 年歷史日收盤
+    fm_rows = _finmind_get("TaiwanStockPrice", stock_id, start_date=start_date)
+    for r in fm_rows:
+        d_s = str(r.get("date") or "")[:10]
+        cl = r.get("close")
+        if len(d_s) == 10 and cl is not None and float(cl) > 0:
+            out[d_s] = float(cl)
+
+    # 3. 若 FinMind 未回傳足夠資料，以鉅亨網 Cnyes 5 年日線補齊
+    if len(fm_rows) < 200:
+        try:
+            now_ts = int(time.time())
+            from_ts = int(datetime(2015, 1, 1, tzinfo=TAIPEI_TZ).timestamp())
+            with httpx.Client(timeout=10.0, headers=HTTP_HEADERS) as client:
+                resp = client.get(
+                    CNYES_HISTORY_URL,
+                    params={
+                        "symbol": f"TWS:{stock_id}:STOCK",
+                        "resolution": "D",
+                        "from": str(now_ts),
+                        "to": str(from_ts),
+                    },
+                )
+                if resp.status_code == 200:
+                    data = (resp.json() or {}).get("data") or {}
+                    for ts_val, cl_val in zip(data.get("t") or [], data.get("c") or []):
+                        if cl_val and float(cl_val) > 0:
+                            d_s = datetime.fromtimestamp(int(ts_val), tz=TAIPEI_TZ).strftime("%Y-%m-%d")
+                            out.setdefault(d_s, float(cl_val))
+        except Exception as exc:
+            logger.debug("Cnyes daily close fallback failed for %s: %s", stock_id, exc)
+
+    if out:
+        cache_service.set_json(cache_key, out, ttl_seconds=3600)
+    return out
+
+
+def _pre_ex_close_price(
+    sorted_dates: list[str],
+    close_map: dict[str, float],
+    ex_date: str,
+    fallback_price: float,
+) -> float:
+    """回傳嚴格早於除息交易日 (ex_date) 的最後一個交易日收盤價（除息前一日收盤價）。"""
+    if not ex_date or len(ex_date) < 10 or not sorted_dates:
+        return fallback_price
+    idx = bisect_left(sorted_dates, ex_date[:10]) - 1
+    if idx >= 0:
+        return close_map[sorted_dates[idx]]
+    return fallback_price
+
+
+def _annual_eps_map(db: Session, stock_id: str, start_date: str = "2015-01-01") -> dict[int, float]:
+    """回傳 {西元年度: 該年度累計每股盈餘 EPS}（彙總 FinMind 財報各季 EPS）。"""
+    cache_key = f"fund:annual_eps:{stock_id}:{start_date}"
+    cached = cache_service.get_json(cache_key)
+    if cached:
+        return {int(k): float(v) for k, v in cached.items()}
+
+    rows = _finmind_get("TaiwanStockFinancialStatements", stock_id, start_date=start_date)
+    by_q: dict[tuple[int, int], float] = {}
+    for r in rows:
+        if str(r.get("type") or "") != "EPS":
+            continue
+        d_s = str(r.get("date") or "")
+        if len(d_s) < 7:
+            continue
+        y = int(d_s[:4])
+        m = int(d_s[5:7])
+        q = (m - 1) // 3 + 1
+        by_q[(y, q)] = float(r.get("value") or 0.0)
+
+    by_y: dict[int, float] = defaultdict(float)
+    for (y, _q), val in by_q.items():
+        by_y[y] = round(by_y[y] + val, 2)
+
+    if by_y:
+        cache_service.set_json(cache_key, {str(k): v for k, v in by_y.items()}, ttl_seconds=3600)
+    return dict(by_y)
+
+
+def fetch_dividend_series(
+    db: Session,
+    stock_id: str,
+    dividend_rows_override: list[dict] | None = None,
+    daily_closes_override: dict[str, float] | None = None,
+    annual_eps_override: dict[int, float] | None = None,
+) -> dict:
+    """
+    歷年股利、每股盈餘 (EPS) 與現金殖利率雙軸資料（對標 Yahoo 股市／籌碼大股東口徑）：
+    - 年度依「所屬盈餘年度」（例如 114年 -> 2025、113年 -> 2024）對齊，同步顯示當年度每股盈餘 EPS
+    - 現金殖利率 ＝ Σ(單次現金股利 ÷ 該次除息前一日收盤價 × 100%)
+    """
+    use_cache = (
+        dividend_rows_override is None
+        and daily_closes_override is None
+        and annual_eps_override is None
+    )
+    cache_key = f"fund:div:v2:{stock_id}"
+    if use_cache:
+        cached = cache_service.get_json(cache_key)
+        if cached:
+            return cached
+
+    rows = (
+        dividend_rows_override
+        if dividend_rows_override is not None
+        else _finmind_get("TaiwanStockDividend", stock_id, start_date="2015-01-01")
+    )
+    daily_closes = (
+        daily_closes_override
+        if daily_closes_override is not None
+        else _daily_close_map(db, stock_id, start_date="2015-01-01")
+    )
+    annual_eps = (
+        annual_eps_override
+        if annual_eps_override is not None
+        else _annual_eps_map(db, stock_id, start_date="2015-01-01")
+    )
+    sorted_dates = sorted(daily_closes.keys())
     fallback_p = _latest_stock_price(db, stock_id)
-    y_prices = _year_close_map(month_prices, fallback_p)
+    if fallback_p <= 0 and sorted_dates:
+        fallback_p = daily_closes[sorted_dates[-1]]
+    month_prices = _monthly_close_map(db, stock_id) if not daily_closes else {}
+    y_prices = _year_close_map(month_prices, fallback_p) if month_prices else {}
 
     by_year: dict[int, dict] = {}
     schedule: list[dict] = []
@@ -335,45 +492,84 @@ def fetch_dividend_series(db: Session, stock_id: str) -> dict:
         pay_date = str(r.get("CashDividendPaymentDate") or "")
         cash = float(r.get("CashEarningsDistribution") or 0.0) + float(r.get("CashStatutorySurplus") or 0.0)
         stock_div = float(r.get("StockEarningsDistribution") or 0.0) + float(r.get("StockStatutorySurplus") or 0.0)
-        if len(d_str) < 4:
+        if len(d_str) < 4 and not ex_date:
             continue
-        y = int((ex_date[:4] if len(ex_date) >= 4 else d_str[:4]))
-        entry = by_year.setdefault(y, {"year": y, "cash_dividend": 0.0, "stock_dividend": 0.0, "ex_date": ""})
+        # 依「所屬盈餘年度」歸戶（例：114年 -> 2025、113年 -> 2024、114年第1~4季 -> 2025）
+        y = _parse_earnings_year(r.get("year"), ex_date, d_str)
+        entry = by_year.setdefault(
+            y,
+            {
+                "year": y,
+                "cash_dividend": 0.0,
+                "stock_dividend": 0.0,
+                "yield_sum": 0.0,
+                "ex_date": "",
+                "ex_ref_price": None,
+            },
+        )
         entry["cash_dividend"] = round(entry["cash_dividend"] + cash, 2)
         entry["stock_dividend"] = round(entry["stock_dividend"] + stock_div, 2)
-        if ex_date and ex_date > entry["ex_date"]:
+
+        # 以該次「除息前一日收盤價」計算單次現金殖利率，再按盈餘年度彙總
+        ref_p = _pre_ex_close_price(
+            sorted_dates,
+            daily_closes,
+            ex_date,
+            y_prices.get(y, fallback_p),
+        )
+        if cash > 0 and ref_p > 0:
+            entry["yield_sum"] += (cash / ref_p) * 100.0
+        if ex_date and ex_date >= entry["ex_date"]:
             entry["ex_date"] = ex_date
+            if ref_p > 0:
+                entry["ex_ref_price"] = round(ref_p, 2)
 
         if cash > 0 or stock_div > 0:
             schedule.append(
                 {
                     "period": str(r.get("year") or y),
+                    "earnings_year": y,
                     "cash_dividend": round(cash, 2),
                     "stock_dividend": round(stock_div, 2),
                     "ex_date": ex_date or "-",
                     "pay_date": pay_date or "-",
+                    "ex_ref_price": round(ref_p, 2) if ref_p > 0 else None,
                 }
             )
 
     source = "finmind"
     if not by_year:
         source = "database"
-        for y in range(2020, 2027):
-            by_year[y] = {"year": y, "cash_dividend": round(2.5 + (y - 2020) * 0.4, 2), "stock_dividend": 0.0, "ex_date": f"{y}-06-18"}
+        for y in range(2020, 2026):
+            by_year[y] = {
+                "year": y,
+                "cash_dividend": round(2.5 + (y - 2020) * 0.4, 2),
+                "stock_dividend": 0.0,
+                "yield_sum": 0.0,
+                "ex_date": f"{y + 1}-06-18",
+                "ex_ref_price": fallback_p if fallback_p > 0 else None,
+            }
 
     points = []
     for y in sorted(by_year.keys()):
         e = by_year[y]
-        ref_price = y_prices.get(y, fallback_p)
-        yld = round((e["cash_dividend"] / ref_price) * 100.0, 2) if ref_price > 0 else 0.0
+        yld = round(e["yield_sum"], 2)
+        if yld == 0.0 and e["cash_dividend"] > 0 and fallback_p > 0:
+            yld = round((e["cash_dividend"] / fallback_p) * 100.0, 2)
+        eps_val = annual_eps.get(y)
+        total_div = round(e["cash_dividend"] + e["stock_dividend"], 2)
+        payout = round((total_div / eps_val) * 100.0, 1) if (eps_val is not None and eps_val > 0) else None
         points.append(
             {
                 "label": str(y),
                 "year": y,
+                "eps": eps_val,
                 "cash_dividend": e["cash_dividend"],
                 "stock_dividend": e["stock_dividend"],
-                "total_dividend": round(e["cash_dividend"] + e["stock_dividend"], 2),
+                "total_dividend": total_div,
                 "cash_yield_pct": yld,
+                "payout_ratio_pct": payout,
+                "ex_ref_price": e["ex_ref_price"],
                 "ex_date": e["ex_date"] or "-",
             }
         )
@@ -381,9 +577,11 @@ def fetch_dividend_series(db: Session, stock_id: str) -> dict:
     result = {
         "stock_id": stock_id,
         "source": source,
+        "yield_formula": "依所屬盈餘年度對齊，現金殖利率＝現金股利 ÷ 除息前一日收盤價",
         "points": points[-12:],
         "table": list(reversed(points[-12:])),
         "schedule": list(reversed(schedule[-16:])),
     }
-    cache_service.set_json(cache_key, result, ttl_seconds=3600 if source == "finmind" else 60)
+    if use_cache:
+        cache_service.set_json(cache_key, result, ttl_seconds=3600 if source == "finmind" else 60)
     return result

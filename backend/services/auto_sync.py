@@ -14,6 +14,7 @@ from models.entities import (
     Fundamental,
     MarketOverview,
     Stock,
+    SystemConfig,
     WeeklyTDCCChip,
 )
 from scrapers.gov_major_scraper import backfill_gov_bank_20d, sync_gov_bank_day
@@ -272,6 +273,9 @@ def maybe_trigger_daily_catchup(include_tdcc: bool = False, force: bool = False)
                         if prev_week_cnt < 800:
                             need_tdcc = True
                 if fund_cnt < 500:
+                    need_fundamentals = True
+                elif db.query(SystemConfig).filter_by(key="insider_dedup_v2").first() is None:
+                    # 一次性自動重算：將舊版未去重法人多席董事的董監持股修正為官方正確口徑
                     need_fundamentals = True
             finally:
                 db.close()

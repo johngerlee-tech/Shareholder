@@ -63,8 +63,8 @@
     try { localStorage.setItem(k, JSON.stringify(v)); } catch { }
   };
 
-  // SWR 秒開本地快取引擎（升版 v5 清除舊版 6 週集保快取，切分頁 0.05 秒秒顯上次數據）
-  const SWR_KEY = "chip_swr_cache_v5";
+  // SWR 秒開本地快取引擎（升版 v6 清除舊版董監與殖利率快取，切分頁 0.05 秒秒顯上次數據）
+  const SWR_KEY = "chip_swr_cache_v6";
   const swrMem = loadJSON(SWR_KEY, {});
   function swrRead(path) {
     const entry = swrMem[path];
@@ -2454,17 +2454,23 @@
             <text x="${cx}" y="${cy + 14}" text-anchor="middle" fill="var(--text)" font-size="12" font-weight="700">${esc(dist.trade_date || "-")}</text>
           </svg>
         </div>
-        <div style="display:grid;grid-template-columns:1.3fr 0.8fr 0.9fr 0.7fr;font-size:11px;padding-bottom:6px;border-bottom:1px solid var(--border)" class="sub">
+        <div style="display:grid;grid-template-columns:1.35fr 0.78fr 0.9fr 0.68fr;font-size:11px;padding-bottom:6px;border-bottom:1px solid var(--border)" class="sub">
           <span>持股身份</span><span style="text-align:right">當日變動</span><span style="text-align:right">持股張數</span><span style="text-align:right">比例</span>
         </div>
-        ${slices.map((sl) => `
-          <div style="display:grid;grid-template-columns:1.3fr 0.8fr 0.9fr 0.7fr;align-items:center;padding:8px 0;border-bottom:1px solid var(--border);font-size:12px" class="mono">
-            <span style="display:flex;align-items:center;gap:6px"><span style="width:9px;height:9px;border-radius:50%;background:${sl.color};display:inline-block"></span>${esc(sl.label)}</span>
-            <span class="${colorCls(sl.change_lots)}" style="text-align:right">${sl.change_lots === 0 ? "-" : `${sl.change_lots > 0 ? "+" : ""}${sl.change_lots.toLocaleString()}`}</span>
+        ${slices.map((sl) => {
+      const chgHtml = sl.change_text
+        ? `<span class="sub" style="text-align:right;font-size:11px">${esc(sl.change_text)}</span>`
+        : `<span class="${colorCls(sl.change_lots)}" style="text-align:right">${sl.change_lots === 0 ? "-" : `${sl.change_lots > 0 ? "+" : ""}${sl.change_lots.toLocaleString()}`}</span>`;
+      return `
+          <div style="display:grid;grid-template-columns:1.35fr 0.78fr 0.9fr 0.68fr;align-items:center;padding:8px 0;border-bottom:1px solid var(--border);font-size:12px" class="mono">
+            <span style="display:flex;align-items:center;gap:6px"><span style="width:9px;height:9px;border-radius:50%;background:${sl.color};display:inline-block;flex-shrink:0"></span>${esc(sl.label)}</span>
+            ${chgHtml}
             <span style="text-align:right">${sl.lots > 0 ? sl.lots.toLocaleString() : "-"}</span>
-            <span style="text-align:right;font-weight:700">${sl.pct.toFixed(1)}%</span>
+            <span style="text-align:right;font-weight:700">${sl.pct.toFixed(2)}%</span>
           </div>
-        `).join("")}
+        `;
+    }).join("")}
+        ${dist.note ? `<div class="sub" style="font-size:11px;margin-top:8px;line-height:1.45">※ ${esc(dist.note)}</div>` : ""}
       </div>
     `;
   }
@@ -2652,18 +2658,19 @@
 
       <div class="card">
         ${tab === "yield" ? `
-          <div style="display:grid;grid-template-columns:48px 1fr 1fr 1fr 1fr;font-size:11px;padding-bottom:6px;border-bottom:1px solid var(--border)" class="sub">
-            <span>年度</span><span style="text-align:right">現金股利</span><span style="text-align:right">股票股利</span><span style="text-align:right">合計</span><span style="text-align:right">現金殖利率</span>
+          <div style="display:grid;grid-template-columns:46px 1fr 1fr 0.85fr 1.05fr;font-size:11px;padding-bottom:6px;border-bottom:1px solid var(--border)" class="sub">
+            <span>年度</span><span style="text-align:right">每股盈餘</span><span style="text-align:right">現金股利</span><span style="text-align:right">股票</span><span style="text-align:right">現金殖利率</span>
           </div>
           ${(res.table || []).map((r) => `
-            <div style="display:grid;grid-template-columns:48px 1fr 1fr 1fr 1fr;padding:8px 0;border-bottom:1px solid var(--border);font-size:12px" class="mono">
+            <div style="display:grid;grid-template-columns:46px 1fr 1fr 0.85fr 1.05fr;padding:8px 0;border-bottom:1px solid var(--border);font-size:12px" class="mono">
               <strong>${r.year}</strong>
+              <span style="text-align:right" class="${r.eps == null ? "sub" : colorCls(r.eps)}">${r.eps == null ? "-" : r.eps.toFixed(2)}</span>
               <span style="text-align:right">${r.cash_dividend.toFixed(2)}</span>
               <span style="text-align:right">${r.stock_dividend.toFixed(2)}</span>
-              <span style="text-align:right">${r.total_dividend.toFixed(2)}</span>
               <strong style="text-align:right" class="gold">${r.cash_yield_pct.toFixed(2)}%</strong>
             </div>
           `).join("")}
+          <div class="sub" style="font-size:11px;margin-top:8px;line-height:1.45">※ ${esc(res.yield_formula || "依所屬盈餘年度對齊，現金殖利率＝現金股利 ÷ 除息前一日收盤價")}</div>
         ` : `
           <div style="display:grid;grid-template-columns:1fr 64px 82px 82px;font-size:11px;padding-bottom:6px;border-bottom:1px solid var(--border)" class="sub">
             <span>所屬期間</span><span style="text-align:right">現金</span><span style="text-align:right">除息日</span><span style="text-align:right">發放日</span>
@@ -2688,8 +2695,10 @@
       lineKey: "cash_yield_pct",
       lineSuffix: "%",
       tooltipLines: (p) => [
+        ...(p.eps != null ? [[`每股盈餘 ${p.eps.toFixed(2)} 元`, "#38bdf8"]] : []),
         [`現金股利 ${p.cash_dividend.toFixed(2)} 元`, "#e5b869"],
         [`股票股利 ${p.stock_dividend.toFixed(2)} 元`, "#fb923c"],
+        ...(p.ex_ref_price != null ? [[`除息前價 ${p.ex_ref_price.toFixed(2)} 元`, "#94a3b8"]] : []),
         [`殖利率   ${p.cash_yield_pct.toFixed(2)}%`, "#ef4444"]
       ]
     });
@@ -2708,7 +2717,7 @@
           <div style="background:var(--bg-elevated);padding:10px;border-radius:10px"><div class="sub" style="font-size:11px">營益率</div><div class="mono" style="font-size:16px;font-weight:700">${f.operating_margin_pct.toFixed(1)}%</div></div>
           <div style="background:var(--bg-elevated);padding:10px;border-radius:10px"><div class="sub" style="font-size:11px">稅後淨利率</div><div class="mono" style="font-size:16px;font-weight:700">${f.net_margin_pct.toFixed(1)}%</div></div>
           <div style="background:var(--bg-elevated);padding:10px;border-radius:10px"><div class="sub" style="font-size:11px">ROE / ROA</div><div class="mono" style="font-size:16px;font-weight:700">${f.roe_pct.toFixed(1)}%</div><div class="sub mono" style="font-size:11px">ROA ${f.roa_pct.toFixed(1)}%</div></div>
-          <div style="background:var(--bg-elevated);padding:10px;border-radius:10px;grid-column:span 2"><div class="sub" style="font-size:11px">董監持股比例</div><div class="mono" style="font-size:16px;font-weight:700">${f.insider_holding_pct.toFixed(1)}% <span class="${colorCls(f.insider_change_pct)}" style="font-size:12px">(月變動 ${fmtSigned(f.insider_change_pct, 2, "%")})</span></div></div>
+          <div style="background:var(--bg-elevated);padding:10px;border-radius:10px;grid-column:span 2"><div class="sub" style="font-size:11px">全體董監持股比例（月申報）</div><div class="mono" style="font-size:16px;font-weight:700">${f.insider_holding_pct.toFixed(2)}% <span class="${colorCls(f.insider_change_pct)}" style="font-size:12px">(較選任 ${fmtSigned(f.insider_change_pct, 2, "%")})</span></div></div>
         </div>
       </div>
     ` : `

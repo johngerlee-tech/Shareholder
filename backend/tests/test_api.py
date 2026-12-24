@@ -751,7 +751,7 @@ def test_route1_official_scrapers_and_route2_push_swipe_charts(client: TestClien
             tpex_eps_override=[],
             twse_pe_override=[{"Code": "2330", "PEratio": "22.5"}],
             tpex_pe_override=[],
-            twse_ins_override=[{"公司代號": "2330", "目前持股": "1680000000", "選任時持股 ": "1650000000"}],
+            twse_ins_override=[{"公司代號": "2330", "職稱": "董事本人", "姓名": "行政院國發基金", "目前持股": "1680000000", "選任時持股 ": "1650000000"}],
             tpex_ins_override=[],
         )
         assert f_res["updated"] >= 1
@@ -1236,6 +1236,107 @@ def test_norway_tdcc_1000_cnyes_realtime_market_intraday_and_watchlist_v16(clien
     assert rej_reg.status_code == 400 and "免責同意書" in rej_reg.json()["detail"]
     rej_g = client.post("/api/v1/auth/google", json={"id_token": "dummy", "accepted_disclaimer": False})
     assert rej_g.status_code == 400 and "免責同意書" in rej_g.json()["detail"]
+
+
+def test_board_insider_dedup_and_dividend_yield_eps_accuracy(client: TestClient):
+    """
+    驗證：
+    1. 董監持股依公開資訊觀測站「全體董監事」口徑去重（杜絕法人佔多席董事／兼列大股東造成 2x-3x 灌水，並排除經理人）
+    2. 歷年殖利率依「所屬盈餘年度」歸戶，改以「除息前一日收盤價」計算，並帶入年度每股盈餘 EPS
+    """
+    from database import SessionLocal
+    from models.entities import Fundamental, Stock
+    from scrapers.route1_official_scraper import aggregate_board_insider_holdings, sync_official_fundamentals
+    from services.chip_engine import compute_inst_and_margin_series
+    from services.fundamentals_service import fetch_dividend_series
+
+    # 1. 模擬瑞祺電通 6416 真實 TWSE t187ap11_L（樺漢科技重複 3 筆 + 經理人多筆重複）
+    mock_twse_ins = [
+        {"公司代號": "6416", "職稱": "董事長本人", "姓名": "朱復銓", "目前持股": "50000", "選任時持股 ": "50000"},
+        {"公司代號": "6416", "職稱": "董事本人", "姓名": "樺漢科技股份有限公司", "目前持股": "20000000", "選任時持股 ": "20000000"},
+        {"公司代號": "6416", "職稱": "董事之法人代表人", "姓名": "樓朝宗", "目前持股": "0", "選任時持股 ": "0"},
+        {"公司代號": "6416", "職稱": "董事本人", "姓名": "樺漢科技股份有限公司", "目前持股": "20000000", "選任時持股 ": "20000000"},
+        {"公司代號": "6416", "職稱": "董事本人", "姓名": "洪德富", "目前持股": "188446", "選任時持股 ": "188446"},
+        {"公司代號": "6416", "職稱": "總經理本人", "姓名": "洪德富", "目前持股": "188446", "選任時持股 ": "0"},
+        {"公司代號": "6416", "職稱": "副總經理本人", "姓名": "黃慧青", "目前持股": "216272", "選任時持股 ": "0"},
+        {"公司代號": "6416", "職稱": "大股東本人", "姓名": "樺漢科技股份有限公司", "目前持股": "20000000", "選任時持股 ": "0"},
+    ]
+    agg = aggregate_board_insider_holdings(mock_twse_ins)
+    assert agg["6416"] == (20_238_446, 20_238_446)
+
+    db = SessionLocal()
+    try:
+        st = db.query(Stock).filter_by(stock_id="6416").first()
+        if not st:
+            st = Stock(stock_id="6416", name="瑞祺電通", market="TWSE", industry="通信網路業", capital_billion=7.33, issued_shares=73348)
+            db.add(st)
+            db.commit()
+        else:
+            st.issued_shares = 73348
+            db.commit()
+
+        # 先塞入舊版錯誤的 84.1% 紀錄，確認同步會自動覆寫修正
+        old_f = db.query(Fundamental).filter_by(stock_id="6416", period="2026Q3").first()
+        if not old_f:
+            db.add(Fundamental(stock_id="6416", period="2026Q3", insider_holding_pct=84.1, insider_change_pct=20.0))
+        else:
+            old_f.insider_holding_pct = 84.1
+            old_f.insider_change_pct = 20.0
+        db.commit()
+
+        sync_official_fundamentals(
+            db,
+            twse_rev_override=[], tpex_rev_override=[],
+            twse_inc_override=[], tpex_inc_override=[],
+            twse_bs_override=[], tpex_bs_override=[],
+            twse_eps_override=[], tpex_eps_override=[],
+            twse_pe_override=[], tpex_pe_override=[],
+            twse_ins_override=mock_twse_ins, tpex_ins_override=[],
+        )
+        fixed_f = db.query(Fundamental).filter_by(stock_id="6416").order_by(Fundamental.period.desc()).first()
+        assert fixed_f is not None
+        assert fixed_f.insider_holding_pct == 27.59
+        assert fixed_f.insider_change_pct == 0.0
+
+        # 驗證籌碼分布 API 回傳正確張數、比例與「月申報」標示
+        dist = compute_inst_and_margin_series(db, "6416", [{"time": "2026-12-24", "close": 177.0}])["distribution"]
+        board_slice = dist["slices"][0]
+        assert board_slice["pct"] == 27.59
+        assert board_slice["lots"] == 20237  # round(73348 * 27.59%)
+        assert board_slice["change_text"] == "月申報"
+
+        # 2. 驗證歷年殖利率（依所屬盈餘年度＋除息前一日收盤價）與每股盈餘 EPS
+        div_res = fetch_dividend_series(
+            db,
+            "6416",
+            dividend_rows_override=[
+                {"date": "2025-08-05", "year": "113年", "CashEarningsDistribution": 2.9, "CashStatutorySurplus": 0.0, "StockEarningsDistribution": 0.0, "StockStatutorySurplus": 0.0, "CashExDividendTradingDate": "2025-07-30", "CashDividendPaymentDate": "2025-08-22"},
+                {"date": "2026-08-03", "year": "114年", "CashEarningsDistribution": 2.8, "CashStatutorySurplus": 0.0, "StockEarningsDistribution": 0.0, "StockStatutorySurplus": 0.0, "CashExDividendTradingDate": "2026-07-28", "CashDividendPaymentDate": "2026-08-21"},
+            ],
+            daily_closes_override={
+                "2025-07-29": 87.3,
+                "2025-07-30": 85.5,
+                "2026-07-27": 102.0,
+                "2026-07-28": 95.8,
+            },
+            annual_eps_override={2024: 4.5, 2025: 4.3},
+        )
+        by_y = {r["year"]: r for r in div_res["table"]}
+        assert by_y[2025]["cash_dividend"] == 2.8
+        assert by_y[2025]["ex_ref_price"] == 102.0
+        assert by_y[2025]["cash_yield_pct"] == 2.75
+        assert by_y[2025]["eps"] == 4.3
+        assert by_y[2024]["cash_dividend"] == 2.9
+        assert by_y[2024]["ex_ref_price"] == 87.3
+        assert by_y[2024]["cash_yield_pct"] == 3.32
+        assert by_y[2024]["eps"] == 4.5
+    finally:
+        db.close()
+
+    # 3. 驗證前端 PWA v18 顯示每股盈餘欄位與月申報標籤
+    app_js = client.get("/app/app.js").text
+    assert "每股盈餘" in app_js and "除息前一日收盤價" in app_js and "sl.change_text" in app_js
+
 
 
 
