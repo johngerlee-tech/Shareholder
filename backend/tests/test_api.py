@@ -1336,9 +1336,18 @@ def test_board_insider_dedup_and_dividend_yield_eps_accuracy(client: TestClient)
     finally:
         db.close()
 
-    # 3. 驗證前端 PWA v18 顯示每股盈餘欄位與月申報標籤
+    # 3. 驗證前端 PWA 版本一致性（index.html / sw.js / app.js 絕不同步漏改）與 Google 登入免責解鎖元件
+    import re
     app_js = client.get("/app/app.js").text
+    sw_js = client.get("/app/sw.js").text
+    idx_html = client.get("/app").text
     assert "每股盈餘" in app_js and "除息前一日收盤價" in app_js and "sl.change_text" in app_js
+    assert "google-consent-gate" in app_js and "gsiInitialized" in app_js and "mountGoogleButton" in app_js
+    m_app = re.search(r'PWA_VERSION\s*=\s*"(v\d+)"', app_js)
+    m_sw = re.search(r'chip-chaser-pwa-(v\d+)', sw_js)
+    m_idx = re.search(r'/app/app\.js\?v=(\d+)', idx_html)
+    assert m_app and m_sw and m_idx
+    assert m_app.group(1) == m_sw.group(1) == f"v{m_idx.group(1)}"
 
 
 

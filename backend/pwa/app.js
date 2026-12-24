@@ -89,7 +89,7 @@
   let lastMarketOpen = false;
   let tabRenderSeq = 0; // 全域分頁切換序號，徹底杜絕慢回應覆蓋新分頁
 
-  const PWA_VERSION = "v17";
+  const PWA_VERSION = "v19";
   const AUTH_TOKEN_KEY = "chip_auth_token_v1";
   const AUTH_USER_KEY = "chip_auth_user_v1";
   const DEFAULT_PERMS = {
@@ -289,11 +289,40 @@
     </div>
   `;
 
+  let gsiInitialized = false;
+  let gsiRetryTimer = null;
+
+  async function handleGoogleCredentialResponse(resp) {
+    if (!resp?.credential) {
+      showToast("Google 驗證未取得憑證，請再試一次");
+      return;
+    }
+    try {
+      saveJSON(DISCLAIMER_KEY, DISCLAIMER_VERSION);
+      const res = await apiFetch("/auth/google", {
+        method: "POST",
+        body: JSON.stringify({ id_token: resp.credential, accepted_disclaimer: true })
+      });
+      setAuthSession(res.access_token, res.user);
+      closeModal();
+      showToast(`Google 登入成功：${res.user.display_name}（${res.user.is_vip ? "VIP" : "免費版"}）`);
+      switchTab(state.tab);
+    } catch (err) {
+      const errEl = $("#auth-err");
+      if (errEl) {
+        errEl.textContent = `Google 登入失敗：${err.message}`;
+        errEl.style.display = "block";
+      }
+      showToast(`Google 登入失敗：${err.message}`);
+    }
+  }
+
   function openAuthModal(defaultMode = "login") {
     let mode = defaultMode;
     let agreed = Boolean(loadJSON(DISCLAIMER_KEY, "") === DISCLAIMER_VERSION && mode === "login");
 
     const draw = () => {
+      clearTimeout(gsiRetryTimer);
       const requireConsent = mode === "register" || !agreed;
       openModal(mode === "register" ? "首次註冊《籌碼追追追》" : "登入《籌碼追追追》", `
         <div style="display:grid;gap:10px">
@@ -305,29 +334,40 @@
             🎁 註冊後立即免費啟用：自選 2 組雲端同步、即時分時／K 線、16 項挖寶排行與基礎策略。<span class="sub">（VIP 商用功能待上架後開放）</span>
           </div>
 
-          <div id="auth-disclaimer-box" style="background:var(--bg-elevated);border:1px solid var(--border);border-radius:10px;padding:10px;max-height:150px;overflow-y:auto;-webkit-overflow-scrolling:touch">
+          <div id="auth-disclaimer-box" style="background:var(--bg-elevated);border:1px solid var(--border);border-radius:10px;padding:10px;max-height:140px;overflow-y:auto;-webkit-overflow-scrolling:touch">
             ${DISCLAIMER_HTML}
           </div>
-          <label id="auth-agree-wrap" style="display:flex;align-items:flex-start;gap:8px;font-size:12px;line-height:1.45;cursor:pointer;padding:6px 8px;border-radius:8px;background:${agreed ? "rgba(34,197,94,0.1)" : "rgba(239,68,68,0.08)"};border:1px solid ${agreed ? "rgba(34,197,94,0.35)" : "rgba(239,68,68,0.3)"}">
-            <input id="auth-agree-disclaimer" type="checkbox" ${agreed ? "checked" : ""} style="margin-top:3px;width:16px;height:16px;flex-shrink:0" />
+          <label id="auth-agree-wrap" for="auth-agree-disclaimer" style="display:flex;align-items:flex-start;gap:8px;font-size:12px;line-height:1.45;cursor:pointer;padding:8px 10px;border-radius:8px;background:${agreed ? "rgba(34,197,94,0.12)" : "rgba(239,68,68,0.1)"};border:1px solid ${agreed ? "rgba(34,197,94,0.45)" : "rgba(239,68,68,0.4)"}">
+            <input id="auth-agree-disclaimer" type="checkbox" ${agreed ? "checked" : ""} style="margin-top:2px;width:18px;height:18px;flex-shrink:0;accent-color:#22c55e" />
             <span>我已詳閱並完全同意上述<strong>《使用者服務條款暨投資風險免責同意書》</strong>，了解本系統僅供數據查詢與參考、容或有資訊誤差，不擔保任何投資盈虧，願<strong>自負投資盈虧責任</strong>。</span>
           </label>
+
+          <div style="display:flex;align-items:center;gap:8px;margin:2px 0">
+            <div style="flex:1;height:1px;background:var(--border)"></div>
+            <span class="sub" style="font-size:11px">使用 Google 帳號快速登入</span>
+            <div style="flex:1;height:1px;background:var(--border)"></div>
+          </div>
+
+          <div id="google-signin-wrap" style="position:relative;display:flex;flex-direction:column;align-items:center;min-height:44px">
+            <div id="google-signin-slot" style="display:flex;justify-content:center;width:100%;min-height:42px;opacity:${agreed ? "1" : "0.45"};transition:opacity 0.15s">
+              <button id="btn-google-fallback" type="button" class="btn-ghost" style="width:100%;padding:10px;font-weight:700">G 載入 Google 登入元件中...</button>
+            </div>
+            <button id="google-consent-gate" type="button" style="${agreed ? "display:none;pointer-events:none" : "display:flex"};position:absolute;inset:0;width:100%;height:100%;align-items:center;justify-content:center;background:rgba(11,15,23,0.45);border:1px dashed rgba(245,181,46,0.7);border-radius:8px;color:#fff;font-size:12px;font-weight:700;cursor:pointer;z-index:2">
+              ☑️ 請先勾選上方免責同意書以點選 Google 登入
+            </button>
+          </div>
+
+          <div style="display:flex;align-items:center;gap:8px;margin:2px 0">
+            <div style="flex:1;height:1px;background:var(--border)"></div>
+            <span class="sub" style="font-size:11px">或使用 Email 帳號${mode === "register" ? "註冊" : "登入"}</span>
+            <div style="flex:1;height:1px;background:var(--border)"></div>
+          </div>
 
           ${mode === "register" ? `<input id="auth-name" class="input" placeholder="顯示暱稱（選填）" />` : ""}
           <input id="auth-email" class="input" type="email" autocomplete="email" placeholder="電子信箱（Email）" />
           <input id="auth-pass" class="input" type="password" autocomplete="${mode === "register" ? "new-password" : "current-password"}" placeholder="密碼（至少 6 碼）" />
           <div id="auth-err" class="up" style="font-size:12px;display:none"></div>
           <button id="auth-submit" class="btn-primary" style="${mode === "register" && !agreed ? "opacity:0.55" : ""}">${mode === "register" ? "同意條款並建立免費帳號" : "登入帳號"}</button>
-
-          <div style="display:flex;align-items:center;gap:8px;margin:2px 0">
-            <div style="flex:1;height:1px;background:var(--border)"></div>
-            <span class="sub" style="font-size:11px">或使用 Google 帳號認證</span>
-            <div style="flex:1;height:1px;background:var(--border)"></div>
-          </div>
-
-          <div id="google-signin-slot" style="display:flex;justify-content:center;min-height:42px">
-            <button id="btn-google-fallback" class="btn-ghost" style="width:100%;padding:10px;font-weight:700;${!agreed ? "opacity:0.55" : ""}">G ${agreed ? "使用 Google 帳號登入" : "請先勾選同意免責同意書後使用 Google 登入"}</button>
-          </div>
 
           <button id="btn-guest-continue" class="gold-link" style="padding:4px 0;font-size:12px;color:var(--text-sub)">先以免費訪客身分體驗</button>
         </div>
@@ -337,71 +377,111 @@
         b.onclick = () => { mode = b.dataset.authM; draw(); };
       });
       $("#btn-guest-continue").onclick = () => {
+        clearTimeout(gsiRetryTimer);
         sessionStorage.setItem("chip_guest_ok", "1");
         closeModal();
       };
 
-      const mountGoogleSlot = () => {
+      const syncConsentVisual = () => {
+        const wrap = $("#auth-agree-wrap");
+        if (wrap) {
+          wrap.style.background = agreed ? "rgba(34,197,94,0.12)" : "rgba(239,68,68,0.1)";
+          wrap.style.borderColor = agreed ? "rgba(34,197,94,0.45)" : "rgba(239,68,68,0.4)";
+        }
+        const slot = $("#google-signin-slot");
+        if (slot) slot.style.opacity = agreed ? "1" : "0.45";
+        const gate = $("#google-consent-gate");
+        if (gate) {
+          gate.style.display = agreed ? "none" : "flex";
+          gate.style.pointerEvents = agreed ? "none" : "auto";
+        }
+        const subBtn = $("#auth-submit");
+        if (subBtn && mode === "register") subBtn.style.opacity = agreed ? "1" : "0.55";
+        const errEl = $("#auth-err");
+        if (agreed && errEl) errEl.style.display = "none";
+      };
+
+      const gateBtn = $("#google-consent-gate");
+      if (gateBtn) {
+        gateBtn.onclick = () => {
+          const errEl = $("#auth-err");
+          if (errEl) {
+            errEl.textContent = "使用 Google 帳號登入前，請先勾選上方《投資風險免責同意書》";
+            errEl.style.display = "block";
+          }
+          $("#auth-agree-wrap")?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+          showToast("請先勾選上方免責同意書，即可點選 Google 登入");
+        };
+      }
+
+      // 始終預先掛載官方 Google 登入按鈕（自動等待 /auth/config 與 gsi/client 就緒，絕不因勾選同意書重複 initialize 導致按鈕失效）
+      const mountGoogleButton = async (attempt = 0) => {
         const slot = $("#google-signin-slot");
         if (!slot) return;
-        if (!agreed) {
-          slot.innerHTML = `<button id="btn-google-locked" class="btn-ghost" style="width:100%;padding:10px;font-weight:700;opacity:0.6">G 請先勾選上方免責同意書以啟用 Google 登入</button>`;
-          $("#btn-google-locked").onclick = () => {
-            const errEl = $("#auth-err");
-            if (errEl) {
-              errEl.textContent = "使用 Google 帳號登入前，請先詳閱並勾選同意《投資風險免責同意書》";
-              errEl.style.display = "block";
-            }
-            $("#auth-agree-wrap")?.scrollIntoView?.({ behavior: "smooth", block: "center" });
-            showToast("請先勾選同意《投資風險免責同意書》");
+        if (!auth.googleClientId && attempt === 0) {
+          try {
+            const cfg = await apiFetch("/auth/config");
+            auth.googleEnabled = Boolean(cfg.google_enabled);
+            auth.googleClientId = cfg.google_client_id || "";
+          } catch { }
+        }
+        if (!document.body.contains(slot)) return;
+
+        if (!auth.googleEnabled || !auth.googleClientId) {
+          slot.innerHTML = `<button id="btn-google-fallback" type="button" class="btn-ghost" style="width:100%;padding:10px;font-weight:700">G 使用 Google 帳號登入</button>`;
+          $("#btn-google-fallback").onclick = () => {
+            showToast("伺服器尚未設定 CHIP_GOOGLE_CLIENT_ID，請先使用 Email 註冊或登入");
           };
           return;
         }
-        if (auth.googleEnabled && auth.googleClientId && window.google?.accounts?.id) {
+
+        if (!window.google?.accounts?.id) {
+          if (attempt < 24) {
+            gsiRetryTimer = setTimeout(() => mountGoogleButton(attempt + 1), 250);
+          } else {
+            slot.innerHTML = `<button id="btn-google-fallback" type="button" class="btn-ghost" style="width:100%;padding:10px;font-weight:700">G 重新載入 Google 登入</button>`;
+            $("#btn-google-fallback").onclick = () => {
+              showToast("Google 登入元件載入逾時，請檢查網路或關閉廣告阻擋後重試");
+              mountGoogleButton(0);
+            };
+          }
+          return;
+        }
+
+        try {
+          if (!gsiInitialized) {
+            window.google.accounts.id.initialize({
+              client_id: auth.googleClientId,
+              callback: handleGoogleCredentialResponse
+            });
+            gsiInitialized = true;
+          }
           slot.innerHTML = "";
-          window.google.accounts.id.initialize({
-            client_id: auth.googleClientId,
-            callback: async (resp) => {
-              try {
-                saveJSON(DISCLAIMER_KEY, DISCLAIMER_VERSION);
-                const res = await apiFetch("/auth/google", {
-                  method: "POST",
-                  body: JSON.stringify({ id_token: resp.credential, accepted_disclaimer: true })
-                });
-                setAuthSession(res.access_token, res.user);
-                closeModal();
-                showToast(`Google 登入成功：${res.user.display_name}（免費版）`);
-                switchTab(state.tab);
-              } catch (err) {
-                showToast(`Google 登入失敗：${err.message}`);
-              }
-            }
+          const btnWidth = Math.min(300, Math.max(220, Math.floor(slot.clientWidth || 280)));
+          window.google.accounts.id.renderButton(slot, {
+            theme: "filled_black",
+            size: "large",
+            width: btnWidth,
+            text: "continue_with"
           });
-          window.google.accounts.id.renderButton(slot, { theme: "filled_black", size: "large", width: 300, text: "continue_with" });
-        } else {
-          slot.innerHTML = `<button id="btn-google-fallback" class="btn-ghost" style="width:100%;padding:10px;font-weight:700">G 使用 Google 帳號登入</button>`;
+        } catch (err) {
+          slot.innerHTML = `<button id="btn-google-fallback" type="button" class="btn-ghost" style="width:100%;padding:10px;font-weight:700">G 使用 Google 帳號登入</button>`;
           $("#btn-google-fallback").onclick = () => {
-            showToast("請於 Render 環境變數填入 CHIP_GOOGLE_CLIENT_ID 即可啟用 Google 一鍵登入，目前可先用 Email 註冊！");
+            try { window.google.accounts.id.prompt(); } catch { }
+            showToast(`Google 登入初始化異常：${err?.message || "請重整頁面"}`);
           };
         }
       };
 
       const agreeCb = $("#auth-agree-disclaimer");
       if (agreeCb) {
-        agreeCb.onchange = () => {
-          agreed = agreeCb.checked;
+        const onConsentToggle = () => {
+          agreed = Boolean(agreeCb.checked);
           if (agreed) saveJSON(DISCLAIMER_KEY, DISCLAIMER_VERSION);
-          const wrap = $("#auth-agree-wrap");
-          if (wrap) {
-            wrap.style.background = agreed ? "rgba(34,197,94,0.1)" : "rgba(239,68,68,0.08)";
-            wrap.style.borderColor = agreed ? "rgba(34,197,94,0.35)" : "rgba(239,68,68,0.3)";
-          }
-          const subBtn = $("#auth-submit");
-          if (subBtn && mode === "register") subBtn.style.opacity = agreed ? "1" : "0.55";
-          const errEl = $("#auth-err");
-          if (agreed && errEl) errEl.style.display = "none";
-          mountGoogleSlot();
+          syncConsentVisual();
         };
+        agreeCb.onchange = onConsentToggle;
+        agreeCb.oninput = onConsentToggle;
       }
 
       $("#auth-submit").onclick = async () => {
@@ -433,7 +513,8 @@
         }
       };
 
-      mountGoogleSlot();
+      syncConsentVisual();
+      mountGoogleButton(0);
     };
     draw();
   }
