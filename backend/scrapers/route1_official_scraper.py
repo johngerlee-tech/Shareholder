@@ -3,7 +3,9 @@ from __future__ import annotations
 import logging
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
+# pyrefly: ignore[missing-import]
 import httpx
+# pyrefly: ignore[missing-import]
 from sqlalchemy.orm import Session
 
 from models.entities import DailyPrice, Fundamental, MarketOverview, Stock

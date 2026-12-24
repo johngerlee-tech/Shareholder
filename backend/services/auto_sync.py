@@ -4,6 +4,7 @@ import logging
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+# pyrefly: ignore[missing-import]
 from sqlalchemy import func
 
 from database import SessionLocal

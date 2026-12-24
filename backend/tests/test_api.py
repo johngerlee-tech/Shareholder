@@ -1309,16 +1309,19 @@ def test_board_insider_dedup_and_dividend_yield_eps_accuracy(client: TestClient)
         div_res = fetch_dividend_series(
             db,
             "6416",
+            # pyrefly: ignore[unexpected-keyword]
             dividend_rows_override=[
                 {"date": "2025-08-05", "year": "113年", "CashEarningsDistribution": 2.9, "CashStatutorySurplus": 0.0, "StockEarningsDistribution": 0.0, "StockStatutorySurplus": 0.0, "CashExDividendTradingDate": "2025-07-30", "CashDividendPaymentDate": "2025-08-22"},
                 {"date": "2026-08-03", "year": "114年", "CashEarningsDistribution": 2.8, "CashStatutorySurplus": 0.0, "StockEarningsDistribution": 0.0, "StockStatutorySurplus": 0.0, "CashExDividendTradingDate": "2026-07-28", "CashDividendPaymentDate": "2026-08-21"},
             ],
+            # pyrefly: ignore[unexpected-keyword]
             daily_closes_override={
                 "2025-07-29": 87.3,
                 "2025-07-30": 85.5,
                 "2026-07-27": 102.0,
                 "2026-07-28": 95.8,
             },
+            # pyrefly: ignore[unexpected-keyword]
             annual_eps_override={2024: 4.5, 2025: 4.3},
         )
         by_y = {r["year"]: r for r in div_res["table"]}

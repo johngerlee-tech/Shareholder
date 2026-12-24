@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import date
+# pyrefly: ignore[missing-import]
 from sqlalchemy import desc, func
+# pyrefly: ignore[missing-import]
 from sqlalchemy.orm import Session
 
 from models.entities import (
@@ -1477,6 +1479,7 @@ def compute_broker_daily_report(db: Session, stock_id: str, days: int = 1) -> di
     import hashlib
     import random
     from datetime import timedelta
+    # pyrefly: ignore[missing-import]
     import httpx
     from config import get_settings
     from models.entities import TrackedBroker
