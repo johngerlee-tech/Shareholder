@@ -743,13 +743,13 @@ window.ChipCharts = (() => {
     const n = points.length;
     const xOf = (i) => padL + (i / (n - 1)) * plotW;
 
-    // 上圖範圍：左軸大戶%、右軸股價
-    const majors = points.map((p) => p.major_ratio_pct ?? 50);
-    const minors = points.map((p) => p.minor_ratio_pct ?? 10);
+    // 上圖範圍：左軸大戶%、右軸股價（嚴格只採真實非空集保點位，絕不補假水平線）
+    const validMajors = points.map((p) => p.major_ratio_pct).filter((v) => v != null);
+    const validMinors = points.map((p) => p.minor_ratio_pct).filter((v) => v != null);
     const prices = points.map((p) => p.close);
 
-    const mMin = fixedScale ? 0 : Math.max(0, Math.min(...majors) - 2);
-    const mMax = fixedScale ? 100 : Math.min(100, Math.max(...majors) + 2);
+    const mMin = fixedScale ? 0 : (validMajors.length ? Math.max(0, Math.min(...validMajors) - 2) : 0);
+    const mMax = fixedScale ? 100 : (validMajors.length ? Math.min(100, Math.max(...validMajors) + 2) : 100);
     const pMin = Math.min(...prices) * 0.96;
     const pMax = Math.max(...prices) * 1.04;
 
@@ -758,8 +758,8 @@ window.ChipCharts = (() => {
 
     // 下圖範圍：大戶% vs 小戶%
     const botTop = topH + gap;
-    const miMin = fixedScale ? 0 : Math.max(0, Math.min(...minors) - 1.5);
-    const miMax = fixedScale ? 100 : Math.min(100, Math.max(...minors) + 1.5);
+    const miMin = fixedScale ? 0 : (validMinors.length ? Math.max(0, Math.min(...validMinors) - 1.5) : 0);
+    const miMax = fixedScale ? 100 : (validMinors.length ? Math.min(100, Math.max(...validMinors) + 1.5) : 100);
     const yMajorBot = (v) => botTop + (1 - (v - mMin) / Math.max(0.5, mMax - mMin)) * botH;
     const yMinorBot = (v) => botTop + (1 - (v - miMin) / Math.max(0.5, miMax - miMin)) * botH;
 
@@ -778,7 +778,8 @@ window.ChipCharts = (() => {
     const barW = Math.max(2, Math.min(8, plotW / n * 0.55));
     ctx.fillStyle = "rgba(229,184,105,0.45)";
     points.forEach((p, i) => {
-      const y = yMajorTop(p.major_ratio_pct ?? mMin);
+      if (p.major_ratio_pct == null) return;
+      const y = yMajorTop(p.major_ratio_pct);
       ctx.fillRect(xOf(i) - barW / 2, y, barW, (topH - 6) - y);
     });
 
@@ -789,7 +790,7 @@ window.ChipCharts = (() => {
     });
     ctx.stroke();
 
-    // 下圖標題與雙曲線（大股東金線 vs 小股東青線）
+    // 下圖標題與雙曲線（大股東金線 vs 小股東青線，跳過 null 缺口不連假線）
     ctx.font = "600 10px -apple-system, sans-serif";
     ctx.textAlign = "left"; ctx.fillStyle = COL.gold;
     ctx.fillText(`■ 大股東(>${majorLots}張)%`, padL, botTop - 8);
@@ -808,16 +809,20 @@ window.ChipCharts = (() => {
     });
 
     ctx.beginPath(); ctx.strokeStyle = COL.gold; ctx.lineWidth = 2;
+    let majStarted = false;
     points.forEach((p, i) => {
-      const x = xOf(i), y = yMajorBot(p.major_ratio_pct ?? mMin);
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      if (p.major_ratio_pct == null) { majStarted = false; return; }
+      const x = xOf(i), y = yMajorBot(p.major_ratio_pct);
+      if (!majStarted) { ctx.moveTo(x, y); majStarted = true; } else ctx.lineTo(x, y);
     });
     ctx.stroke();
 
     ctx.beginPath(); ctx.strokeStyle = COL.cyan; ctx.lineWidth = 1.8;
+    let minStarted = false;
     points.forEach((p, i) => {
-      const x = xOf(i), y = yMinorBot(p.minor_ratio_pct ?? miMin);
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      if (p.minor_ratio_pct == null) { minStarted = false; return; }
+      const x = xOf(i), y = yMinorBot(p.minor_ratio_pct);
+      if (!minStarted) { ctx.moveTo(x, y); minStarted = true; } else ctx.lineTo(x, y);
     });
     ctx.stroke();
 
@@ -896,9 +901,9 @@ window.ChipCharts = (() => {
     const yBar = (v) => padT + (1 - (v - bMin) / bSpan) * plotH;
     const yZero = yBar(0);
 
-    const lineVals = points.map((p) => Number(p[cfg.lineKey] || 0));
-    const lMin = Math.min(...lineVals) * 0.92;
-    const lMax = Math.max(0.1, ...lineVals) * 1.08;
+    const rawLineVals = points.map((p) => p[cfg.lineKey]).filter((v) => v != null && Number(v) > 0).map(Number);
+    const lMin = rawLineVals.length ? Math.min(...rawLineVals) * 0.92 : 0;
+    const lMax = rawLineVals.length ? Math.max(...rawLineVals) * 1.08 : 1;
     const lSpan = Math.max(0.1, lMax - lMin);
     const yLine = (v) => padT + (1 - (v - lMin) / lSpan) * plotH;
 
@@ -933,11 +938,14 @@ window.ChipCharts = (() => {
       }
     });
 
-    // 折線
+    // 折線（跳過無股價／null 之早年點位，避免折線驟降至 0）
     ctx.beginPath(); ctx.strokeStyle = COL.up; ctx.lineWidth = 1.9;
+    let lineStarted = false;
     points.forEach((p, i) => {
-      const x = xOf(i), y = yLine(Number(p[cfg.lineKey] || 0));
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      const lv = p[cfg.lineKey];
+      if (lv == null || Number(lv) <= 0) { lineStarted = false; return; }
+      const x = xOf(i), y = yLine(Number(lv));
+      if (!lineStarted) { ctx.moveTo(x, y); lineStarted = true; } else ctx.lineTo(x, y);
     });
     ctx.stroke();
 

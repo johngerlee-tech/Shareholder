@@ -441,7 +441,7 @@
               client_id: cfg.google_client_id,
               callback: async (resp) => {
                 try {
-                  const res = await api("/auth/google", { method: "POST", body: JSON.stringify({ id_token: resp.credential }) });
+                  const res = await api("/auth/google", { method: "POST", body: JSON.stringify({ id_token: resp.credential, accepted_disclaimer: true }) });
                   if (!res.user?.is_super_admin) { showLogin("僅限超級總管帳號存取管理後台"); return; }
                   token = res.access_token;
                   localStorage.setItem(TOKEN_KEY, JSON.stringify(token));

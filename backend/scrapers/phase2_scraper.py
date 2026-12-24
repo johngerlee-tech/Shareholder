@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import logging
+import re
 from datetime import date
 import httpx
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from models.entities import DailyInstitutional, DailyPrice, MarketOverview, Stock
-from scrapers.twse_tpex_scraper import HTTP_HEADERS, _parse_tw_date, _to_float, _to_int
+from scrapers.twse_tpex_scraper import HTTP_HEADERS, _parse_tw_date, _shares_to_lots, _to_float, _to_int
 
 logger = logging.getLogger(__name__)
 
@@ -15,10 +16,23 @@ TWSE_MI_MARGN_URL = "https://www.twse.com.tw/rwd/zh/marginTrading/MI_MARGN?respo
 TWSE_TWTB4U_URL = "https://www.twse.com.tw/rwd/zh/dayTrading/TWTB4U?response=json"
 TWSE_TWT93U_URL = "https://www.twse.com.tw/rwd/zh/marginTrading/TWT93U?response=json"
 TWSE_MI_QFIIS_URL = "https://www.twse.com.tw/rwd/zh/fund/MI_QFIIS?response=json&selectType=ALLBUT0999"
+TPEX_QFII_URL = "https://www.tpex.org.tw/openapi/v1/tpex_3insti_qfii"
+TPEX_SBL_URL = "https://www.tpex.org.tw/openapi/v1/tpex_margin_sbl"
 TWSE_NOTICE_URL = "https://openapi.twse.com.tw/v1/announcement/notice"
 TWSE_PUNISH_URL = "https://openapi.twse.com.tw/v1/announcement/punish"
 TPEX_WARNING_URL = "https://www.tpex.org.tw/openapi/v1/tpex_trading_warning_information"
 TPEX_DISPOSAL_URL = "https://www.tpex.org.tw/openapi/v1/tpex_disposal_information"
+
+
+def _normalize_disposition_period(raw: str | None) -> str:
+    """統一處置期間格式（例：'1151221~1151228' -> '115/12/21～115/12/28'）"""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    m = re.match(r"^(\d{3})(\d{2})(\d{2})\s*[~～\-]\s*(\d{3})(\d{2})(\d{2})$", s)
+    if m:
+        return f"{m.group(1)}/{m.group(2)}/{m.group(3)}～{m.group(4)}/{m.group(5)}/{m.group(6)}"
+    return s.replace("~", "～")
 
 
 def sync_twse_margin_trading(db: Session, payload_override: dict | None = None) -> int:
@@ -248,6 +262,99 @@ def sync_twse_foreign_holdings(db: Session, payload_override: dict | None = None
     return updated
 
 
+def sync_tpex_foreign_holdings(db: Session, payload_override: list[dict] | None = None) -> int:
+    """抓取櫃買中心 OpenAPI `tpex_3insti_qfii` 上櫃外資持股比率與發行股本（修正上櫃籌碼分布外資 0% 缺口）"""
+    if payload_override is not None:
+        records = payload_override
+    else:
+        with httpx.Client(timeout=30.0, headers=HTTP_HEADERS) as client:
+            r = client.get(TPEX_QFII_URL)
+            r.raise_for_status()
+            records = r.json()
+
+    if not isinstance(records, list) or not records:
+        return 0
+
+    target_date = _parse_tw_date(records[0].get("Date"))
+    stock_map = {s.stock_id: s for s in db.query(Stock).all()}
+    inst_map = {
+        r.stock_id: r
+        for r in db.query(DailyInstitutional).filter(DailyInstitutional.trade_date == target_date).all()
+    }
+
+    updated = 0
+    for row in records:
+        sid = str(row.get("SecuritiesCompanyCode") or "").strip()
+        s = stock_map.get(sid)
+        if not s:
+            continue
+        issued_raw = _to_int(row.get("NumberOfSharesIssued"))
+        pct_raw = str(row.get("PercentageOfSharesOC/FMIHeld") or row.get("PercentageOfSharesOC/FIHeld") or "0").replace("%", "")
+        foreign_pct = round(_to_float(pct_raw), 2)
+        if issued_raw > 0:
+            s.issued_shares = issued_raw // 1000
+            s.capital_billion = round((issued_raw * 10.0) / 1e8, 2)
+        s.foreign_holding_pct = foreign_pct
+
+        rec = inst_map.get(sid)
+        if rec:
+            rec.foreign_holding_pct = foreign_pct
+        updated += 1
+
+    db.commit()
+    logger.info("Synced %d TPEx QFII foreign holding rows for %s", updated, target_date)
+    return updated
+
+
+def sync_tpex_sbl(db: Session, payload_override: list[dict] | None = None) -> int:
+    """抓取櫃買中心 OpenAPI `tpex_margin_sbl` 上櫃借券賣出餘額與日變動（股 -> 張）"""
+    if payload_override is not None:
+        records = payload_override
+    else:
+        with httpx.Client(timeout=30.0, headers=HTTP_HEADERS) as client:
+            r = client.get(TPEX_SBL_URL)
+            r.raise_for_status()
+            records = r.json()
+
+    if not isinstance(records, list) or not records:
+        return 0
+
+    target_date = _parse_tw_date(records[0].get("Date"))
+    existing_stocks = {s[0] for s in db.query(Stock.stock_id).all()}
+    existing_inst = {
+        r.stock_id: r
+        for r in db.query(DailyInstitutional).filter(DailyInstitutional.trade_date == target_date).all()
+    }
+
+    updated = 0
+    for row in records:
+        sid = str(row.get("SecuritiesCompanyCode") or "").strip()
+        if sid not in existing_stocks:
+            continue
+        prev_sbl = _shares_to_lots(_to_int(row.get("SecuritiesBorrowingBalancePreviousDay")))
+        curr_sbl = _shares_to_lots(_to_int(row.get("SecuritiesBorrowingBalanceOfTheMarketDay")))
+        chg_sbl = curr_sbl - prev_sbl
+
+        rec = existing_inst.get(sid)
+        if rec:
+            rec.sbl_balance = curr_sbl
+            rec.sbl_change = chg_sbl
+        else:
+            db.add(
+                DailyInstitutional(
+                    stock_id=sid,
+                    trade_date=target_date,
+                    sbl_balance=curr_sbl,
+                    sbl_change=chg_sbl,
+                )
+            )
+        updated += 1
+
+    db.commit()
+    logger.info("Synced %d TPEx SBL rows for %s", updated, target_date)
+    return updated
+
+
 def sync_warnings_and_dispositions(
     db: Session,
     twse_notice_override: list[dict] | None = None,
@@ -285,11 +392,11 @@ def sync_warnings_and_dispositions(
     for row in twse_punish or []:
         sid = str(row.get("Code") or "").strip()
         if sid:
-            disposition_map[sid] = str(row.get("DispositionPeriod") or "").strip()
+            disposition_map[sid] = _normalize_disposition_period(row.get("DispositionPeriod"))
     for row in tpex_disp or []:
         sid = str(row.get("SecuritiesCompanyCode") or "").strip()
         if sid:
-            disposition_map[sid] = str(row.get("DispositionPeriod") or "").strip()
+            disposition_map[sid] = _normalize_disposition_period(row.get("DispositionPeriod"))
 
     # 若抓到任何最新公告才重置標記，避免網路失敗清空既有狀態
     if attention_ids or disposition_map:

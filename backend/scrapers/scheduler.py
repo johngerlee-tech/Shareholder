@@ -7,6 +7,8 @@ from apscheduler.triggers.cron import CronTrigger
 from database import SessionLocal
 from scrapers.gov_major_scraper import sync_gov_bank_day
 from scrapers.phase2_scraper import (
+    sync_tpex_foreign_holdings,
+    sync_tpex_sbl,
     sync_twse_day_trading,
     sync_twse_foreign_holdings,
     sync_twse_margin_trading,
@@ -41,6 +43,7 @@ def _job_daily_post_market() -> None:
         sync_taifex_futures_chips(db)
         sync_twse_day_trading(db)
         sync_twse_foreign_holdings(db)
+        sync_tpex_foreign_holdings(db)
         sync_warnings_and_dispositions(db)
     except Exception:
         logger.exception("Daily post-market ETL job failed")
@@ -64,6 +67,7 @@ def _job_daily_margin() -> None:
         sync_twse_margin_trading(db)
         sync_tpex_margin_trading(db)
         sync_twse_sbl(db)
+        sync_tpex_sbl(db)
     except Exception:
         logger.exception("Daily margin ETL job failed")
     finally:

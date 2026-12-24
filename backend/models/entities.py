@@ -55,6 +55,7 @@ class WeeklyTDCCChip(Base):
     __table_args__ = (
         UniqueConstraint("stock_id", "data_date", "level", name="uq_tdcc_stock_date_level"),
         Index("ix_tdcc_stock_date", "stock_id", "data_date"),
+        Index("ix_tdcc_level_date_stock", "level", "data_date", "stock_id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -75,6 +76,7 @@ class DailyPrice(Base):
     __table_args__ = (
         UniqueConstraint("stock_id", "trade_date", name="uq_price_stock_date"),
         Index("ix_price_stock_date", "stock_id", "trade_date"),
+        Index("ix_price_date_stock", "trade_date", "stock_id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -102,6 +104,7 @@ class DailyInstitutional(Base):
     __table_args__ = (
         UniqueConstraint("stock_id", "trade_date", name="uq_inst_stock_date"),
         Index("ix_inst_stock_date", "stock_id", "trade_date"),
+        Index("ix_inst_date_stock", "trade_date", "stock_id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -160,7 +163,10 @@ class Fundamental(Base):
     """季／月基本面與董監持股指標"""
 
     __tablename__ = "fundamentals"
-    __table_args__ = (UniqueConstraint("stock_id", "period", name="uq_fund_stock_period"),)
+    __table_args__ = (
+        UniqueConstraint("stock_id", "period", name="uq_fund_stock_period"),
+        Index("ix_fund_stock_period", "stock_id", "period"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     stock_id: Mapped[str] = mapped_column(ForeignKey("stocks.stock_id"), nullable=False, index=True)
@@ -217,11 +223,13 @@ class StockNews(Base):
 
 
 class AlertRule(Base):
-    """到價通知與籌碼異動推播規則"""
+    """到價通知與籌碼異動推播規則（依會員 user_id 帳號隔離）"""
 
     __tablename__ = "alert_rules"
+    __table_args__ = (Index("ix_alert_user_id", "user_id"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     stock_id: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
     stock_name: Mapped[str] = mapped_column(String(64), default="")
     alert_type: Mapped[str] = mapped_column(String(32), nullable=False)  # price_above / price_below / major_chip_jump
@@ -245,12 +253,17 @@ class DeviceToken(Base):
 
 
 class TrackedBroker(Base):
-    """使用者自訂追蹤的券商分點"""
+    """使用者自訂追蹤的券商分點（依會員 user_id 帳號隔離）"""
 
     __tablename__ = "tracked_brokers"
+    __table_args__ = (
+        UniqueConstraint("user_id", "broker_code", name="uq_tracked_broker_user_code"),
+        Index("ix_tracked_broker_user_id", "user_id"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    broker_code: Mapped[str] = mapped_column(String(16), unique=True, nullable=False)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    broker_code: Mapped[str] = mapped_column(String(16), nullable=False)
     broker_name: Mapped[str] = mapped_column(String(64), nullable=False)
     note: Mapped[str] = mapped_column(String(128), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)

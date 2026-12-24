@@ -133,29 +133,43 @@ def test_alerts_brokers_and_apns(client: TestClient):
     )
     assert reg.status_code == 200
 
+    # 未登入不可存取個人警示與追蹤分點（帳號隔離防護）
+    assert client.get("/api/v1/alerts").status_code == 401
+    assert client.get("/api/v1/tracked-brokers").status_code == 401
+
+    # 註冊登入取得會員憑證
+    u_reg = client.post(
+        "/api/v1/auth/register",
+        json={"email": "alerts_owner@example.com", "password": "password123", "accepted_disclaimer": True},
+    )
+    assert u_reg.status_code == 200
+    hdrs = {"Authorization": f"Bearer {u_reg.json()['access_token']}"}
+
     # 建立一定會觸發的到價通知（台積電收盤 1085 >= 1000）
     created = client.post(
         "/api/v1/alerts",
+        headers=hdrs,
         json={"stock_id": "2330", "alert_type": "price_above", "threshold_value": 1000.0},
     )
     assert created.status_code == 200
     alert_id = created.json()["id"]
 
-    eval_res = client.post("/api/v1/alerts/evaluate")
+    eval_res = client.post("/api/v1/alerts/evaluate", headers=hdrs)
     assert eval_res.status_code == 200
     assert eval_res.json()["triggered_count"] >= 1
 
-    del_res = client.delete(f"/api/v1/alerts/{alert_id}")
+    del_res = client.delete(f"/api/v1/alerts/{alert_id}", headers=hdrs)
     assert del_res.status_code == 200
 
     # 追蹤券商分點 CRUD
     b_res = client.post(
         "/api/v1/tracked-brokers",
+        headers=hdrs,
         json={"broker_code": "1470", "broker_name": "台灣摩根士丹利", "note": "外資重點分點"},
     )
     assert b_res.status_code == 200
     bid = b_res.json()["id"]
-    assert client.delete(f"/api/v1/tracked-brokers/{bid}").status_code == 200
+    assert client.delete(f"/api/v1/tracked-brokers/{bid}", headers=hdrs).status_code == 200
 
 
 def test_render_cloud_readiness(client: TestClient, monkeypatch):
@@ -350,17 +364,21 @@ def test_phase1_indicators_rss_brokers_and_6x6_thresholds(client: TestClient):
     assert c100["summary"]["major_ratio_pct"] > c1000["summary"]["major_ratio_pct"]
     assert c100["summary"]["minor_ratio_pct"] > c1000["summary"]["minor_ratio_pct"]
 
-    # 4. 分點日報（天數切換）＋ 分點主力（TopN 切換）
+    # 4. 分點日報（真實富邦／國泰 DJ 免費來源，零假數據）＋ 分點主力（未設付費金鑰誠實回傳 unavailable）
     rep = client.get("/api/v1/stocks/2330/brokers/report?days=20")
     assert rep.status_code == 200
-    assert len(rep.json()["buy_top10"]) == 10
-    assert len(rep.json()["sell_top10"]) == 10
+    rep_body = rep.json()
+    assert rep_body["data_mode"] in ("dj_live", "finmind_live", "unavailable")
+    assert rep_body["data_mode"] != "demo_broker_model"
+    if rep_body["data_mode"] in ("dj_live", "finmind_live"):
+        assert len(rep_body["buy_top10"]) > 0
+        assert len(rep_body["sell_top10"]) > 0
 
     mf = client.get("/api/v1/stocks/2330/brokers/main-force?top_n=5&days=30")
     assert mf.status_code == 200
     assert mf.json()["top_n"] == 5
-    assert len(mf.json()["points"]) > 0
-    assert "conc_20d" in mf.json()["points"][-1]
+    assert mf.json()["data_mode"] in ("finmind_live", "unavailable")
+    assert mf.json()["data_mode"] != "demo_broker_model"
 
     # 5. 三大法人＋資券聯動序列
     cs = client.get("/api/v1/stocks/2330/chips-series?days=30")
@@ -766,8 +784,14 @@ def test_route1_official_scrapers_and_route2_push_swipe_charts(client: TestClien
     finally:
         db.close()
 
-    # 4. 路線 2 測試推播端點 + 前端自選左滑、Telegram/WebPush、270分分時軸與 K 線縮放平移
-    tp = client.post("/api/v1/alerts/test-push", json={"title": "測試", "body": "OK"})
+    # 4. 路線 2 測試推播端點（需登入認證） + 前端自選左滑、Telegram/WebPush、270分分時軸與 K 線縮放平移
+    assert client.post("/api/v1/alerts/test-push", json={"title": "測試", "body": "OK"}).status_code == 401
+    login_owner = client.post(
+        "/api/v1/auth/login",
+        json={"email": "alerts_owner@example.com", "password": "password123"},
+    )
+    owner_hdrs = {"Authorization": f"Bearer {login_owner.json()['access_token']}"}
+    tp = client.post("/api/v1/alerts/test-push", headers=owner_hdrs, json={"title": "測試", "body": "OK"})
     assert tp.status_code == 200 and "configured_channels" in tp.json()
 
     app_js = client.get("/app/app.js").text
@@ -787,10 +811,15 @@ def test_auth_register_login_google_free_plan_and_watchlist_sync(client: TestCli
     assert cfg.json()["default_plan"] == "free"
     assert cfg.json()["vip_commerce_enabled"] is False
 
-    # 2. 首次 Email 註冊 -> 預設一律免費版 (free, is_vip=False)
-    reg = client.post(
+    # 2. 首次 Email 註冊 -> 預設一律免費版 (free, is_vip=False)，未勾選免責同意書必拒
+    no_disc = client.post(
         "/api/v1/auth/register",
         json={"email": "investor@example.com", "password": "secret123", "display_name": "波段大戶"},
+    )
+    assert no_disc.status_code == 400
+    reg = client.post(
+        "/api/v1/auth/register",
+        json={"email": "investor@example.com", "password": "secret123", "display_name": "波段大戶", "accepted_disclaimer": True},
     )
     assert reg.status_code == 200
     body = reg.json()
@@ -800,7 +829,10 @@ def test_auth_register_login_google_free_plan_and_watchlist_sync(client: TestCli
     assert body["user"]["display_name"] == "波段大戶"
 
     # 重複註冊阻擋 (409)
-    dup = client.post("/api/v1/auth/register", json={"email": "investor@example.com", "password": "secret123"})
+    dup = client.post(
+        "/api/v1/auth/register",
+        json={"email": "investor@example.com", "password": "secret123", "accepted_disclaimer": True},
+    )
     assert dup.status_code == 409
 
     # 3. Email 登入 + /auth/me 驗證
@@ -874,7 +906,7 @@ def test_super_admin_console_vip_approval_and_dynamic_permissions(client: TestCl
     # 2. 超級總管 johngerlee@gmail.com 註冊並取得總管憑證
     admin_reg = client.post(
         "/api/v1/auth/register",
-        json={"email": "johngerlee@gmail.com", "password": "admin-password-123", "display_name": "超級總管"},
+        json={"email": "johngerlee@gmail.com", "password": "admin-password-123", "display_name": "超級總管", "accepted_disclaimer": True},
     )
     assert admin_reg.status_code == 200
     admin_body = admin_reg.json()
@@ -1354,6 +1386,142 @@ def test_board_insider_dedup_and_dividend_yield_eps_accuracy(client: TestClient)
     m_idx = re.search(r'/app/app\.js\?v=(\d+)', idx_html)
     assert m_app and m_sw and m_idx
     assert m_app.group(1) == m_sw.group(1) == f"v{m_idx.group(1)}"
+
+
+def test_pre_launch_qa_zero_fake_data_isolation_tpex_and_dj_brokers(client: TestClient, monkeypatch):
+    """
+    上線前 QA 完整回歸測試：
+    1. 零假數據：營收／獲利／股利於外部無資料時誠實回傳 source='unavailable' + 空陣列（絕不偽造曲線）
+    2. 富邦／國泰 DJ 真實個股分點日報解析（含 UTF-16BE Hex 代碼解碼）＋ 分點主力零假模型
+    3. 上櫃外資持股比 (tpex_3insti_qfii)、上櫃借券 (tpex_margin_sbl) 與處置期間格式正規化
+    4. 大股東對齊圖早於最早集保日不硬塞左側水平直線 (major_ratio_pct=None)
+    5. 免責同意書省略欄位即拒 (400) ＋ 多會員到價通知／追蹤分點完整帳號隔離（A 與 B 互不可見且可各自追蹤同一分點）
+    """
+    from datetime import date
+    from database import SessionLocal
+    from models.entities import DailyInstitutional, Stock, WeeklyTDCCChip
+    from scrapers.gov_major_scraper import _decode_dj_broker_code, parse_dj_stock_broker_html
+    from scrapers.phase2_scraper import (
+        _normalize_disposition_period,
+        sync_tpex_foreign_holdings,
+        sync_tpex_sbl,
+    )
+    from services.cache import cache_service
+    from services.chip_engine import compute_aligned_chart
+    from services.fundamentals_service import (
+        fetch_dividend_series,
+        fetch_earnings_series,
+        fetch_revenue_series,
+    )
+
+    # 1. 零假數據：模擬 FinMind 查無資料 -> 一律回傳 source='unavailable' 與空 points
+    cache_service.clear()
+    monkeypatch.setattr("services.fundamentals_service._finmind_get", lambda *a, **kw: [])
+    db = SessionLocal()
+    try:
+        rev = fetch_revenue_series(db, "9999", mode="month")
+        assert rev["source"] == "unavailable" and rev["points"] == [] and rev["table"] == []
+        earn = fetch_earnings_series(db, "9999", mode="quarter")
+        assert earn["source"] == "unavailable" and earn["points"] == [] and earn["cross_year_table"] == []
+        div = fetch_dividend_series(db, "9999", dividend_rows_override=[], daily_closes_override={}, annual_eps_override={})
+        assert div["source"] == "unavailable" and div["points"] == [] and div["table"] == []
+
+        # 2. 富邦／國泰 DJ 個股分點 HTML 解析與 UTF-16BE Hex 分點代碼還原
+        assert _decode_dj_broker_code("0039004100300030") == "9A00"
+        assert _decode_dj_broker_code("9800") == "9800"
+        sample_dj_broker = """
+        <div>2026/12/24 ~ 2026/12/24</div>
+        <table>
+          <tr><td><a href="zco0.djhtm?a=2330&b=9800">元大證券</a></td><td>3,288</td><td>660</td><td>2,628</td><td>18.14%</td>
+              <td><a href="zco0.djhtm?a=2330&b=0039004100300030">永豐金證券</a></td><td>1,109</td><td>1,990</td><td>881</td><td>6.08%</td></tr>
+        </table>
+        """
+        dt_dj, b_list, s_list = parse_dj_stock_broker_html(sample_dj_broker)
+        assert dt_dj == date(2026, 12, 24)
+        assert len(b_list) == 1 and b_list[0]["broker_code"] == "9800" and b_list[0]["net_lots"] == 2628
+        assert len(s_list) == 1 and s_list[0]["broker_code"] == "9A00" and s_list[0]["net_lots"] == 881
+
+        # 3. 上櫃外資持股比、上櫃借券與處置期間格式正規化
+        assert _normalize_disposition_period("1151221~1151228") == "115/12/21～115/12/28"
+        q_cnt = sync_tpex_foreign_holdings(
+            db,
+            payload_override=[
+                {
+                    "Date": "1151224",
+                    "SecuritiesCompanyCode": "8069",
+                    "NumberOfSharesIssued": "1154360555",
+                    "PercentageOfSharesOC/FMIHeld": "41.86%",
+                }
+            ],
+        )
+        assert q_cnt == 1
+        s8069 = db.query(Stock).filter_by(stock_id="8069").first()
+        assert s8069 is not None and s8069.foreign_holding_pct == 41.86
+
+        sbl_cnt = sync_tpex_sbl(
+            db,
+            payload_override=[
+                {
+                    "Date": "1151224",
+                    "SecuritiesCompanyCode": "8069",
+                    "SecuritiesBorrowingBalancePreviousDay": "26426022",
+                    "SecuritiesBorrowingBalanceOfTheMarketDay": "25829022",
+                }
+            ],
+        )
+        assert sbl_cnt == 1
+        inst_8069 = db.query(DailyInstitutional).filter_by(stock_id="8069", trade_date=date(2026, 12, 24)).first()
+        assert inst_8069 is not None and inst_8069.sbl_balance == 25829 and inst_8069.sbl_change == -597
+
+        # 4. 大股東週報對齊圖：早於最早集保日的交易日不硬補左側水平直線
+        db.query(WeeklyTDCCChip).filter(
+            WeeklyTDCCChip.stock_id == "8069",
+            WeeklyTDCCChip.data_date < date(2026, 12, 11),
+        ).delete()
+        db.commit()
+        aligned_8069 = compute_aligned_chart(db, "8069", days=60)
+        early_pts = [p for p in aligned_8069.points if p.trade_date < date(2026, 12, 11)]
+        assert len(early_pts) > 0
+        assert all(p.major_ratio_pct is None for p in early_pts)
+    finally:
+        db.close()
+
+    # 5. 免責同意書省略欄位即拒 + 雙會員 (A vs B) 警示與追蹤分點完全隔離
+    assert client.post("/api/v1/auth/google", json={"id_token": "dummy"}).status_code == 400
+
+    ua = client.post(
+        "/api/v1/auth/register",
+        json={"email": "user_a_iso@example.com", "password": "password123", "accepted_disclaimer": True},
+    )
+    ub = client.post(
+        "/api/v1/auth/register",
+        json={"email": "user_b_iso@example.com", "password": "password123", "accepted_disclaimer": True},
+    )
+    assert ua.status_code == 200 and ub.status_code == 200
+    ha = {"Authorization": f"Bearer {ua.json()['access_token']}"}
+    hb = {"Authorization": f"Bearer {ub.json()['access_token']}"}
+
+    a_alert = client.post(
+        "/api/v1/alerts",
+        headers=ha,
+        json={"stock_id": "2330", "alert_type": "price_above", "threshold_value": 1000.0},
+    )
+    assert a_alert.status_code == 200
+    a_aid = a_alert.json()["id"]
+
+    # B 看不到 A 的通知，且無法刪除 A 的通知（404）
+    assert client.get("/api/v1/alerts", headers=hb).json() == []
+    assert client.delete(f"/api/v1/alerts/{a_aid}", headers=hb).status_code == 404
+    assert len(client.get("/api/v1/alerts", headers=ha).json()) == 1
+
+    # A 與 B 可各自獨立追蹤同一家券商分點 9268，互不衝突、互不可刪
+    ba = client.post("/api/v1/tracked-brokers", headers=ha, json={"broker_code": "9268", "broker_name": "凱基-台北", "note": "A"})
+    bb = client.post("/api/v1/tracked-brokers", headers=hb, json={"broker_code": "9268", "broker_name": "凱基-台北", "note": "B"})
+    assert ba.status_code == 200 and bb.status_code == 200
+    assert ba.json()["id"] != bb.json()["id"]
+    assert client.delete(f"/api/v1/tracked-brokers/{ba.json()['id']}", headers=hb).status_code == 404
+    assert client.delete(f"/api/v1/tracked-brokers/{ba.json()['id']}", headers=ha).status_code == 200
+    assert len(client.get("/api/v1/tracked-brokers", headers=hb).json()) == 1
 
 
 

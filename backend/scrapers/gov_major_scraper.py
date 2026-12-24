@@ -396,3 +396,165 @@ def fetch_dj_ranking(
             ttl_seconds=600,
         )
     return ref_date, merged
+
+
+# 精誠 JustData 個股「主力進出（分點日報）」固定天期代碼：
+# 1=近1日, 2=近5日, 3=近10日, 4=近20日, 5=近40日, 6=近60日, 7=近120日, 8=近240日
+DJ_STOCK_BROKER_BASE_MIRRORS = [
+    "https://fubon-ebrokerdj.fbs.com.tw/z/zc/zco",
+    "https://djinfo.cathaysec.com.tw/z/zc/zco",
+]
+DJ_STOCK_BROKER_PERIOD_CODE: dict[int, str] = {
+    1: "1",
+    5: "2",
+    10: "3",
+    20: "4",
+    40: "5",
+    60: "6",
+    120: "7",
+    240: "8",
+}
+
+
+def _decode_dj_broker_code(raw_code: str) -> str:
+    """精誠 JustData 分點代碼解碼（例：'0039004100300030' -> '9A00'）"""
+    s = str(raw_code or "").strip()
+    if len(s) >= 8 and len(s) % 4 == 0 and re.fullmatch(r"[0-9A-Fa-f]+", s):
+        try:
+            decoded = bytes.fromhex(s).decode("utf-16-be").strip()
+            if decoded and re.fullmatch(r"[0-9A-Za-z\-]+", decoded):
+                return decoded
+        except Exception:
+            pass
+    return s
+
+
+def parse_dj_stock_broker_html(html: str) -> tuple[date | None, list[dict], list[dict]]:
+    """
+    解析精誠 JustData 個股「主力進出／分點買賣超」HTML 表格（富邦 eBrokerDJ / 國泰 DJ）：
+    每列 10 欄：買超券商 | 買進 | 賣出 | 買超 | 佔成交比重 | 賣超券商 | 買進 | 賣出 | 賣超 | 佔成交比重
+    """
+    parsed_date: date | None = None
+    # 優先擷取資料期間結束日期（例：2026/12/24）
+    dts = re.findall(r"(20\d{2})/(\d{1,2})/(\d{1,2})", html)
+    if dts:
+        valid_dts: list[date] = []
+        for y_s, m_s, d_s in dts[:6]:
+            try:
+                valid_dts.append(date(int(y_s), int(m_s), int(d_s)))
+            except ValueError:
+                continue
+        if valid_dts:
+            parsed_date = max(valid_dts)
+
+    buys: list[dict] = []
+    sells: list[dict] = []
+
+    for row in re.findall(r"<tr[^>]*>(.*?)</tr>", html, re.S | re.I):
+        if "zco0.djhtm" not in row or "總表" in row:
+            continue
+        tds = [
+            re.sub(r"\s+", " ", re.sub(r"<[^>]+>|&nbsp;", "", td)).strip()
+            for td in re.findall(r"<td[^>]*>(.*?)</td>", row, re.S | re.I)
+        ]
+        if len(tds) < 10:
+            continue
+        codes = re.findall(r"zco0\.djhtm\?a=\w+&b=([^'\"&]+)", row, re.I)
+        b_code = _decode_dj_broker_code(codes[0]) if len(codes) >= 1 else ""
+        s_code = _decode_dj_broker_code(codes[1]) if len(codes) >= 2 else ""
+
+        b_name = tds[0].strip()
+        b_buy = _to_int(tds[1], 0)
+        b_sell = _to_int(tds[2], 0)
+        b_net = abs(_to_int(tds[3], 0))
+        if b_name and b_net > 0:
+            buys.append(
+                {
+                    "broker_code": b_code or b_name,
+                    "broker_name": b_name,
+                    "buy_lots": b_buy,
+                    "sell_lots": b_sell,
+                    "net_lots": b_net,
+                }
+            )
+
+        s_name = tds[5].strip()
+        s_buy = _to_int(tds[6], 0)
+        s_sell = _to_int(tds[7], 0)
+        s_net = abs(_to_int(tds[8], 0))
+        if s_name and s_net > 0:
+            sells.append(
+                {
+                    "broker_code": s_code or s_name,
+                    "broker_name": s_name,
+                    "buy_lots": s_buy,
+                    "sell_lots": s_sell,
+                    "net_lots": s_net,
+                }
+            )
+
+    buys.sort(key=lambda x: x["net_lots"], reverse=True)
+    sells.sort(key=lambda x: x["net_lots"], reverse=True)
+    return parsed_date, buys[:10], sells[:10]
+
+
+def fetch_dj_stock_broker_report(
+    stock_id: str,
+    days: int = 1,
+    ref_end_date: date | None = None,
+    html_override: str | None = None,
+) -> tuple[date | None, list[dict], list[dict]]:
+    """
+    透過富邦／國泰 JustData 抓取 100% 真實免費個股分點買賣超 Top10（上市＋上櫃皆適用）：
+    - 支援 1 / 5 / 10 / 20 / 40 / 60 / 120 / 240 日原生區間，及 3 日等自訂日期區間。
+    - 結果快取 10 分鐘。
+    """
+    if html_override is not None:
+        return parse_dj_stock_broker_html(html_override)
+
+    from services.cache import cache_service
+
+    cache_key = f"dj_stk_broker:{stock_id}:{days}"
+    cached = cache_service.get_json(cache_key)
+    if cached:
+        dt = date.fromisoformat(cached["date"]) if cached.get("date") else None
+        return dt, cached.get("buys") or [], cached.get("sells") or []
+
+    period_code = DJ_STOCK_BROKER_PERIOD_CODE.get(days)
+    end_d = ref_end_date or datetime.now(TAIPEI_TZ).date()
+    # 估算對應交易日數的日曆起日（例：3 交易日往前推 4~5 個日曆日，跳過週末）
+    start_d = end_d
+    if period_code is None:
+        rem = max(1, days - 1)
+        while rem > 0:
+            start_d -= timedelta(days=1)
+            if start_d.weekday() < 5:
+                rem -= 1
+
+    for base in DJ_STOCK_BROKER_BASE_MIRRORS:
+        if period_code is not None:
+            url = f"{base}/zco_{stock_id}_{period_code}.djhtm"
+        else:
+            url = f"{base}/zco.djhtm?a={stock_id}&e={start_d.isoformat()}&f={end_d.isoformat()}"
+        try:
+            with httpx.Client(timeout=12.0, headers=BROWSER_HEADERS, follow_redirects=True) as client:
+                r = client.get(url)
+                if r.status_code != 200:
+                    continue
+                html = r.content.decode("big5", errors="ignore")
+                dt, buys, sells = parse_dj_stock_broker_html(html)
+                if buys or sells:
+                    cache_service.set_json(
+                        cache_key,
+                        {
+                            "date": dt.isoformat() if dt else None,
+                            "buys": buys,
+                            "sells": sells,
+                        },
+                        ttl_seconds=600,
+                    )
+                    return dt, buys, sells
+        except Exception as exc:
+            logger.debug("DJ stock broker fetch failed (%s): %s", url, exc)
+
+    return None, [], []

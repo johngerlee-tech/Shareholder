@@ -63,8 +63,8 @@
     try { localStorage.setItem(k, JSON.stringify(v)); } catch { }
   };
 
-  // SWR 秒開本地快取引擎（升版 v6 清除舊版董監與殖利率快取，切分頁 0.05 秒秒顯上次數據）
-  const SWR_KEY = "chip_swr_cache_v6";
+  // SWR 秒開本地快取引擎（升版 v7 清除舊版快取，切分頁 0.05 秒秒顯上次數據）
+  const SWR_KEY = "chip_swr_cache_v7";
   const swrMem = loadJSON(SWR_KEY, {});
   function swrRead(path) {
     const entry = swrMem[path];
@@ -89,7 +89,7 @@
   let lastMarketOpen = false;
   let tabRenderSeq = 0; // 全域分頁切換序號，徹底杜絕慢回應覆蓋新分頁
 
-  const PWA_VERSION = "v20";
+  const PWA_VERSION = "v21";
   const AUTH_TOKEN_KEY = "chip_auth_token_v1";
   const AUTH_USER_KEY = "chip_auth_user_v1";
   const DEFAULT_PERMS = {
@@ -556,7 +556,6 @@
           state.ranking.overview.taiex_change = tx.change;
           state.ranking.overview.taiex_change_pct = tx.change_pct;
           if (tx.volume_billion > 0) state.ranking.overview.taiex_volume_billion = tx.volume_billion;
-          if (tx.trade_date) state.ranking.overview.trade_date = tx.trade_date;
         }
         const up = tx.change >= 0;
         const pill = $("#btn-market-pill");
@@ -633,7 +632,7 @@
           const dec = q.price >= 500 ? 1 : 2;
           const tri = q.change > 0.0001 ? "▲" : (q.change < -0.0001 ? "▼" : "—");
           const cls = colorCls(q.change);
-          el.innerHTML = `<div class="wl-chg-main mono ${cls}">${tri} ${Math.abs(q.change).toFixed(dec)}</div><div class="wl-chg-pct mono ${cls}">${q.change_pct > 0 ? "" : ""}${Number(q.change_pct).toFixed(2)}%</div>`;
+          el.innerHTML = `<div class="wl-chg-main mono ${cls}">${tri} ${Math.abs(q.change).toFixed(dec)}</div><div class="wl-chg-pct mono ${cls}">${fmtSigned(q.change_pct, 2, "%")}</div>`;
         });
         document.querySelectorAll(`[data-live-kbar="${sid}"]`).forEach((el) => {
           el.innerHTML = renderMiniKBarSVG(q.open || q.price, q.high || q.price, q.low || q.price, q.price, q.prev_close || q.price);
@@ -684,10 +683,10 @@
             if (pushConfig.web_push_enabled && "Notification" in window && Notification.permission === "granted") {
               try { new Notification(title, { body: reason, icon: "/app/icons/icon-192.png" }); } catch { }
             }
-            if (pushConfig.telegram_bot_token || pushConfig.line_channel_access_token || pushConfig.webhook_url) {
+            if (auth.token && (pushConfig.telegram_bot_token || pushConfig.line_channel_access_token || pushConfig.webhook_url)) {
               fetch(`${API}/alerts/test-push`, {
                 method: "POST",
-                headers: { "Content-Type": "application/json" },
+                headers: { "Content-Type": "application/json", Authorization: `Bearer ${auth.token}` },
                 body: JSON.stringify({ ...pushConfig, title, body: reason })
               }).catch(() => { });
             }
@@ -930,7 +929,6 @@
         o.taiex_change = liveMarket.taiex.change;
         o.taiex_change_pct = liveMarket.taiex.change_pct;
         if (liveMarket.taiex.volume_billion > 0) o.taiex_volume_billion = liveMarket.taiex.volume_billion;
-        if (liveMarket.taiex.trade_date) o.trade_date = liveMarket.taiex.trade_date;
       }
       if (liveMarket.tpex && liveMarket.tpex.price > 0) {
         o.tpex_close = liveMarket.tpex.price;
@@ -1168,7 +1166,7 @@
               <div class="wl-col-price mono" data-live-price="${s.stock_id}">${fmtPriceBox(dispPrice, dispPct)}</div>
               <div class="wl-col-chg" data-live-chg-lines="${s.stock_id}">
                 <div class="wl-chg-main mono ${cCls}">${tri} ${Math.abs(dispChg).toFixed(dec)}</div>
-                <div class="wl-chg-pct mono ${cCls}">${Number(dispPct).toFixed(2)}%</div>
+                <div class="wl-chg-pct mono ${cCls}">${fmtSigned(dispPct, 2, "%")}</div>
               </div>
               <div class="wl-col-spark" data-live-spark="${s.stock_id}" data-sw="98" data-sh="42">
                 ${renderSparklineSVG(sparkPts, dispChg >= 0, prevC, 98, 42)}
@@ -1254,6 +1252,11 @@
         main.querySelectorAll("[data-sw-alert]").forEach((b) => {
           b.onclick = (e) => {
             e.stopPropagation();
+            if (!auth.token) {
+              showToast("請先登入會員即可設定個人專屬到價通知");
+              openAuthModal("login");
+              return;
+            }
             const sid = b.dataset.swAlert, sname = b.dataset.stockName, curP = Number(b.dataset.curPrice || 0);
             const sugUp = curP > 0 ? (curP * 1.03).toFixed(curP >= 500 ? 0 : 1) : "";
             openModal(`快速設定通知：${sname}(${sid})`, `
@@ -1628,7 +1631,6 @@
         copy.taiex_close = liveMarket.taiex.price;
         copy.taiex_change = liveMarket.taiex.change;
         copy.taiex_change_pct = liveMarket.taiex.change_pct;
-        if (liveMarket.taiex.trade_date) copy.trade_date = liveMarket.taiex.trade_date;
       }
       if (liveMarket.tpex && liveMarket.tpex.price > 0) {
         copy.tpex_close = liveMarket.tpex.price;
@@ -2179,6 +2181,7 @@
           <span>最低 <strong class="down">${q.low.toFixed(2)}</strong></span>
           <span>振幅 <strong>${q.amplitude_pct.toFixed(2)}%</strong></span>
         </div>
+        ${(q.inner_ratio_pct > 0 || q.outer_ratio_pct > 0) ? `
         <div class="ratio-bar" style="height:10px;margin-bottom:4px">
           <div class="ratio-down" style="width:${q.inner_ratio_pct}%"></div>
           <div class="ratio-up" style="flex:1"></div>
@@ -2186,7 +2189,7 @@
         <div style="display:flex;justify-content:space-between;font-size:11px;margin-bottom:10px" class="mono">
           <span class="down">內盤比 ${q.inner_ratio_pct.toFixed(1)}%</span>
           <span class="up">外盤比 ${q.outer_ratio_pct.toFixed(1)}%</span>
-        </div>
+        </div>` : '<div class="sub" style="font-size:11px;margin-bottom:10px">目前無即時內外盤五檔明細</div>'}
         <div style="display:grid;grid-template-columns:1fr 1fr;font-size:11px;margin-bottom:4px" class="sub">
           <span>委買量　　　買價</span><span style="text-align:right">賣價　　　委賣量</span>
         </div>
@@ -2336,7 +2339,8 @@
     const days = state.brokerDaily.days;
     const dayOpts = [1, 3, 5, 10, 20, 60, 120];
     const rep = await apiFetch(`/stocks/${sid}/brokers/report?days=${days}`);
-    const maxNet = Math.max(1, ...rep.buy_top10.map((x) => x.net_lots), ...rep.sell_top10.map((x) => x.net_lots));
+    const hasData = (rep.buy_top10?.length || 0) > 0 || (rep.sell_top10?.length || 0) > 0;
+    const maxNet = Math.max(1, ...(rep.buy_top10 || []).map((x) => x.net_lots), ...(rep.sell_top10 || []).map((x) => x.net_lots));
 
     const rowsHtml = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((i) => {
       const b = rep.buy_top10[i], s = rep.sell_top10[i];
@@ -2373,6 +2377,7 @@
         </div>
       </div>
 
+      ${hasData ? `
       <div class="card">
         <div class="broker-sym-row sub" style="font-size:11px;padding-top:0">
           <span>買超 Top10</span><span style="text-align:right">買超(張)</span><span>賣超(張)</span><span style="text-align:right">賣超 Top10</span>
@@ -2387,9 +2392,14 @@
             <div class="ratio-up" style="width:${buyPct.toFixed(1)}%"></div>
             <div class="ratio-down" style="flex:1"></div>
           </div>
-          <div class="sub" style="font-size:10px;margin-top:6px">💡 點擊任一券商分點可一鍵加入「追蹤分點」・${esc(rep.note)}</div>
+          <div class="sub" style="font-size:10px;margin-top:6px">💡 點擊任一券商分點可加入個人「追蹤分點」・${esc(rep.note)}</div>
         </div>
-      </div>
+      </div>` : `
+      <div class="card" style="text-align:center;padding:28px 16px">
+        <div style="font-size:26px;margin-bottom:8px">🏦</div>
+        <div style="font-weight:700;margin-bottom:6px">暫無真實券商分點日報資料</div>
+        <div class="sub" style="font-size:12px;line-height:1.5">${esc(rep.note || "此標的暫無公開分點進出紀錄（如興櫃個股或資料尚未公布）")}</div>
+      </div>`}
     `;
 
     body.querySelectorAll("[data-bd-days]").forEach((b) => {
@@ -2399,6 +2409,11 @@
       el.onclick = async () => {
         const code = el.dataset.trackCode, name = el.dataset.trackName;
         if (!code || !name) return;
+        if (!auth.token) {
+          showToast("請先登入會員即可儲存個人專屬追蹤分點");
+          openAuthModal("login");
+          return;
+        }
         await apiFetch("/tracked-brokers", { method: "POST", body: JSON.stringify({ broker_code: code, broker_name: name, note: `${sid} 分點日報加入` }) });
         showToast(`已追蹤分點：${name}`);
         renderSubBrokerDaily(body, sid);
@@ -2406,10 +2421,30 @@
     });
   }
 
-  // ---- 4-5. 分點主力（Top3 / Top5 / Top10 / Top15 / Top20 + 聯動十字線副圖） ----
+  // ---- 4-5. 分點主力（Top3 / Top5 / Top10 / Top15 / Top20 + 聯動十字線副圖，零假數據） ----
   async function renderSubBrokerMainForce(body, sid) {
     const topN = state.brokerMF.topN;
     const res = await apiFetch(`/stocks/${sid}/brokers/main-force?top_n=${topN}&days=80`);
+
+    if (!res.points || !res.points.length || res.data_mode === "unavailable") {
+      body.innerHTML = `
+        <div class="card" style="text-align:center;padding:28px 16px">
+          <div style="font-size:28px;margin-bottom:8px">📊</div>
+          <div style="font-weight:700;font-size:15px;margin-bottom:6px">逐日分點主力走勢待串接進階分點源</div>
+          <div class="sub" style="font-size:12px;line-height:1.55;margin-bottom:14px">${esc(res.note || "本系統嚴格採用真實公開資料源，絕不生成示範假線圖。逐日 TopN 分點集中度需串接 FinMind Sponsor 付費分點金鑰。")}</div>
+          <button class="btn-primary" style="max-width:240px" id="btn-goto-broker-daily">前往「分點日報」看免費真實 Top10 →</button>
+        </div>
+      `;
+      const goBtn = $("#btn-goto-broker-daily");
+      if (goBtn) {
+        goBtn.onclick = () => {
+          state.detailSection = "broker_daily";
+          renderSubBrokerDaily(body, sid);
+          document.querySelectorAll("[data-det-sec]").forEach((b) => b.classList.toggle("active", b.dataset.detSec === "broker_daily"));
+        };
+      }
+      return;
+    }
 
     body.innerHTML = `
       <div class="seg-bar" style="margin-bottom:10px">
@@ -2670,6 +2705,10 @@
   async function renderSubRevenue(body, sid) {
     const mode = state.fundUI.revMode;
     const res = await apiFetch(`/stocks/${sid}/fundamentals/revenue?mode=${mode}`);
+    if (res.source === "unavailable" || !(res.points || []).length) {
+      body.innerHTML = `<div class="card" style="text-align:center;padding:28px 16px"><div style="font-weight:700;margin-bottom:6px">暫無公開歷史月營收資料</div><div class="sub" style="font-size:12px">${esc(res.note || "可能為新掛牌個股或資料源同步中")}</div></div>`;
+      return;
+    }
     const fmtPct = (v) => (v == null ? "-" : `<span class="${colorCls(v)}">${fmtSigned(v, 1, "%")}</span>`);
     const years = res.years?.length ? res.years : [res.latest_year];
     if (!state.fundUI.revYear || !years.includes(state.fundUI.revYear)) {
@@ -2724,7 +2763,7 @@
       barKey: "revenue_billion",
       lineKey: "price",
       tooltipLines: (p) => [
-        [`股價   ${p.price.toFixed(2)}`, "#ef4444"],
+        ...(p.price != null ? [[`股價   ${p.price.toFixed(2)}`, "#ef4444"]] : []),
         [`營收   ${p.revenue_billion.toFixed(2)} 億`, "#e5b869"],
         ...(p.yoy_pct != null ? [[`年增   ${fmtSigned(p.yoy_pct, 1, "%")}`, p.yoy_pct >= 0 ? "#ef4444" : "#22c55e"]] : [])
       ]
@@ -2736,6 +2775,10 @@
     const mode = state.fundUI.earnMode;
     const metric = state.fundUI.earnMetric;
     const res = await apiFetch(`/stocks/${sid}/fundamentals/earnings?mode=${mode}`);
+    if (res.source === "unavailable" || !(res.points || []).length) {
+      body.innerHTML = `<div class="card" style="text-align:center;padding:28px 16px"><div style="font-weight:700;margin-bottom:6px">暫無公開季報獲利資料</div><div class="sub" style="font-size:12px">${esc(res.note || "可能為新掛牌個股或資料源同步中")}</div></div>`;
+      return;
+    }
     const yrs = res.years || [2026, 2025, 2024];
 
     body.innerHTML = `
@@ -2799,7 +2842,7 @@
       barKey: metric === "eps" ? "eps" : "gross_margin_pct",
       lineKey: "price",
       tooltipLines: (p) => metric === "eps"
-        ? [[`股價   ${p.price.toFixed(2)}`, "#ef4444"], [`EPS   ${p.eps.toFixed(2)} 元`, "#e5b869"]]
+        ? [...(p.price != null ? [[`股價   ${p.price.toFixed(2)}`, "#ef4444"]] : []), [`EPS   ${p.eps.toFixed(2)} 元`, "#e5b869"]]
         : [[`毛利率 ${p.gross_margin_pct.toFixed(1)}%`, "#e5b869"], [`營益率 ${p.operating_margin_pct.toFixed(1)}%`, "#38bdf8"], [`淨利率 ${p.net_margin_pct.toFixed(1)}%`, "#2dd4bf"]]
     });
   }
@@ -2808,6 +2851,10 @@
   async function renderSubDividend(body, sid) {
     const tab = state.fundUI.divTab;
     const res = await apiFetch(`/stocks/${sid}/fundamentals/dividends`);
+    if (res.source === "unavailable" || !(res.points || []).length) {
+      body.innerHTML = `<div class="card" style="text-align:center;padding:28px 16px"><div style="font-weight:700;margin-bottom:6px">暫無歷年配息紀錄</div><div class="sub" style="font-size:12px">${esc(res.note || "此標的尚無公開配息紀錄或資料源同步中")}</div></div>`;
+      return;
+    }
 
     body.innerHTML = `
       <div class="card" style="margin-bottom:12px">
@@ -2829,14 +2876,14 @@
           </div>
           ${(res.table || []).map((r) => `
             <div style="display:grid;grid-template-columns:46px 1fr 1fr 0.85fr 1.05fr;padding:8px 0;border-bottom:1px solid var(--border);font-size:12px" class="mono">
-              <strong>${r.year}</strong>
+              <strong>${r.year}${r.is_partial_year ? '<span class="sub" style="font-size:9px">*</span>' : ""}</strong>
               <span style="text-align:right" class="${r.eps == null ? "sub" : colorCls(r.eps)}">${r.eps == null ? "-" : r.eps.toFixed(2)}</span>
               <span style="text-align:right">${r.cash_dividend.toFixed(2)}</span>
               <span style="text-align:right">${r.stock_dividend.toFixed(2)}</span>
               <strong style="text-align:right" class="gold">${r.cash_yield_pct.toFixed(2)}%</strong>
             </div>
           `).join("")}
-          <div class="sub" style="font-size:11px;margin-top:8px;line-height:1.45">※ ${esc(res.yield_formula || "依所屬盈餘年度對齊，現金殖利率＝現金股利 ÷ 除息前一日收盤價")}</div>
+          <div class="sub" style="font-size:11px;margin-top:8px;line-height:1.45">※ ${esc(res.yield_formula || "依所屬盈餘年度對齊，現金殖利率＝現金股利 ÷ 除息前一日收盤價")}（* 標記表當年度尚未結算之已公告累計值）</div>
         ` : `
           <div style="display:grid;grid-template-columns:1fr 64px 82px 82px;font-size:11px;padding-bottom:6px;border-bottom:1px solid var(--border)" class="sub">
             <span>所屬期間</span><span style="text-align:right">現金</span><span style="text-align:right">除息日</span><span style="text-align:right">發放日</span>
@@ -2875,7 +2922,7 @@
     const f = s.fundamental;
     body.innerHTML = f ? `
       <div class="card">
-        <div style="font-weight:700;margin-bottom:10px">基本速覽與獲利能力（${esc(f.period)}）</div>
+        <div style="font-weight:700;margin-bottom:10px">基本速覽與獲利能力（${esc(f.period)} 累計）</div>
         <div class="grid-2">
           <div style="background:var(--bg-elevated);padding:10px;border-radius:10px"><div class="sub" style="font-size:11px">單月營收</div><div class="mono" style="font-size:16px;font-weight:700">${f.monthly_revenue_million.toFixed(0)} 百萬</div><div class="mono ${colorCls(f.revenue_yoy_pct)}" style="font-size:11px">YoY ${fmtSigned(f.revenue_yoy_pct, 1, "%")}</div></div>
           <div style="background:var(--bg-elevated);padding:10px;border-radius:10px"><div class="sub" style="font-size:11px">EPS / 本益比</div><div class="mono" style="font-size:16px;font-weight:700">${f.eps.toFixed(2)} 元</div><div class="sub mono" style="font-size:11px">PE ${f.pe_ratio.toFixed(1)} 倍</div></div>
@@ -2907,8 +2954,8 @@
 
     try {
       const [alerts, brokers, health] = await Promise.all([
-        apiFetch("/alerts"),
-        apiFetch("/tracked-brokers"),
+        auth.token ? apiFetch("/alerts").catch(() => []) : Promise.resolve([]),
+        auth.token ? apiFetch("/tracked-brokers").catch(() => []) : Promise.resolve([]),
         apiFetch("/health")
       ]);
       state.settings = { alerts, brokers, health };
@@ -2968,17 +3015,19 @@
         <div class="card">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
             <strong>🔔 到價與大戶通知（${alerts.length}）</strong>
-            <div style="display:flex;gap:6px">
+            ${auth.token ? `<div style="display:flex;gap:6px">
               <button id="btn-eval-alerts" class="btn-ghost">立即掃描</button>
               <button id="btn-add-alert" class="btn-ghost">+ 新增</button>
-            </div>
+            </div>` : '<button id="btn-login-for-alerts" class="btn-ghost">登入啟用</button>'}
           </div>
-          ${alerts.map((a) => `
+          ${!auth.token
+            ? '<div class="sub" style="font-size:12px;line-height:1.5">🔒 登入會員帳號後，即可獨立保存您的個人專屬到價通知規則（與其他用戶完全隔離，不互看互刪）。</div>'
+            : (alerts.map((a) => `
             <div style="display:flex;justify-content:space-between;align-items:center;padding:7px 0;border-bottom:1px solid var(--border);font-size:13px">
               <div><strong>${esc(a.stock_name)} (${a.stock_id})</strong><div class="sub mono" style="font-size:11px">${a.alert_type === "price_above" ? "股價突破" : a.alert_type === "price_below" ? "股價跌破" : "大戶週增達"} ${a.threshold_value}</div></div>
               <button class="btn-danger" data-del-alert="${a.id}">刪除</button>
             </div>
-          `).join("") || '<div class="sub" style="font-size:12px">尚無通知規則（亦可在「自選股」左滑卡片快速新增）</div>'}
+          `).join("") || '<div class="sub" style="font-size:12px">尚無通知規則（亦可在「自選股」左滑卡片快速新增）</div>')}
         </div>
 
         ${canSeePushChannels ? `
@@ -3008,14 +3057,16 @@
         <div class="card">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
             <strong>📌 自訂追蹤券商分點（${brokers.length}）</strong>
-            <button id="btn-add-broker" class="btn-ghost">+ 新增</button>
+            ${auth.token ? '<button id="btn-add-broker" class="btn-ghost">+ 新增</button>' : '<button id="btn-login-for-brokers" class="btn-ghost">登入啟用</button>'}
           </div>
-          ${brokers.map((b) => `
+          ${!auth.token
+            ? '<div class="sub" style="font-size:12px;line-height:1.5">🔒 登入會員帳號後，即可獨立保存您的個人追蹤分點，於分點日報自動標記 📌。</div>'
+            : (brokers.map((b) => `
             <div style="display:flex;justify-content:space-between;align-items:center;padding:7px 0;border-bottom:1px solid var(--border);font-size:13px">
               <div><strong>${esc(b.broker_name)}</strong> <span class="sub mono">(${esc(b.broker_code)})</span>${b.note ? `<div class="sub" style="font-size:11px">${esc(b.note)}</div>` : ""}</div>
               <button class="btn-danger" data-del-broker="${b.id}">移除</button>
             </div>
-          `).join("") || '<div class="sub" style="font-size:12px">尚無追蹤分點</div>'}
+          `).join("") || '<div class="sub" style="font-size:12px">尚無追蹤分點</div>')}
         </div>
 
         <div class="card" style="font-size:12px">
@@ -3091,9 +3142,18 @@
         showToast("已儲存推播通道設定！");
       };
     }
+    const btnLoginAlerts = $("#btn-login-for-alerts");
+    if (btnLoginAlerts) btnLoginAlerts.onclick = () => openAuthModal("login");
+    const btnLoginBrokers = $("#btn-login-for-brokers");
+    if (btnLoginBrokers) btnLoginBrokers.onclick = () => openAuthModal("login");
     const btnTestPush = $("#btn-test-push");
     if (btnTestPush) {
       btnTestPush.onclick = async () => {
+        if (!auth.token) {
+          showToast("請先登入會員帳號再發送測試推播");
+          openAuthModal("login");
+          return;
+        }
         pushConfig = collectPushInputs();
         saveJSON("chip_push_cfg_v1", pushConfig);
         try {
@@ -3125,7 +3185,8 @@
       };
     }
 
-    $("#btn-add-alert").onclick = () => {
+    const btnAddAlert = $("#btn-add-alert");
+    if (btnAddAlert) btnAddAlert.onclick = () => {
       openModal("新增到價／大戶通知", `
         <div style="display:grid;gap:10px">
           <input id="al-sid" class="input" placeholder="股票代號（如 2330）" value="${state.activeStockId}" />
@@ -3142,7 +3203,8 @@
       };
     };
 
-    $("#btn-add-broker").onclick = () => {
+    const btnAddBroker = $("#btn-add-broker");
+    if (btnAddBroker) btnAddBroker.onclick = () => {
       openModal("新增追蹤券商分點", `
         <div style="display:grid;gap:10px">
           <input id="br-code" class="input" placeholder="分點代號（如 9268）" />
@@ -3344,7 +3406,9 @@
 
   initAuthAndBoot();
   refreshMarketPill();
-  apiFetch("/alerts").then((a) => { state.settings.alerts = a; }).catch(() => { });
+  if (auth.token) {
+    apiFetch("/alerts").then((a) => { state.settings.alerts = a; }).catch(() => { });
+  }
   pollLiveQuotes();
   const onResumeLive = () => {
     if (!document.hidden) {

@@ -97,6 +97,7 @@ class APNsNotificationService:
         self,
         db: Session,
         *,
+        user_id: int | None = None,
         live_quotes: dict[str, dict] | None = None,
         telegram_bot_token: str = "",
         telegram_chat_id: str = "",
@@ -105,8 +106,11 @@ class APNsNotificationService:
         webhook_url: str = "",
         dispatch: bool = False,
     ) -> list[dict[str, Any]]:
-        """比對最新即時價（或收盤價）與集保週變動，評估並可選擇直接推送至 Telegram / LINE / Webhook"""
-        rules = db.query(AlertRule).filter_by(is_enabled=True).all()
+        """比對最新即時價（或收盤價）與集保週變動，評估指定會員的警示規則並可選推送至 Telegram / LINE / Webhook"""
+        q = db.query(AlertRule).filter_by(is_enabled=True)
+        if user_id is not None:
+            q = q.filter(AlertRule.user_id == user_id)
+        rules = q.all()
         devices = db.query(DeviceToken).filter_by(price_alert_push=True).all()
         triggered: list[dict[str, Any]] = []
         qmap = live_quotes or {}

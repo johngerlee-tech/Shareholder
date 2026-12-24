@@ -56,6 +56,16 @@ def init_db() -> None:
         ("users", "vip_approved_by", "VARCHAR(255) DEFAULT ''"),
         ("users", "vip_approved_at", "TIMESTAMP"),
         ("users", "admin_note", "VARCHAR(255) DEFAULT ''"),
+        ("alert_rules", "user_id", "INTEGER"),
+        ("tracked_brokers", "user_id", "INTEGER"),
+    ]
+    composite_indexes = [
+        ("ix_tdcc_level_date_stock", "weekly_tdcc_chips", "level, data_date, stock_id"),
+        ("ix_price_date_stock", "daily_prices", "trade_date, stock_id"),
+        ("ix_inst_date_stock", "daily_institutional", "trade_date, stock_id"),
+        ("ix_fund_stock_period", "fundamentals", "stock_id, period"),
+        ("ix_alert_user_id", "alert_rules", "user_id"),
+        ("ix_tracked_broker_user_id", "tracked_brokers", "user_id"),
     ]
     if engine.dialect.name == "postgresql":
         # 先以唯讀查詢 information_schema 檢查目前結構（不取得任何表級排他鎖）
@@ -67,7 +77,18 @@ def init_db() -> None:
                     "WHERE table_schema = 'public'"
                 )
             ).fetchall()
+            idx_rows = conn.execute(
+                text("SELECT indexname FROM pg_indexes WHERE schemaname = 'public'")
+            ).fetchall()
+            con_rows = conn.execute(
+                text(
+                    "SELECT conname FROM pg_constraint "
+                    "WHERE conrelid = 'tracked_brokers'::regclass"
+                )
+            ).fetchall()
         col_types = {(r[0], r[1]): str(r[2]).lower() for r in rows}
+        existing_indexes = {str(r[0]) for r in idx_rows}
+        tb_constraints = {str(r[0]) for r in con_rows}
 
         # 每條真正需要的 DDL 獨立短交易＋lock_timeout，徹底杜絕零停機滾動部署 AccessExclusiveLock Deadlock
         for tbl, col in bigint_targets:
@@ -88,6 +109,37 @@ def init_db() -> None:
                         conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS {col} {col_def}"))
                 except Exception as exc:
                     logger.warning("Skipped non-fatal ADD COLUMN %s.%s: %s", tbl, col, exc)
+
+        # 解除舊版 tracked_brokers.broker_code 全域唯一鍵，改為 (user_id, broker_code) 複合唯一鍵
+        if "tracked_brokers_broker_code_key" in tb_constraints:
+            try:
+                with engine.begin() as conn:
+                    conn.execute(text("SET LOCAL lock_timeout = '4s'"))
+                    conn.execute(text("ALTER TABLE tracked_brokers DROP CONSTRAINT IF EXISTS tracked_brokers_broker_code_key"))
+            except Exception as exc:
+                logger.warning("Skipped dropping old tracked_brokers unique constraint: %s", exc)
+        if "uq_tracked_broker_user_code" not in existing_indexes:
+            try:
+                with engine.begin() as conn:
+                    conn.execute(text("SET LOCAL lock_timeout = '4s'"))
+                    conn.execute(
+                        text(
+                            "CREATE UNIQUE INDEX IF NOT EXISTS uq_tracked_broker_user_code "
+                            "ON tracked_brokers (user_id, broker_code)"
+                        )
+                    )
+            except Exception as exc:
+                logger.warning("Skipped creating uq_tracked_broker_user_code: %s", exc)
+
+        # 補建複合查詢索引（排行／策略／最新價格查詢毫秒級加速）
+        for idx_name, tbl, cols in composite_indexes:
+            if idx_name not in existing_indexes:
+                try:
+                    with engine.begin() as conn:
+                        conn.execute(text("SET LOCAL lock_timeout = '4s'"))
+                        conn.execute(text(f"CREATE INDEX IF NOT EXISTS {idx_name} ON {tbl} ({cols})"))
+                except Exception as exc:
+                    logger.warning("Skipped non-fatal CREATE INDEX %s: %s", idx_name, exc)
     elif engine.dialect.name == "sqlite":
         with engine.begin() as conn:
             for tbl, col, col_def in new_columns:
@@ -95,6 +147,8 @@ def init_db() -> None:
                 if col not in existing_cols:
                     sqlite_def = col_def.replace("DOUBLE PRECISION", "REAL")
                     conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN {col} {sqlite_def}"))
+            for idx_name, tbl, cols in composite_indexes:
+                conn.execute(text(f"CREATE INDEX IF NOT EXISTS {idx_name} ON {tbl} ({cols})"))
 
 
 def get_db() -> Generator[Session, None, None]:

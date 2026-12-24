@@ -37,7 +37,10 @@ from models.schemas import (
     TrackedBrokerCreate,
     TrackedBrokerDTO,
 )
+from scrapers.gov_major_scraper import backfill_gov_bank_20d
 from scrapers.phase2_scraper import (
+    sync_tpex_foreign_holdings,
+    sync_tpex_sbl,
     sync_twse_day_trading,
     sync_twse_foreign_holdings,
     sync_twse_margin_trading,
@@ -75,6 +78,7 @@ from services.auth_service import (
 from services.auto_sync import maybe_trigger_daily_catchup, warm_ranking_cache
 from services.cache import cache_service
 from services.chip_engine import (
+    build_stock_summaries_batch,
     build_stock_summary,
     compute_aligned_chart,
     compute_broker_daily_report,
@@ -105,13 +109,25 @@ from services.realtime_and_news import (
 router = APIRouter()
 
 
+def _optional_user_id(db: Session, authorization: str | None) -> int | None:
+    if not authorization or not authorization.lower().startswith("bearer "):
+        return None
+    try:
+        return get_user_from_bearer(db, authorization).id
+    except HTTPException:
+        return None
+
+
 @router.api_route("/health", methods=["GET", "HEAD"], response_model=HealthResponse, tags=["System"])
 def health_check(db: Session = Depends(get_db)):
     settings = get_settings()
     if engine.dialect.name == "postgresql":
         maybe_trigger_daily_catchup()
+    cached = cache_service.get_json("system:health_meta")
+    if cached:
+        return HealthResponse(**cached)
     latest_trade, latest_tdcc = get_latest_dates(db)
-    return HealthResponse(
+    resp = HealthResponse(
         status="ok",
         app_name=settings.app_name,
         version=settings.app_version,
@@ -119,6 +135,9 @@ def health_check(db: Session = Depends(get_db)):
         latest_tdcc_date=latest_tdcc,
         stock_count=db.query(Stock).count(),
     )
+    if engine.dialect.name == "postgresql":
+        cache_service.set_json("system:health_meta", resp.model_dump(mode="json"), ttl_seconds=30)
+    return resp
 
 
 @router.get("/auth/config", tags=["Auth"])
@@ -135,7 +154,7 @@ def get_auth_config(db: Session = Depends(get_db)):
 
 @router.post("/auth/register", tags=["Auth"])
 def auth_register(payload: dict, db: Session = Depends(get_db)):
-    if payload.get("accepted_disclaimer") is False:
+    if payload.get("accepted_disclaimer") is not True:
         raise HTTPException(status_code=400, detail="請先詳閱並同意《使用者服務條款暨投資風險免責同意書》")
     return register_local_user(
         db,
@@ -156,7 +175,7 @@ def auth_login(payload: dict, db: Session = Depends(get_db)):
 
 @router.post("/auth/google", tags=["Auth"])
 def auth_google_login(payload: dict, db: Session = Depends(get_db)):
-    if payload.get("accepted_disclaimer") is False:
+    if payload.get("accepted_disclaimer") is not True:
         raise HTTPException(status_code=400, detail="請先詳閱並同意《使用者服務條款暨投資風險免責同意書》")
     return login_with_google_id_token(db, id_token=str(payload.get("id_token") or ""))
 
@@ -371,10 +390,10 @@ def get_market_overview(response: Response, db: Session = Depends(get_db)):
     tpex_change_pct = row.tpex_change_pct
     tpex_volume_billion = row.tpex_volume_billion
 
-    # 雲端正式環境：即時覆寫鉅亨網／TWSE MIS 大盤與櫃買即時點數、成交額（億元）與日期，盤中打開即見最新跳動！
+    # 雲端正式環境：盤中即時覆寫鉅亨網／TWSE MIS 加權與櫃買即時點數與成交額（億元）；
+    # 嚴格保留資料庫真實盤後籌碼基準日 trade_date，絕不將前一日法人／漲跌家數誤標成今日！
     if is_pg:
         try:
-            from datetime import date as _date
             live = fetch_batch_realtime_quotes(db, [])
             tx = live.get("taiex")
             tp = live.get("tpex")
@@ -384,13 +403,6 @@ def get_market_overview(response: Response, db: Session = Depends(get_db)):
                 taiex_change_pct = tx["change_pct"]
                 if tx.get("volume_billion", 0) > 0:
                     taiex_volume_billion = tx["volume_billion"]
-                if tx.get("trade_date"):
-                    try:
-                        live_d = _date.fromisoformat(tx["trade_date"])
-                        if live_d > trade_date:
-                            trade_date = live_d
-                    except ValueError:
-                        pass
             if tp and tp.get("price", 0) > 0:
                 tpex_close = tp["price"]
                 tpex_change = tp["change"]
@@ -456,7 +468,7 @@ def get_rankings(
         major_threshold_lots=major_threshold_lots,
         limit=limit,
     )
-    if engine.dialect.name == "postgresql" and res.items:
+    if engine.dialect.name == "postgresql" and res.items and is_taiwan_market_open():
         try:
             live = fetch_batch_realtime_quotes(db, [x.stock_id for x in res.items[:50]])
             qmap = live.get("quotes") or {}
@@ -514,16 +526,13 @@ def search_stocks(
                     s.stock_id,
                 )
             )
-    summaries = [
-        build_stock_summary(
-            db,
-            s,
-            major_threshold_lots=major_threshold_lots,
-            minor_threshold_lots=minor_threshold_lots,
-        )
-        for s in stocks
-    ]
-    if engine.dialect.name == "postgresql" and summaries and (ids or len(summaries) <= 25):
+    summaries = build_stock_summaries_batch(
+        db,
+        stocks,
+        major_threshold_lots=major_threshold_lots,
+        minor_threshold_lots=minor_threshold_lots,
+    )
+    if engine.dialect.name == "postgresql" and summaries and is_taiwan_market_open() and (ids or len(summaries) <= 25):
         try:
             live = fetch_batch_realtime_quotes(db, [x.stock_id for x in summaries[:50]])
             qmap = live.get("quotes") or {}
@@ -545,6 +554,7 @@ def get_stock_detail(
     stock_id: str,
     major_threshold_lots: int = Query(1000, ge=10, le=1000),
     minor_threshold_lots: int = Query(10, ge=1, le=100),
+    authorization: str | None = Header(default=None, alias="Authorization"),
     db: Session = Depends(get_db),
 ):
     stock = db.query(Stock).filter_by(stock_id=stock_id).first()
@@ -593,7 +603,12 @@ def get_stock_detail(
         else None
     )
 
-    tracked_codes = {tb.broker_code for tb in db.query(TrackedBroker).all()}
+    uid = _optional_user_id(db, authorization)
+    tracked_codes = (
+        {tb.broker_code for tb in db.query(TrackedBroker).filter_by(user_id=uid).all()}
+        if uid is not None
+        else set()
+    )
     broker_rows = (
         db.query(BrokerBranchTrade)
         .filter_by(stock_id=stock_id)
@@ -720,8 +735,17 @@ def get_stock_institutional(
 
 
 @router.get("/stocks/{stock_id}/brokers", response_model=list[BrokerBranchDTO], tags=["Chips"])
-def get_stock_brokers(stock_id: str, db: Session = Depends(get_db)):
-    tracked_codes = {tb.broker_code for tb in db.query(TrackedBroker).all()}
+def get_stock_brokers(
+    stock_id: str,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    db: Session = Depends(get_db),
+):
+    uid = _optional_user_id(db, authorization)
+    tracked_codes = (
+        {tb.broker_code for tb in db.query(TrackedBroker).filter_by(user_id=uid).all()}
+        if uid is not None
+        else set()
+    )
     rows = (
         db.query(BrokerBranchTrade)
         .filter_by(stock_id=stock_id)
@@ -762,9 +786,16 @@ def get_stock_kline(
 def get_broker_daily_report(
     stock_id: str,
     days: int = Query(1, ge=1, le=240),
+    authorization: str | None = Header(default=None, alias="Authorization"),
     db: Session = Depends(get_db),
 ):
-    return compute_broker_daily_report(db, stock_id, days=days)
+    uid = _optional_user_id(db, authorization)
+    tracked_codes = (
+        {tb.broker_code for tb in db.query(TrackedBroker).filter_by(user_id=uid).all()}
+        if uid is not None
+        else set()
+    )
+    return compute_broker_daily_report(db, stock_id, days=days, tracked_codes=tracked_codes)
 
 
 @router.get("/stocks/{stock_id}/brokers/main-force", tags=["Chips"])
@@ -829,7 +860,7 @@ def get_strategy_presets(db: Session = Depends(get_db)):
 @router.post("/strategies/screen", response_model=StrategyScreenResponseDTO, tags=["Strategies"])
 def screen_strategies(payload: StrategyScreenRequest, db: Session = Depends(get_db)):
     res = run_strategy_screen(db, payload)
-    if engine.dialect.name == "postgresql" and res.items:
+    if engine.dialect.name == "postgresql" and res.items and is_taiwan_market_open():
         try:
             live = fetch_batch_realtime_quotes(db, [x.stock_id for x in res.items[:50]])
             qmap = live.get("quotes") or {}
@@ -846,8 +877,12 @@ def screen_strategies(payload: StrategyScreenRequest, db: Session = Depends(get_
 
 
 @router.get("/alerts", response_model=list[AlertRuleDTO], tags=["Alerts"])
-def list_alerts(db: Session = Depends(get_db)):
-    rows = db.query(AlertRule).order_by(AlertRule.created_at.desc()).all()
+def list_alerts(
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    db: Session = Depends(get_db),
+):
+    user = get_user_from_bearer(db, authorization)
+    rows = db.query(AlertRule).filter_by(user_id=user.id).order_by(AlertRule.created_at.desc()).all()
     return [
         AlertRuleDTO(
             id=r.id,
@@ -863,12 +898,18 @@ def list_alerts(db: Session = Depends(get_db)):
 
 
 @router.post("/alerts", response_model=AlertRuleDTO, tags=["Alerts"])
-def create_alert(payload: AlertRuleCreate, db: Session = Depends(get_db)):
+def create_alert(
+    payload: AlertRuleCreate,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    db: Session = Depends(get_db),
+):
+    user = get_user_from_bearer(db, authorization)
     stock_name = payload.stock_name
     if not stock_name:
         s = db.query(Stock).filter_by(stock_id=payload.stock_id).first()
         stock_name = s.name if s else payload.stock_id
     row = AlertRule(
+        user_id=user.id,
         stock_id=payload.stock_id,
         stock_name=stock_name,
         alert_type=payload.alert_type,
@@ -890,10 +931,15 @@ def create_alert(payload: AlertRuleCreate, db: Session = Depends(get_db)):
 
 
 @router.delete("/alerts/{alert_id}", tags=["Alerts"])
-def delete_alert(alert_id: int, db: Session = Depends(get_db)):
-    row = db.query(AlertRule).filter_by(id=alert_id).first()
+def delete_alert(
+    alert_id: int,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    db: Session = Depends(get_db),
+):
+    user = get_user_from_bearer(db, authorization)
+    row = db.query(AlertRule).filter_by(id=alert_id, user_id=user.id).first()
     if not row:
-        raise HTTPException(status_code=404, detail="找不到通知規則")
+        raise HTTPException(status_code=404, detail="找不到通知規則或無權限操作")
     db.delete(row)
     db.commit()
     return {"deleted": alert_id}
@@ -915,19 +961,22 @@ def register_apns_device(payload: APNsRegisterRequest, db: Session = Depends(get
 @router.post("/alerts/evaluate", tags=["Push"])
 def evaluate_alerts_now(
     payload: dict | None = None,
+    authorization: str | None = Header(default=None, alias="Authorization"),
     db: Session = Depends(get_db),
 ):
+    user = get_user_from_bearer(db, authorization)
     body = payload or {}
     live_quotes = None
     if engine.dialect.name == "postgresql":
         try:
-            sids = [r.stock_id for r in db.query(AlertRule).filter_by(is_enabled=True).all()]
+            sids = [r.stock_id for r in db.query(AlertRule).filter_by(user_id=user.id, is_enabled=True).all()]
             if sids:
                 live_quotes = (fetch_batch_realtime_quotes(db, sids) or {}).get("quotes")
         except Exception:
             pass
     triggered = apns_service.evaluate_price_alerts(
         db,
+        user_id=user.id,
         live_quotes=live_quotes,
         telegram_bot_token=str(body.get("telegram_bot_token") or ""),
         telegram_chat_id=str(body.get("telegram_chat_id") or ""),
@@ -940,8 +989,13 @@ def evaluate_alerts_now(
 
 
 @router.post("/alerts/test-push", tags=["Push"])
-def test_external_push(payload: dict):
-    """測試發送 Telegram Bot / LINE Messaging API / Webhook 推播通知"""
+def test_external_push(
+    payload: dict,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    db: Session = Depends(get_db),
+):
+    """測試發送 Telegram Bot / LINE Messaging API / Webhook 推播通知（須登入驗證防濫用）"""
+    get_user_from_bearer(db, authorization)
     title = str(payload.get("title") or "測試通知成功")
     body = str(payload.get("body") or "《籌碼追追追》即時到價與大戶異動推播通道已連線成功！")
     delivery = apns_service.dispatch_external_push(
@@ -957,8 +1011,12 @@ def test_external_push(payload: dict):
 
 
 @router.get("/tracked-brokers", response_model=list[TrackedBrokerDTO], tags=["Brokers"])
-def list_tracked_brokers(db: Session = Depends(get_db)):
-    rows = db.query(TrackedBroker).order_by(TrackedBroker.created_at.desc()).all()
+def list_tracked_brokers(
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    db: Session = Depends(get_db),
+):
+    user = get_user_from_bearer(db, authorization)
+    rows = db.query(TrackedBroker).filter_by(user_id=user.id).order_by(TrackedBroker.created_at.desc()).all()
     return [
         TrackedBrokerDTO(
             id=r.id,
@@ -972,8 +1030,13 @@ def list_tracked_brokers(db: Session = Depends(get_db)):
 
 
 @router.post("/tracked-brokers", response_model=TrackedBrokerDTO, tags=["Brokers"])
-def add_tracked_broker(payload: TrackedBrokerCreate, db: Session = Depends(get_db)):
-    existing = db.query(TrackedBroker).filter_by(broker_code=payload.broker_code).first()
+def add_tracked_broker(
+    payload: TrackedBrokerCreate,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    db: Session = Depends(get_db),
+):
+    user = get_user_from_bearer(db, authorization)
+    existing = db.query(TrackedBroker).filter_by(user_id=user.id, broker_code=payload.broker_code).first()
     if existing:
         existing.broker_name = payload.broker_name
         existing.note = payload.note
@@ -981,7 +1044,7 @@ def add_tracked_broker(payload: TrackedBrokerCreate, db: Session = Depends(get_d
         db.refresh(existing)
         row = existing
     else:
-        row = TrackedBroker(**payload.model_dump())
+        row = TrackedBroker(user_id=user.id, **payload.model_dump())
         db.add(row)
         db.commit()
         db.refresh(row)
@@ -995,10 +1058,15 @@ def add_tracked_broker(payload: TrackedBrokerCreate, db: Session = Depends(get_d
 
 
 @router.delete("/tracked-brokers/{broker_id}", tags=["Brokers"])
-def remove_tracked_broker(broker_id: int, db: Session = Depends(get_db)):
-    row = db.query(TrackedBroker).filter_by(id=broker_id).first()
+def remove_tracked_broker(
+    broker_id: int,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    db: Session = Depends(get_db),
+):
+    user = get_user_from_bearer(db, authorization)
+    row = db.query(TrackedBroker).filter_by(id=broker_id, user_id=user.id).first()
     if not row:
-        raise HTTPException(status_code=404, detail="找不到追蹤分點")
+        raise HTTPException(status_code=404, detail="找不到追蹤分點或無權限操作")
     db.delete(row)
     db.commit()
     return {"deleted": broker_id}
@@ -1008,7 +1076,7 @@ def remove_tracked_broker(broker_id: int, db: Session = Depends(get_db)):
 def trigger_etl(
     source: str = Query(
         "seed",
-        pattern="^(seed|tdcc|twse|tpex|emerging|taifex|fundamentals|twse_inst|market|margin|day_trade|sbl|qfiis|warnings|all_phase2)$",
+        pattern="^(seed|tdcc|twse|tpex|emerging|taifex|fundamentals|twse_inst|gov_bank|market|margin|day_trade|sbl|qfiis|warnings|all_phase2)$",
     ),
     x_etl_token: str | None = Header(default=None, alias="X-ETL-Token"),
     db: Session = Depends(get_db),
@@ -1016,6 +1084,8 @@ def trigger_etl(
     settings = get_settings()
     if settings.etl_secret and x_etl_token != settings.etl_secret:
         raise HTTPException(status_code=401, detail="缺少或無效的 X-ETL-Token")
+    if source == "seed" and engine.dialect.name == "postgresql":
+        raise HTTPException(status_code=403, detail="正式環境禁止寫入模擬種子資料")
     cache_service.clear()
     if source == "seed":
         stats = seed_sample_database(db, force=True)
@@ -1044,6 +1114,8 @@ def trigger_etl(
             "twse": sync_twse_institutional(db),
             "tpex": sync_tpex_institutional(db),
         }
+    if source == "gov_bank":
+        return {"source": "gov_bank", "stats": backfill_gov_bank_20d(db, target_days=20)}
     if source == "margin":
         return {
             "source": "margin",
@@ -1053,23 +1125,35 @@ def trigger_etl(
     if source == "day_trade":
         return {"source": "day_trade", "updated": sync_twse_day_trading(db)}
     if source == "sbl":
-        return {"source": "sbl", "updated": sync_twse_sbl(db)}
+        return {
+            "source": "sbl",
+            "twse": sync_twse_sbl(db),
+            "tpex": sync_tpex_sbl(db),
+        }
     if source == "qfiis":
-        return {"source": "qfiis", "updated": sync_twse_foreign_holdings(db)}
+        return {
+            "source": "qfiis",
+            "twse": sync_twse_foreign_holdings(db),
+            "tpex": sync_tpex_foreign_holdings(db),
+        }
     if source == "warnings":
         return {"source": "warnings", "stats": sync_warnings_and_dispositions(db)}
-    # all_phase2: 一次執行全部官方進階籌碼（含上市櫃興櫃行情、期交所、全市場基本面、TDCC 集保）並預熱排行快取
+    # all_phase2: 一次執行全部官方進階籌碼（含上市櫃興櫃行情、期交所、官股、上櫃外資/借券、基本面、TDCC 集保）並預熱排行快取
     res = {
         "source": "all_phase2",
+        "market": sync_market_overview(db),
         "emerging": sync_tpex_emerging_prices(db),
         "taifex": sync_taifex_futures_chips(db),
         "twse_inst": sync_twse_institutional(db),
         "tpex_inst": sync_tpex_institutional(db),
+        "gov_bank": backfill_gov_bank_20d(db, target_days=20),
         "margin": sync_twse_margin_trading(db),
         "tpex_margin": sync_tpex_margin_trading(db),
         "day_trade": sync_twse_day_trading(db),
         "sbl": sync_twse_sbl(db),
+        "tpex_sbl": sync_tpex_sbl(db),
         "qfiis": sync_twse_foreign_holdings(db),
+        "tpex_qfiis": sync_tpex_foreign_holdings(db),
         "warnings": sync_warnings_and_dispositions(db),
         "tdcc": sync_tdcc_weekly_data(db),
         "fundamentals": sync_official_fundamentals(db),

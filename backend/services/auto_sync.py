@@ -20,6 +20,8 @@ from models.entities import (
 )
 from scrapers.gov_major_scraper import backfill_gov_bank_20d, sync_gov_bank_day
 from scrapers.phase2_scraper import (
+    sync_tpex_foreign_holdings,
+    sync_tpex_sbl,
     sync_twse_day_trading,
     sync_twse_foreign_holdings,
     sync_twse_margin_trading,
@@ -37,6 +39,7 @@ from scrapers.tdcc_scraper import (
     sync_tdcc_weekly_data,
 )
 from scrapers.twse_tpex_scraper import (
+    sync_market_overview,
     sync_tpex_daily_prices,
     sync_tpex_institutional,
     sync_tpex_margin_trading,
@@ -44,7 +47,7 @@ from scrapers.twse_tpex_scraper import (
     sync_twse_institutional,
 )
 from services.cache import cache_service
-from services.chip_engine import compute_rankings
+from services.chip_engine import compute_rankings, list_strategy_presets
 from services.history_sync import backfill_institutional_20d, backfill_prev_week_tdcc_top_stocks
 
 logger = logging.getLogger(__name__)
@@ -57,7 +60,7 @@ _CATCHUP_COOLDOWN_SEC = 600  # 10 分鐘內不重複自動補更
 
 
 def warm_ranking_cache() -> int:
-    """ETL 完成後預先計算並快取常用排行快照（手機查詢直接 < 30ms 秒開）"""
+    """ETL 完成後預先計算並快取常用排行與策略快照（手機查詢直接 < 50ms 秒開）"""
     db = SessionLocal()
     warmed = 0
     try:
@@ -66,7 +69,9 @@ def warm_ranking_cache() -> int:
             for p in periods:
                 compute_rankings(db, market="ALL", dimension=dim, period_days=p, limit=50)
                 warmed += 1
-        logger.info("Warmed %d ranking cache snapshots", warmed)
+        list_strategy_presets(db)
+        warmed += 1
+        logger.info("Warmed %d ranking & strategy cache snapshots", warmed)
     except Exception:
         logger.exception("Failed warming ranking cache")
     finally:
@@ -74,16 +79,23 @@ def warm_ranking_cache() -> int:
     return warmed
 
 
-def _safe_run(label: str, fn, *args, **kwargs) -> None:
-    try:
-        res = fn(*args, **kwargs)
-        logger.info("Auto-catchup [%s] -> %s", label, res)
-    except Exception:
-        logger.exception("Auto-catchup [%s] failed", label)
+def _latest_complete_price_date(db, market: str, min_rows: int):
+    """取得指定市場完整盤後收盤日（排除單股按需回補造成的日期毒化）"""
+    row = (
+        db.query(DailyPrice.trade_date)
+        .join(Stock, DailyPrice.stock_id == Stock.stock_id)
+        .filter(Stock.market == market)
+        .group_by(DailyPrice.trade_date)
+        .having(func.count(DailyPrice.stock_id) >= min_rows)
+        .order_by(DailyPrice.trade_date.desc())
+        .first()
+    )
+    return row[0] if row else None
 
 
 def _run_catchup_worker(
     sync_prices: bool = True,
+    sync_market_ov: bool = False,
     sync_inst: bool = True,
     sync_inst_20d: bool = False,
     sync_gov_bank: bool = False,
@@ -98,8 +110,8 @@ def _run_catchup_worker(
         db = SessionLocal()
         try:
             logger.info(
-                "Auto-catchup ETL started (prices=%s, inst=%s, inst20d=%s, gov=%s, margin=%s, tdcc=%s, emg=%s, taifex=%s, fund=%s)",
-                sync_prices, sync_inst, sync_inst_20d, sync_gov_bank, sync_margin, include_tdcc, sync_emerging, sync_taifex, sync_fundamentals,
+                "Auto-catchup ETL started (prices=%s, mkt_ov=%s, inst=%s, inst20d=%s, gov=%s, margin=%s, tdcc=%s, emg=%s, taifex=%s, fund=%s)",
+                sync_prices, sync_market_ov, sync_inst, sync_inst_20d, sync_gov_bank, sync_margin, include_tdcc, sync_emerging, sync_taifex, sync_fundamentals,
             )
             if sync_prices:
                 _safe_run("twse_prices", sync_twse_daily_prices, db)
@@ -110,8 +122,12 @@ def _run_catchup_worker(
                 _safe_run("twse_inst", sync_twse_institutional, db)
                 _safe_run("tpex_inst", sync_tpex_institutional, db)
                 _safe_run("day_trade", sync_twse_day_trading, db)
-                _safe_run("qfiis", sync_twse_foreign_holdings, db)
+                _safe_run("twse_qfiis", sync_twse_foreign_holdings, db)
+                _safe_run("tpex_qfiis", sync_tpex_foreign_holdings, db)
                 _safe_run("warnings", sync_warnings_and_dispositions, db)
+            if sync_market_ov or sync_inst:
+                # 15:35 三大法人 BFI82U 公布後務必重抓一次大盤總覽，確保漲跌家數與三大法人金額(億)同步最新
+                _safe_run("market_overview", sync_market_overview, db)
             if sync_inst_20d:
                 _safe_run("inst_20d_backfill", backfill_institutional_20d, db, 20)
             if sync_inst or sync_gov_bank:
@@ -121,7 +137,8 @@ def _run_catchup_worker(
             if sync_margin:
                 _safe_run("twse_margin", sync_twse_margin_trading, db)
                 _safe_run("tpex_margin", sync_tpex_margin_trading, db)
-                _safe_run("sbl", sync_twse_sbl, db)
+                _safe_run("twse_sbl", sync_twse_sbl, db)
+                _safe_run("tpex_sbl", sync_tpex_sbl, db)
             if include_tdcc:
                 _safe_run("tdcc", sync_tdcc_weekly_data, db)
                 _safe_run("tdcc_bundle_1000", sync_tdcc_major_history_from_bundle, db, 6)
@@ -143,16 +160,20 @@ def _run_catchup_worker(
 
 def maybe_trigger_daily_catchup(include_tdcc: bool = False, force: bool = False) -> bool:
     """
-    分階段智慧過期自動補更（Auto-Catchup）：
-    針對交易所不同資料公布時段獨立檢查完整性：
-    1) 收盤行情（MI_INDEX + TPEx + 興櫃）：週一～五 14:35 後若落後今日即補抓；若資料庫尚無興櫃股則隨時補抓
-    2) 三大法人＋當沖＋外資持股＋注意處置＋期交所期貨籌碼：週一～五 15:35 後若缺資料即補抓
-    3) 融資融券＋借券：週一～五 21:00 後若最新交易日融資筆數 < 200 即補抓
-    4) TDCC 週集保：無資料或距上次 >= 7 天即補抓
-    5) 全市場官方基本面（月營收／三率／ROE／EPS／PE／董監持股）：若不足 500 檔立即補抓！
+    分階段智慧過期自動補更（Auto-Catchup v2，徹底防範單股回補毒化全市場日期）：
+    針對上市／上櫃／興櫃各自檢查「完整全市場交易日」，不再依賴單純 max(trade_date)：
+    1) 收盤行情：週一～五 14:35 後若上市 (<800 檔) 或上櫃 (<600 檔) 或興櫃 (<200 檔) 未齊即補抓
+    2) 大盤總覽：若最新完整交易日缺少 MarketOverview 或 15:35 後三大法人金額仍為 0 即補抓
+    3) 三大法人＋當沖＋上市／上櫃外資持股＋注意處置＋期交所：週一～五 15:35 後分市場檢查
+    4) 融資融券＋借券：週一～五 21:00 後分上市／上櫃各自檢查（避免上市補完就漏掉上櫃）
+    5) TDCC 週集保與官方基本面
     """
     global _CATCHUP_RUNNING, _LAST_CATCHUP_ATTEMPT
     now_ts = time.time()
+    # 快速無鎖冷卻短路：避免 Render 每 30 秒探活 /health 重複開 DB 連線
+    if not force and (_CATCHUP_RUNNING or (now_ts - _LAST_CATCHUP_ATTEMPT) < _CATCHUP_COOLDOWN_SEC):
+        return False
+
     now_tw = datetime.now(TAIPEI_TZ)
     hm = now_tw.hour * 100 + now_tw.minute
 
@@ -163,6 +184,7 @@ def maybe_trigger_daily_catchup(include_tdcc: bool = False, force: bool = False)
             return False
 
         need_prices = force
+        need_market_ov = force
         need_inst = force
         need_inst_20d = force
         need_gov_bank = force
@@ -175,14 +197,17 @@ def maybe_trigger_daily_catchup(include_tdcc: bool = False, force: bool = False)
         if not force:
             db = SessionLocal()
             try:
-                latest_price_d = db.query(func.max(DailyPrice.trade_date)).scalar()
+                twse_price_d = _latest_complete_price_date(db, "TWSE", 700)
+                tpex_price_d = _latest_complete_price_date(db, "TPEx", 500)
+                emg_price_d = _latest_complete_price_date(db, "EMERGING", 150)
                 latest_tdcc_d = db.query(func.max(WeeklyTDCCChip.data_date)).scalar()
                 emg_cnt = db.query(Stock).filter(Stock.market == "EMERGING").count()
                 fund_cnt = db.query(Fundamental).count()
                 latest_ov = db.query(MarketOverview).order_by(MarketOverview.trade_date.desc()).first()
 
-                if latest_price_d is None:
+                if twse_price_d is None:
                     need_prices = True
+                    need_market_ov = True
                     need_inst = True
                     need_inst_20d = True
                     need_gov_bank = True
@@ -191,18 +216,31 @@ def maybe_trigger_daily_catchup(include_tdcc: bool = False, force: bool = False)
                     need_taifex = True
                     need_fundamentals = True
                 else:
-                    if now_tw.weekday() < 5 and hm >= 1435 and latest_price_d < now_tw.date():
-                        need_prices = True
+                    if now_tw.weekday() < 5 and hm >= 1435:
+                        if twse_price_d < now_tw.date() or (tpex_price_d is None or tpex_price_d < now_tw.date()):
+                            need_prices = True
+                        if emg_price_d is None or emg_price_d < now_tw.date():
+                            need_emerging = True
                     if emg_cnt < 50:
                         need_emerging = True
 
-                    is_today_price = latest_price_d == now_tw.date()
+                    ref_d = twse_price_d
+                    is_today_price = ref_d == now_tw.date()
+
+                    # 檢查大盤總覽是否已涵蓋最新完整交易日與真實三大法人金額
+                    if latest_ov is None or latest_ov.trade_date < ref_d:
+                        need_market_ov = True
+                    elif (not is_today_price or hm >= 1535) and (
+                        latest_ov.advancing_count == 0
+                        or (latest_ov.foreign_net_billion == 0.0 and latest_ov.trust_net_billion == 0.0)
+                    ):
+                        need_market_ov = True
+
                     inst_cnt = (
                         db.query(DailyInstitutional)
-                        .filter(DailyInstitutional.trade_date == latest_price_d)
+                        .filter(DailyInstitutional.trade_date == ref_d)
                         .count()
                     )
-                    # 檢查是否已具備近 20 個完整全市場法人交易日（單日 >= 700 檔，涵蓋上市+上櫃）
                     complete_inst_days = (
                         db.query(DailyInstitutional.trade_date)
                         .group_by(DailyInstitutional.trade_date)
@@ -212,7 +250,6 @@ def maybe_trigger_daily_catchup(include_tdcc: bool = False, force: bool = False)
                     if complete_inst_days < 20:
                         need_inst_20d = True
 
-                    # 檢查八大官股是否已具備近 20 個完整交易日且涵蓋最新交易日
                     gov_complete_days = (
                         db.query(DailyGovBank.trade_date)
                         .group_by(DailyGovBank.trade_date)
@@ -222,28 +259,45 @@ def maybe_trigger_daily_catchup(include_tdcc: bool = False, force: bool = False)
                     latest_gov_d = db.query(func.max(DailyGovBank.trade_date)).scalar()
                     if gov_complete_days < 20 or (
                         latest_gov_d is None
-                        or ((not is_today_price or hm >= 1615) and latest_gov_d < latest_price_d)
+                        or ((not is_today_price or hm >= 1615) and latest_gov_d < ref_d)
                     ):
                         need_gov_bank = True
+
                     dt_cnt = (
                         db.query(DailyPrice)
-                        .filter(DailyPrice.trade_date == latest_price_d, DailyPrice.day_trade_ratio > 0)
+                        .filter(DailyPrice.trade_date == ref_d, DailyPrice.day_trade_ratio > 0)
                         .count()
                     )
-                    margin_cnt = (
+                    tpex_qfii_cnt = (
+                        db.query(Stock)
+                        .filter(Stock.market == "TPEx", Stock.foreign_holding_pct > 0)
+                        .count()
+                    )
+                    twse_margin_cnt = (
                         db.query(DailyInstitutional)
+                        .join(Stock, DailyInstitutional.stock_id == Stock.stock_id)
                         .filter(
-                            DailyInstitutional.trade_date == latest_price_d,
+                            Stock.market == "TWSE",
+                            DailyInstitutional.trade_date == ref_d,
+                            DailyInstitutional.margin_balance > 0,
+                        )
+                        .count()
+                    )
+                    tpex_margin_cnt = (
+                        db.query(DailyInstitutional)
+                        .join(Stock, DailyInstitutional.stock_id == Stock.stock_id)
+                        .filter(
+                            Stock.market == "TPEx",
+                            DailyInstitutional.trade_date == ref_d,
                             DailyInstitutional.margin_balance > 0,
                         )
                         .count()
                     )
 
-                    if (not is_today_price or hm >= 1535) and (inst_cnt < 200 or dt_cnt < 50):
+                    if (not is_today_price or hm >= 1535) and (inst_cnt < 700 or dt_cnt < 200 or tpex_qfii_cnt < 300):
                         need_inst = True
-                    if (not is_today_price or hm >= 2100) and margin_cnt < 200:
+                    if (not is_today_price or hm >= 2100) and (twse_margin_cnt < 500 or tpex_margin_cnt < 300):
                         need_margin = True
-                    # 若大盤仍為早期種子期貨數值 (-31420 / -8.45) 或為 0，立即向期交所同步真實值！
                     if latest_ov and (
                         latest_ov.tx_foreign_oi_net in (0, -31420)
                         or abs(latest_ov.mtx_retail_ratio_pct - (-8.45)) < 0.01
@@ -253,7 +307,6 @@ def maybe_trigger_daily_catchup(include_tdcc: bool = False, force: bool = False)
                 if latest_tdcc_d is None or (now_tw.date() - latest_tdcc_d).days >= 7:
                     need_tdcc = True
                 else:
-                    # 檢查最近兩週集保是否皆具備全市場 >= 800 檔千張大戶資料（杜絕千張增減排行出現 +0.00%）
                     tdcc_dates = [
                         r[0]
                         for r in db.query(WeeklyTDCCChip.data_date)
@@ -276,12 +329,12 @@ def maybe_trigger_daily_catchup(include_tdcc: bool = False, force: bool = False)
                 if fund_cnt < 500:
                     need_fundamentals = True
                 elif db.query(SystemConfig).filter_by(key="insider_dedup_v2").first() is None:
-                    # 一次性自動重算：將舊版未去重法人多席董事的董監持股修正為官方正確口徑
                     need_fundamentals = True
             finally:
                 db.close()
 
-        if not (need_prices or need_inst or need_inst_20d or need_gov_bank or need_margin or need_tdcc or need_emerging or need_taifex or need_fundamentals):
+        if not (need_prices or need_market_ov or need_inst or need_inst_20d or need_gov_bank or need_margin or need_tdcc or need_emerging or need_taifex or need_fundamentals):
+            _LAST_CATCHUP_ATTEMPT = now_ts
             return False
 
         _CATCHUP_RUNNING = True
@@ -291,6 +344,7 @@ def maybe_trigger_daily_catchup(include_tdcc: bool = False, force: bool = False)
         target=_run_catchup_worker,
         kwargs={
             "sync_prices": need_prices,
+            "sync_market_ov": need_market_ov,
             "sync_inst": need_inst,
             "sync_inst_20d": need_inst_20d,
             "sync_gov_bank": need_gov_bank,

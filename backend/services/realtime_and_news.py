@@ -373,9 +373,9 @@ def fetch_market_intraday(db: Session, index_code: str = "TAIEX") -> dict:
             "name": "櫃買指數" if code == "TPEx" else "加權指數",
             "price": round(p, 2),
             "prev_close": round(p - chg, 2),
-            "open": round(p - chg * 0.4, 2),
-            "high": round(max(p, p - chg) + abs(chg) * 0.15, 2),
-            "low": round(min(p, p - chg) - abs(chg) * 0.15, 2),
+            "open": round(p - chg, 2),
+            "high": round(max(p, p - chg), 2),
+            "low": round(min(p, p - chg), 2),
             "change": round(chg, 2),
             "change_pct": round(pct, 2),
             "volume_billion": round(vol_b, 1),
@@ -432,15 +432,7 @@ def fetch_market_intraday(db: Session, index_code: str = "TAIEX") -> dict:
     except Exception as exc:
         logger.debug("Market intraday chart fetch failed (%s): %s", code, exc)
 
-    if not points and quote["price"] > 0:
-        o_p, h_p, l_p, c_p = quote["open"], quote["high"], quote["low"], quote["price"]
-        points = [
-            {"time": "09:00", "price": o_p, "avg_price": o_p, "volume": 100},
-            {"time": "10:30", "price": h_p if c_p >= o_p else l_p, "avg_price": round((o_p + c_p) / 2, 2), "volume": 100},
-            {"time": "12:00", "price": l_p if c_p >= o_p else h_p, "avg_price": round((o_p + c_p) / 2, 2), "volume": 100},
-            {"time": "13:30", "price": c_p, "avg_price": round((o_p + c_p) / 2, 2), "volume": 100},
-        ]
-
+    # 零假數據原則：若無真實盤中 1 分鐘點位則誠實回傳空 points（絕不硬造 4 點折線）
     res = {
         "index": code,
         "is_market_open": market_open,
@@ -536,8 +528,8 @@ def fetch_intraday_data(db: Session, stock_id: str) -> dict:
         "updated_time": str(latest_db.trade_date) if latest_db else "",
         "bids": [],
         "asks": [],
-        "inner_ratio_pct": 48.0,
-        "outer_ratio_pct": 52.0,
+        "inner_ratio_pct": 0.0,
+        "outer_ratio_pct": 0.0,
         "source": "db_fallback",
     }
 
@@ -662,21 +654,11 @@ def fetch_intraday_data(db: Session, stock_id: str) -> dict:
     except Exception as exc:
         logger.debug("Cnyes 1m intraday fetch failed for %s: %s", stock_id, exc)
 
-    # 備援：即時 MIS 採樣點，或由開高低收組成簡化走勢
+    # 備援：僅使用真實即時 MIS 採樣點（零假數據原則：無真實分時點位時誠實回傳空陣列）
     if not points:
         _, live_pts = _LIVE_INTRADAY_TICKS.get(stock_id, ("", []))
         if len(live_pts) >= 2:
             points = [{"time": x["time"], "price": x["price"], "avg_price": x["avg_price"], "volume": x["volume"]} for x in live_pts]
-        elif quote_info["open"] > 0 and quote_info["price"] > 0:
-            o_p, h_p, l_p, c_p = quote_info["open"], quote_info["high"], quote_info["low"], quote_info["price"]
-            avg_p = round((o_p + h_p + l_p + c_p) / 4.0, 2)
-            v_part = max(1, quote_info["volume"] // 4)
-            points = [
-                {"time": "09:00", "price": o_p, "avg_price": o_p, "volume": v_part},
-                {"time": "10:30", "price": h_p if c_p >= o_p else l_p, "avg_price": round((o_p + h_p) / 2, 2), "volume": v_part},
-                {"time": "12:00", "price": l_p if c_p >= o_p else h_p, "avg_price": avg_p, "volume": v_part},
-                {"time": "13:30", "price": c_p, "avg_price": avg_p, "volume": v_part},
-            ]
 
     quote_info["source"] = intraday_source
     if quote_info["amplitude_pct"] == 0.0 and quote_info["prev_close"] > 0 and quote_info["high"] > 0:
@@ -711,6 +693,70 @@ def _resample_intraday_minutes(bars_5m: list[dict], target_minutes: int) -> list
                 "volume": sum(int(x.get("volume", 0)) for x in grp),
             }
         )
+    return out
+
+
+def _apply_backward_dividend_adjust(stock_id: str, bars: list[dict]) -> list[dict]:
+    """
+    除權息向後還原計算（Backward Dividend & Split Adjustment）：
+    依 FinMind 官方 `TaiwanStockDividend` 歷年除息／除權紀錄，對除息日以前的歷史 OHLC 進行還原，
+    消除除權息跳空缺口（僅在 adjusted=True 時啟用，結果快取 1 小時）。
+    """
+    if not bars:
+        return bars
+    from config import get_settings
+
+    cache_key = f"kline:div_events:{stock_id}"
+    events = cache_service.get_json(cache_key)
+    if events is None:
+        settings = get_settings()
+        params = {"dataset": "TaiwanStockDividend", "data_id": stock_id, "start_date": "2010-01-01"}
+        if settings.finmind_token:
+            params["token"] = settings.finmind_token
+        events = []
+        try:
+            with httpx.Client(timeout=10.0, headers=HTTP_HEADERS) as client:
+                r = client.get("https://api.finmindtrade.com/api/v4/data", params=params)
+                if r.status_code == 200 and r.json().get("status") == 200:
+                    for row in r.json().get("data") or []:
+                        ex_d = str(row.get("CashExDividendTradingDate") or row.get("StockExDividendTradingDate") or "")[:10]
+                        cash = float(row.get("CashEarningsDistribution") or 0.0) + float(row.get("CashStatutorySurplus") or 0.0)
+                        stk = float(row.get("StockEarningsDistribution") or 0.0) + float(row.get("StockStatutorySurplus") or 0.0)
+                        if len(ex_d) == 10 and (cash > 0 or stk > 0):
+                            events.append({"ex_date": ex_d, "cash": cash, "stock": stk})
+        except Exception as exc:
+            logger.debug("Dividend adjust fetch failed for %s: %s", stock_id, exc)
+        cache_service.set_json(cache_key, events, ttl_seconds=3600)
+
+    if not events:
+        return bars
+
+    # 依日期升冪處理：對每筆早於 ex_date 的歷史 K 棒套用除權息還原係數
+    out = [dict(b) for b in bars]
+    dates = [str(b["time"])[:10] for b in out]
+    for ev in sorted(events, key=lambda x: x["ex_date"]):
+        ex_d = ev["ex_date"]
+        cash = float(ev["cash"])
+        stk_ratio = float(ev["stock"]) / 10.0  # 配股 1 元 = 0.1 股
+        # 找到嚴格早於 ex_date 的最後一根 K 棒收盤價作為除息前參考價
+        pre_idx = -1
+        for i, d_s in enumerate(dates):
+            if d_s < ex_d:
+                pre_idx = i
+            else:
+                break
+        if pre_idx < 0:
+            continue
+        pre_close = float(out[pre_idx]["close"])
+        if pre_close <= 0:
+            continue
+        ex_ref = (pre_close - cash) / (1.0 + stk_ratio)
+        if ex_ref <= 0 or ex_ref >= pre_close * 1.5:
+            continue
+        factor = ex_ref / pre_close
+        for i in range(0, pre_idx + 1):
+            for col in ("open", "high", "low", "close"):
+                out[i][col] = round(float(out[i][col]) * factor, 2)
     return out
 
 
@@ -757,20 +803,29 @@ def fetch_multi_interval_kline(
         c_res = "W" if interval == "1wk" else "M"
         span = 86400 * 2200 if interval == "1wk" else 86400 * 4500
         c_bars = fetch_cnyes_chart_bars(stock_id, resolution=c_res, span_seconds=span)
-        if c_bars:
+        # 驗證 Cnyes 週／月線新鮮度與最少根數（杜絕興櫃股回傳 1 根 2019 年過期月 K 棒）
+        cnyes_fresh = False
+        if len(c_bars) >= 5:
+            try:
+                last_dt = datetime.strptime(str(c_bars[-1]["time"])[:10], "%Y-%m-%d").date()
+                cnyes_fresh = (datetime.now(TAIPEI_TZ).date() - last_dt).days <= 60
+            except ValueError:
+                cnyes_fresh = False
+        if cnyes_fresh:
             source = "cnyes_multi"
             raw_bars = [
                 {"time": b["time"], "open": b["open"], "high": b["high"], "low": b["low"], "close": b["close"], "volume": b["volume"]}
                 for b in c_bars
             ]
         else:
-            ensure_real_stock_history(db, stock_id, min_days=160)
+            ensure_real_stock_history(db, stock_id, min_days=160, include_full_chips=False)
             db_rows = db.query(DailyPrice).filter_by(stock_id=stock_id).order_by(DailyPrice.trade_date.asc()).all()
             daily_bars = [
                 {"time": r.trade_date.isoformat(), "open": r.open, "high": r.high, "low": r.low, "close": r.close, "volume": r.volume}
                 for r in db_rows
             ]
             raw_bars = resample_ohlcv(daily_bars, interval)
+            source = "db_resampled"
     else:
         # 分鐘線（1m / 5m / 15m / 30m / 60m）：由鉅亨網 1m / 5m 直接提供與聚合
         mins = int(interval.replace("m", ""))
@@ -798,6 +853,9 @@ def fetch_multi_interval_kline(
                 {"time": r.trade_date.isoformat(), "open": r.open, "high": r.high, "low": r.low, "close": r.close, "volume": r.volume}
                 for r in db_rows
             ]
+
+    if adjusted and interval in ("1d", "1wk", "1mo") and raw_bars:
+        raw_bars = _apply_backward_dividend_adjust(stock_id, raw_bars)
 
     enriched = enrich_kline_bars(raw_bars)
     sliced = enriched[-limit:] if len(enriched) > limit else enriched
@@ -873,13 +931,20 @@ def fetch_media_news(db: Session, stock_id: str, limit: int = 15) -> dict:
     articles: list[dict] = []
     source_tag = "google_news_tw"
     try:
-        query_str = f"{stock_id} {name} (鉅亨 OR 經濟日報 OR 工商時報 OR MoneyDJ OR Yahoo股市 OR 營收 OR 股價 OR 公告)"
+        # 使用精準引號比對個股名稱或代號，並篩除與該股完全無關之雜訊新聞
+        query_str = f'("{name}" OR "{stock_id}") (台股 OR 股價 OR 營收 OR 財報 OR 法人 OR 公告)'
         encoded_q = urllib.parse.quote(query_str)
         url = f"https://news.google.com/rss/search?q={encoded_q}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant"
         with httpx.Client(timeout=10.0, headers=HTTP_HEADERS, follow_redirects=True) as client:
             r = client.get(url)
             if r.status_code == 200:
-                articles = parse_google_news_rss(r.content, limit=limit)
+                raw_articles = parse_google_news_rss(r.content, limit=max(limit * 2, 25))
+                clean_name = name.replace("-KY", "").replace("*", "").strip()
+                relevant = [
+                    a for a in raw_articles
+                    if stock_id in a["title"] or (clean_name and clean_name in a["title"])
+                ]
+                articles = relevant[:limit]
     except Exception as exc:
         logger.debug("Google News RSS fetch failed for %s: %s", stock_id, exc)
 
@@ -887,7 +952,7 @@ def fetch_media_news(db: Session, stock_id: str, limit: int = 15) -> dict:
         source_tag = "database"
         db_news = (
             db.query(StockNews)
-            .filter_by(stock_id=stock_id)
+            .filter(StockNews.stock_id == stock_id, ~StockNews.url.like("%news.example.com%"))
             .order_by(StockNews.published_at.desc())
             .limit(limit)
             .all()

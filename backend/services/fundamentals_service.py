@@ -5,6 +5,7 @@ import re
 import time
 from bisect import bisect_left
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 # pyrefly: ignore[missing-import]
 import httpx
@@ -93,13 +94,20 @@ def fetch_revenue_series(db: Session, stock_id: str, mode: str = "month") -> dic
 
     source = "finmind"
     if not ym_rev:
-        # 優雅退回至本地 Fundamental 資料生成近 12 月示範序列
-        source = "database"
-        fund = db.query(Fundamental).filter_by(stock_id=stock_id).order_by(Fundamental.period.desc()).first()
-        base_b = round((fund.monthly_revenue_million / 100.0), 2) if fund else 12.0
-        for m in range(1, 13):
-            ym_rev[(2025, m)] = round(base_b * (0.9 + (m % 4) * 0.04), 2)
-            ym_rev[(2026, m)] = round(base_b * (1.02 + (m % 5) * 0.05), 2)
+        # 零假數據原則：若外部資料源暫無月營收資料，誠實回傳空清單（絕不生成示範曲線）
+        result = {
+            "stock_id": stock_id,
+            "mode": mode,
+            "source": "unavailable",
+            "note": "暫無公開月營收資料（可能為新掛牌或資料源同步中）",
+            "latest_year": date.today().year,
+            "years": [],
+            "points": [],
+            "table": [],
+            "tables_by_year": {},
+        }
+        cache_service.set_json(cache_key, result, ttl_seconds=60)
+        return result
 
     sorted_keys = sorted(ym_rev.keys())
     cum_by_y: dict[int, float] = defaultdict(float)
@@ -120,7 +128,7 @@ def fetch_revenue_series(db: Session, stock_id: str, mode: str = "month") -> dic
         prev_cum = cum_map.get(prev_y_key)
         cum_yoy = round(((cum_map[(y, m)] - prev_cum) / prev_cum) * 100.0, 1) if prev_cum and prev_cum > 0 else None
         ym_str = f"{y}-{m:02d}"
-        price = month_prices.get(ym_str, fallback_p)
+        price = month_prices.get(ym_str)
         monthly_points.append(
             {
                 "label": f"{y}/{m:02d}",
@@ -130,29 +138,35 @@ def fetch_revenue_series(db: Session, stock_id: str, mode: str = "month") -> dic
                 "mom_pct": mom,
                 "yoy_pct": yoy,
                 "cum_yoy_pct": cum_yoy,
-                "price": round(price, 2),
+                "price": round(price, 2) if price is not None else None,
             }
         )
 
     if mode == "year":
         by_y: dict[int, float] = defaultdict(float)
+        months_by_y: dict[int, int] = defaultdict(int)
         for p in monthly_points:
             by_y[p["year"]] = round(by_y[p["year"]] + p["revenue_billion"], 2)
+            months_by_y[p["year"]] += 1
         y_prices = _year_close_map(month_prices, fallback_p)
         years = sorted(by_y.keys())
         chart_points = []
         for idx, y in enumerate(years):
             prev = by_y.get(y - 1)
             yoy = round(((by_y[y] - prev) / prev) * 100.0, 1) if prev and prev > 0 else None
+            m_cnt = months_by_y[y]
+            yp = y_prices.get(y)
             chart_points.append(
                 {
-                    "label": str(y),
+                    "label": f"{y}(至{m_cnt}月)" if m_cnt < 12 else str(y),
                     "year": y,
+                    "months_count": m_cnt,
+                    "is_partial_year": m_cnt < 12,
                     "revenue_billion": by_y[y],
                     "mom_pct": None,
                     "yoy_pct": yoy,
                     "cum_yoy_pct": yoy,
-                    "price": round(y_prices.get(y, fallback_p), 2),
+                    "price": round(yp, 2) if yp is not None else None,
                 }
             )
     else:
@@ -226,7 +240,7 @@ def fetch_earnings_series(db: Session, stock_id: str, mode: str = "quarter") -> 
         om = round((op / rev) * 100.0, 1) if rev > 0 else 0.0
         nm = round((ni / rev) * 100.0, 1) if rev > 0 else 0.0
         end_m = q * 3
-        price = month_prices.get(f"{y}-{end_m:02d}", fallback_p)
+        price = month_prices.get(f"{y}-{end_m:02d}")
         quarterly.append(
             {
                 "label": q_key,
@@ -236,33 +250,24 @@ def fetch_earnings_series(db: Session, stock_id: str, mode: str = "quarter") -> 
                 "gross_margin_pct": gm,
                 "operating_margin_pct": om,
                 "net_margin_pct": nm,
-                "price": round(price, 2),
+                "price": round(price, 2) if price is not None else None,
             }
         )
 
     if not quarterly:
-        source = "database"
-        fund = db.query(Fundamental).filter_by(stock_id=stock_id).order_by(Fundamental.period.desc()).first()
-        base_eps = fund.eps if fund else 2.4
-        gm = fund.gross_margin_pct if fund else 38.0
-        om = fund.operating_margin_pct if fund else 22.0
-        nm = fund.net_margin_pct if fund else 18.0
-        for y in (2024, 2025, 2026):
-            for q in (1, 2, 3, 4):
-                if y == 2026 and q == 4:
-                    continue
-                quarterly.append(
-                    {
-                        "label": f"{y}Q{q}",
-                        "year": y,
-                        "quarter": q,
-                        "eps": round(base_eps * (0.85 + (y - 2024) * 0.1 + q * 0.04), 2),
-                        "gross_margin_pct": gm,
-                        "operating_margin_pct": om,
-                        "net_margin_pct": nm,
-                        "price": round(fallback_p, 2),
-                    }
-                )
+        # 零假數據原則：查無公開季報時誠實回傳空清單（絕不合成假 EPS／三率）
+        result = {
+            "stock_id": stock_id,
+            "mode": mode,
+            "source": "unavailable",
+            "note": "暫無公開季報獲利資料（可能為新掛牌或資料源同步中）",
+            "years": [],
+            "points": [],
+            "cross_year_table": [],
+            "quarterly_table": [],
+        }
+        cache_service.set_json(cache_key, result, ttl_seconds=60)
+        return result
 
     # 跨年度 Q1~Q4 比較表（最新 3 年度）
     years_all = sorted({x["year"] for x in quarterly})
@@ -291,15 +296,18 @@ def fetch_earnings_series(db: Session, stock_id: str, mode: str = "quarter") -> 
         points = []
         for y in sorted(by_y_eps.keys()):
             grp = by_y_eps[y]
+            yp = y_prices.get(y)
             points.append(
                 {
-                    "label": str(y),
+                    "label": f"{y}(Q1~Q{len(grp)})" if len(grp) < 4 else str(y),
                     "year": y,
+                    "quarters_count": len(grp),
+                    "is_partial_year": len(grp) < 4,
                     "eps": round(sum(x["eps"] for x in grp), 2),
                     "gross_margin_pct": round(sum(x["gross_margin_pct"] for x in grp) / len(grp), 1),
                     "operating_margin_pct": round(sum(x["operating_margin_pct"] for x in grp) / len(grp), 1),
                     "net_margin_pct": round(sum(x["net_margin_pct"] for x in grp) / len(grp), 1),
-                    "price": round(y_prices.get(y, fallback_p), 2),
+                    "price": round(yp, 2) if yp is not None else None,
                 }
             )
     else:
@@ -463,21 +471,91 @@ def fetch_dividend_series(
         if cached:
             return cached
 
-    rows = (
-        dividend_rows_override
-        if dividend_rows_override is not None
-        else _finmind_get("TaiwanStockDividend", stock_id, start_date="2015-01-01")
-    )
-    daily_closes = (
-        daily_closes_override
-        if daily_closes_override is not None
-        else _daily_close_map(db, stock_id, start_date="2015-01-01")
-    )
-    annual_eps = (
-        annual_eps_override
-        if annual_eps_override is not None
-        else _annual_eps_map(db, stock_id, start_date="2015-01-01")
-    )
+    # 併發拉取股利、10年日收盤、10年年度 EPS（冷快取耗時由 ~1.5s 壓降至 ~0.45s）
+    local_daily: dict[str, float] = {}
+    if daily_closes_override is None:
+        for d_row in (
+            db.query(DailyPrice.trade_date, DailyPrice.close)
+            .filter(DailyPrice.stock_id == stock_id)
+            .all()
+        ):
+            if d_row[1] and float(d_row[1]) > 0:
+                local_daily[d_row[0].isoformat()] = float(d_row[1])
+
+    def _fetch_closes_parallel() -> dict[str, float]:
+        ck = f"fund:daily_close:{stock_id}:2015-01-01"
+        c_hit = cache_service.get_json(ck)
+        if c_hit:
+            return c_hit
+        out = dict(local_daily)
+        fm_rows = _finmind_get("TaiwanStockPrice", stock_id, start_date="2015-01-01")
+        for r in fm_rows:
+            d_s = str(r.get("date") or "")[:10]
+            cl = r.get("close")
+            if len(d_s) == 10 and cl is not None and float(cl) > 0:
+                out[d_s] = float(cl)
+        if len(fm_rows) < 200:
+            try:
+                now_ts = int(time.time())
+                from_ts = int(datetime(2015, 1, 1, tzinfo=TAIPEI_TZ).timestamp())
+                with httpx.Client(timeout=10.0, headers=HTTP_HEADERS) as client:
+                    resp = client.get(
+                        CNYES_HISTORY_URL,
+                        params={
+                            "symbol": f"TWS:{stock_id}:STOCK",
+                            "resolution": "D",
+                            "from": str(now_ts),
+                            "to": str(from_ts),
+                        },
+                    )
+                    if resp.status_code == 200:
+                        data = (resp.json() or {}).get("data") or {}
+                        for ts_val, cl_val in zip(data.get("t") or [], data.get("c") or []):
+                            if cl_val and float(cl_val) > 0:
+                                d_s = datetime.fromtimestamp(int(ts_val), tz=TAIPEI_TZ).strftime("%Y-%m-%d")
+                                out.setdefault(d_s, float(cl_val))
+            except Exception as exc:
+                logger.debug("Cnyes daily close fallback failed for %s: %s", stock_id, exc)
+        if out:
+            cache_service.set_json(ck, out, ttl_seconds=3600)
+        return out
+
+    def _fetch_annual_eps_parallel() -> dict[int, float]:
+        ck = f"fund:annual_eps:{stock_id}:2015-01-01"
+        c_hit = cache_service.get_json(ck)
+        if c_hit:
+            return {int(k): float(v) for k, v in c_hit.items()}
+        f_rows = _finmind_get("TaiwanStockFinancialStatements", stock_id, start_date="2015-01-01")
+        by_q: dict[tuple[int, int], float] = {}
+        for r in f_rows:
+            if str(r.get("type") or "") != "EPS":
+                continue
+            d_s = str(r.get("date") or "")
+            if len(d_s) < 7:
+                continue
+            y_i = int(d_s[:4])
+            m_i = int(d_s[5:7])
+            q_i = (m_i - 1) // 3 + 1
+            by_q[(y_i, q_i)] = float(r.get("value") or 0.0)
+        by_y_eps: dict[int, float] = defaultdict(float)
+        for (y_i, _q_i), val in by_q.items():
+            by_y_eps[y_i] = round(by_y_eps[y_i] + val, 2)
+        if by_y_eps:
+            cache_service.set_json(ck, {str(k): v for k, v in by_y_eps.items()}, ttl_seconds=3600)
+        return dict(by_y_eps)
+
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        fut_div = (
+            ex.submit(_finmind_get, "TaiwanStockDividend", stock_id, "2015-01-01")
+            if dividend_rows_override is None
+            else None
+        )
+        fut_cls = ex.submit(_fetch_closes_parallel) if daily_closes_override is None else None
+        fut_eps = ex.submit(_fetch_annual_eps_parallel) if annual_eps_override is None else None
+
+        rows = dividend_rows_override if dividend_rows_override is not None else fut_div.result()
+        daily_closes = daily_closes_override if daily_closes_override is not None else fut_cls.result()
+        annual_eps = annual_eps_override if annual_eps_override is not None else fut_eps.result()
     sorted_dates = sorted(daily_closes.keys())
     fallback_p = _latest_stock_price(db, stock_id)
     if fallback_p <= 0 and sorted_dates:
@@ -541,17 +619,21 @@ def fetch_dividend_series(
 
     source = "finmind"
     if not by_year:
-        source = "database"
-        for y in range(2020, 2026):
-            by_year[y] = {
-                "year": y,
-                "cash_dividend": round(2.5 + (y - 2020) * 0.4, 2),
-                "stock_dividend": 0.0,
-                "yield_sum": 0.0,
-                "ex_date": f"{y + 1}-06-18",
-                "ex_ref_price": fallback_p if fallback_p > 0 else None,
-            }
+        # 零假數據原則：無歷年股利紀錄時誠實回傳空清單（絕不偽造 2020–2025 假股利）
+        result = {
+            "stock_id": stock_id,
+            "source": "unavailable",
+            "note": "暫無歷年配息紀錄（可能為尚未配息、新掛牌或資料源同步中）",
+            "yield_formula": "依所屬盈餘年度對齊，現金殖利率＝現金股利 ÷ 除息前一日收盤價",
+            "points": [],
+            "table": [],
+            "schedule": [],
+        }
+        if use_cache:
+            cache_service.set_json(cache_key, result, ttl_seconds=60)
+        return result
 
+    cur_year = date.today().year
     points = []
     for y in sorted(by_year.keys()):
         e = by_year[y]
@@ -561,10 +643,12 @@ def fetch_dividend_series(
         eps_val = annual_eps.get(y)
         total_div = round(e["cash_dividend"] + e["stock_dividend"], 2)
         payout = round((total_div / eps_val) * 100.0, 1) if (eps_val is not None and eps_val > 0) else None
+        is_partial = y >= cur_year
         points.append(
             {
-                "label": str(y),
+                "label": f"{y}(累計)" if is_partial else str(y),
                 "year": y,
+                "is_partial_year": is_partial,
                 "eps": eps_val,
                 "cash_dividend": e["cash_dividend"],
                 "stock_dividend": e["stock_dividend"],

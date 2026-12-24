@@ -389,7 +389,7 @@ def _ensure_real_stock_history_locked(
             .count()
         )
         is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
-        need_tdcc = force or (is_pg and complete_tdcc_weeks < 45)
+        need_tdcc = force or (is_pg and complete_tdcc_weeks < 48)
 
     if not (need_prices or need_inst or need_margin or need_day_trade or need_sbl or need_tdcc):
         _HISTORY_SYNCED_AT[cache_key] = (now, True)
@@ -646,7 +646,7 @@ def _ensure_real_stock_history_locked(
             .group_by(WeeklyTDCCChip.data_date)
             .having(func.count(WeeklyTDCCChip.level) >= 10)
             .count()
-            >= 40
+            >= 46
         )
     succeeded = (
         final_count >= min_days

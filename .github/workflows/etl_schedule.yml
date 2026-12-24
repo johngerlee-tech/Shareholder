@@ -65,6 +65,7 @@ jobs:
               call_etl "twse"
               call_etl "tpex"
               call_etl "twse_inst"
+              call_etl "market"
               call_etl "all_phase2"
             else
               call_etl "$MANUAL_SOURCE"
@@ -77,4 +78,5 @@ jobs:
             call_etl "twse"
             call_etl "tpex"
             call_etl "twse_inst"
+            call_etl "market"
           fi
