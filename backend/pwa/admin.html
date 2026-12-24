@@ -176,6 +176,10 @@
               <div><div><strong>顯示免費版底部方案橫幅</strong></div><div class="sub" style="font-size:11px">關閉可讓免費會員介面更精簡無提示條</div></div>
               <input id="p-show-banner" type="checkbox" checked />
             </label>
+            <label style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--border)">
+              <div><div><strong>開放「即時手機推播通道（Telegram / LINE / Web Push）」</strong></div><div class="sub" style="font-size:11px">預設鎖定關閉（免費版與 VIP 皆隱藏，僅系統總管可見並測試）；勾選後始對全體會員開放</div></div>
+              <input id="p-push-channels" type="checkbox" />
+            </label>
             <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0">
               <div><div><strong>免費會員自選群組上限</strong></div><div class="sub" style="font-size:11px">預設 2 組（VIP 與超級總管不限組數）</div></div>
               <input id="p-max-groups" class="input" type="number" min="1" max="99" value="2" style="width:90px;text-align:center" />
@@ -325,6 +329,7 @@
         $("#p-broker-reports").checked = p.free_broker_reports !== false;
         $("#p-vip-strategies").checked = Boolean(p.free_vip_strategies);
         $("#p-show-banner").checked = p.free_show_banner !== false;
+        $("#p-push-channels").checked = Boolean(p.enable_push_channels);
         $("#p-max-groups").value = Number(p.free_watchlist_max_groups || 2);
       }
 
@@ -350,6 +355,7 @@
               free_broker_reports: $("#p-broker-reports").checked,
               free_vip_strategies: $("#p-vip-strategies").checked,
               free_show_banner: $("#p-show-banner").checked,
+              enable_push_channels: $("#p-push-channels").checked,
               free_watchlist_max_groups: Number($("#p-max-groups").value || 2)
             })
           });

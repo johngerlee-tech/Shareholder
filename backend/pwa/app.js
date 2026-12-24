@@ -89,7 +89,7 @@
   let lastMarketOpen = false;
   let tabRenderSeq = 0; // 全域分頁切換序號，徹底杜絕慢回應覆蓋新分頁
 
-  const PWA_VERSION = "v19";
+  const PWA_VERSION = "v20";
   const AUTH_TOKEN_KEY = "chip_auth_token_v1";
   const AUTH_USER_KEY = "chip_auth_user_v1";
   const DEFAULT_PERMS = {
@@ -100,7 +100,8 @@
     free_broker_reports: true,
     free_vip_strategies: false,
     free_show_banner: true,
-    free_watchlist_max_groups: 2
+    free_watchlist_max_groups: 2,
+    enable_push_channels: false
   };
   const auth = {
     token: loadJSON(AUTH_TOKEN_KEY, ""),
@@ -724,17 +725,76 @@
     return true;
   }
 
-  function toggleWatch(sid, name = "") {
-    if (!state.groups.length) return;
-    if (isWatched(sid)) {
-      state.groups.forEach((g) => { g.stockIds = g.stockIds.filter((id) => id !== sid); });
-      showToast(`已移出自選：${name || sid}`);
-    } else {
-      const idx = Math.min(state.selectedGroupIdx, state.groups.length - 1);
-      state.groups[idx].stockIds.push(sid);
-      showToast(`已加入「${state.groups[idx].name}」：${name || sid}`);
-    }
-    syncWatchlistToCloud();
+  function openWatchlistPickerModal(sid, name = "", onChange = null) {
+    state.groups = normalizeGroups(state.groups);
+    const titleLabel = name ? `${name} (${sid})` : sid;
+    const drawPicker = () => {
+      const canAddNew = state.isVIP || auth.user?.is_super_admin || state.groups.length < Number(auth.permissions.free_watchlist_max_groups || 2);
+      openModal(`加入自選分類｜${titleLabel}`, `
+        <div style="display:grid;gap:8px">
+          <div class="sub" style="font-size:12px">請選擇要存入（或移出）的自選分類清單（可複選）：</div>
+          ${state.groups.map((g, idx) => {
+        const included = g.stockIds.includes(sid);
+        return `
+              <button type="button" class="card" data-pick-wl-idx="${idx}" style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:12px;text-align:left;cursor:pointer;border:1px solid ${included ? "rgba(245,181,46,0.65)" : "var(--border)"};background:${included ? "rgba(245,181,46,0.12)" : "var(--bg-elevated)"}">
+                <div style="min-width:0;flex:1">
+                  <div style="font-size:14px;font-weight:700;color:var(--text)">${esc(g.name)}</div>
+                  <div class="sub" style="font-size:11px;margin-top:2px">${esc(g.category || "自訂")}・目前 ${g.stockIds.length} 檔</div>
+                </div>
+                <span style="font-size:12px;font-weight:700;flex-shrink:0;color:${included ? "var(--gold)" : "var(--text-sub)"}">${included ? "★ 已加入" : "＋ 存入此分類"}</span>
+              </button>
+            `;
+      }).join("")}
+          <div style="display:flex;gap:8px;margin-top:4px;padding-top:8px;border-top:1px solid var(--border)">
+            <input id="wl-picker-new-name" class="input" style="flex:1;padding:8px 10px;font-size:13px" placeholder="${canAddNew ? "輸入新分類名稱並立即存入..." : "免費版已達分類上限"}" ${canAddNew ? "" : "disabled"} />
+            <button id="wl-picker-create" type="button" class="btn-ghost" style="flex-shrink:0;font-weight:700;padding:8px 12px" ${canAddNew ? "" : "disabled"}>＋ 新增</button>
+          </div>
+          <button id="wl-picker-done" type="button" class="btn-primary" style="margin-top:2px">完成</button>
+        </div>
+      `);
+
+      $("#modal-body").querySelectorAll("[data-pick-wl-idx]").forEach((btn) => {
+        btn.onclick = () => {
+          const idx = Number(btn.dataset.pickWlIdx);
+          const grp = state.groups[idx];
+          if (!grp) return;
+          if (grp.stockIds.includes(sid)) {
+            grp.stockIds = grp.stockIds.filter((id) => id !== sid);
+            showToast(`已自「${grp.name}」移出：${name || sid}`);
+          } else {
+            grp.stockIds.push(sid);
+            state.selectedGroupIdx = idx;
+            showToast(`✅ 已存入「${grp.name}」：${name || sid}`);
+          }
+          syncWatchlistToCloud();
+          if (typeof onChange === "function") onChange(isWatched(sid));
+          drawPicker();
+        };
+      });
+
+      const createBtn = $("#wl-picker-create");
+      if (createBtn) {
+        createBtn.onclick = () => {
+          const newName = ($("#wl-picker-new-name")?.value || "").trim();
+          if (!newName) { showToast("請先輸入新分類名稱"); return; }
+          const maxFree = Number(auth.permissions.free_watchlist_max_groups || 2);
+          if (!state.isVIP && !auth.user?.is_super_admin && state.groups.length >= maxFree) {
+            showToast(`免費版最多可建 ${maxFree} 組自選分類`);
+            return;
+          }
+          state.groups.push({ id: `g${Date.now()}`, name: newName, category: "自訂", stockIds: [sid] });
+          state.selectedGroupIdx = state.groups.length - 1;
+          syncWatchlistToCloud();
+          showToast(`✅ 已建立「${newName}」並存入 ${name || sid}`);
+          if (typeof onChange === "function") onChange(isWatched(sid));
+          drawPicker();
+        };
+      }
+
+      const doneBtn = $("#wl-picker-done");
+      if (doneBtn) doneBtn.onclick = closeModal;
+    };
+    drawPicker();
   }
 
   function openStock(sid, section = "kline", listContext = null) {
@@ -1750,7 +1810,14 @@
       $("#btn-toggle-vol").onclick = () => { r.excludeLowVolume = !r.excludeLowVolume; renderRanking(mySeq); };
       $("#btn-toggle-sort").onclick = () => { r.sortOrder = r.sortOrder === "desc" ? "asc" : "desc"; renderRanking(mySeq); };
       main.querySelectorAll("[data-quick-star]").forEach((btn) => {
-        btn.onclick = (e) => { e.stopPropagation(); toggleWatch(btn.dataset.quickStar, btn.dataset.stockName); renderRanking(mySeq); };
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          const sid = btn.dataset.quickStar;
+          openWatchlistPickerModal(sid, btn.dataset.stockName, (nowWatched) => {
+            btn.textContent = nowWatched ? "★" : "☆";
+            btn.style.color = nowWatched ? "var(--gold)" : "var(--text-sub)";
+          });
+        };
       });
       main.querySelectorAll("[data-open-stock]").forEach((row) => {
         row.onclick = () => openStock(row.dataset.openStock, row.dataset.targetTab === "technical" ? "kline" : "major", stockOrder);
@@ -1839,11 +1906,15 @@
       const lq = liveQuotes[it.stock_id];
       const dispP = lq ? lq.price : it.price;
       const dispPct = lq ? lq.change_pct : it.change_pct;
+      const watched = isWatched(it.stock_id);
       return `
       <div class="card" style="margin-bottom:10px;cursor:pointer" data-open-stock="${it.stock_id}">
-        <div style="display:flex;justify-content:space-between">
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px">
           <div><div style="display:flex;align-items:center;gap:6px"><strong>${esc(it.name)}</strong><span class="sub mono" style="font-size:12px">${it.stock_id}</span>${marketBadge(it.market)}</div><div class="sub" style="font-size:11px;margin-top:2px">${esc(it.industry)}・董監 ${it.insider_holding_pct.toFixed(1)}%</div></div>
-          <div style="text-align:right"><div style="font-weight:700" data-live-price="${it.stock_id}">${fmtPriceBox(dispP, dispPct)}</div><div class="mono ${colorCls(dispPct)}" style="font-size:11px;margin-top:2px" data-live-chg="${it.stock_id}" data-live-fmt="pct">${fmtSigned(dispPct, 2, "%")}</div></div>
+          <div style="display:flex;align-items:center;gap:8px">
+            <div style="text-align:right"><div style="font-weight:700" data-live-price="${it.stock_id}">${fmtPriceBox(dispP, dispPct)}</div><div class="mono ${colorCls(dispPct)}" style="font-size:11px;margin-top:2px" data-live-chg="${it.stock_id}" data-live-fmt="pct">${fmtSigned(dispPct, 2, "%")}</div></div>
+            <button type="button" class="icon-btn" style="width:28px;height:28px;font-size:14px;flex-shrink:0;color:${watched ? "var(--gold)" : "var(--text-sub)"}" data-strategy-star="${it.stock_id}" data-stock-name="${esc(it.name)}">${watched ? "★" : "☆"}</button>
+          </div>
         </div>
         <div style="display:flex;gap:12px;font-size:12px;margin:8px 0" class="mono">
           <span class="${colorCls(it.major_ratio_wow)}">大戶 ${it.major_ratio_pct.toFixed(1)}% (${fmtSigned(it.major_ratio_wow, 2, "%")})</span>
@@ -1885,6 +1956,15 @@
       st.custom.min_foreign_trust_buy_days = Number($("#st-ftdays").value || 0);
       renderStrategy(mySeq);
     };
+    main.querySelectorAll("[data-strategy-star]").forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        openWatchlistPickerModal(btn.dataset.strategyStar, btn.dataset.stockName, (nowWatched) => {
+          btn.textContent = nowWatched ? "★" : "☆";
+          btn.style.color = nowWatched ? "var(--gold)" : "var(--text-sub)";
+        });
+      };
+    });
     main.querySelectorAll("[data-open-stock]").forEach((c) => { c.onclick = () => openStock(c.dataset.openStock, "kline", matchedIds); });
     pollLiveQuotes();
   }
@@ -1951,8 +2031,13 @@
       </div>
     `;
 
-    // 綁定頂部互動
-    $("#btn-det-star").onclick = () => { toggleWatch(s.stock_id, s.name); renderDetail(); };
+    // 綁定頂部互動（按星星彈出自選分類選單，不直接寫入單一預設群組）
+    $("#btn-det-star").onclick = () => {
+      openWatchlistPickerModal(s.stock_id, s.name, (nowWatched) => {
+        const starBtn = $("#btn-det-star");
+        if (starBtn) starBtn.textContent = nowWatched ? "★" : "☆";
+      });
+    };
     if (canNav) {
       $("#btn-prev-stock").onclick = () => {
         const nextIdx = (listIdx <= 0 ? state.navStockList.length - 1 : listIdx - 1);
@@ -2832,6 +2917,8 @@
 
     const { alerts, brokers, health } = state.settings;
     const isStandalone = window.matchMedia("(display-mode: standalone)").matches || window.navigator.standalone;
+    // 即時手機推播通道（Telegram/LINE/Web Push）：預設鎖定，僅系統總管可見；須總管於後台手動開啟後一般與 VIP 會員方可見
+    const canSeePushChannels = Boolean(auth.user?.is_super_admin || auth.permissions?.enable_push_channels === true);
 
     main.innerHTML = `
       <div class="section-pad" style="display:grid;gap:12px">
@@ -2894,8 +2981,12 @@
           `).join("") || '<div class="sub" style="font-size:12px">尚無通知規則（亦可在「自選股」左滑卡片快速新增）</div>'}
         </div>
 
+        ${canSeePushChannels ? `
         <div class="card">
-          <div style="font-weight:700;margin-bottom:6px">📲 即時手機推播通道（Telegram / LINE / Web Push）</div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px">
+            <strong>📲 即時手機推播通道（Telegram / LINE / Web Push）</strong>
+            ${auth.user?.is_super_admin ? `<span class="badge ${auth.permissions?.enable_push_channels ? "badge-twse" : "badge-warn"}">${auth.permissions?.enable_push_channels ? "已開放會員" : "🛡️ 僅總管可見"}</span>` : ""}
+          </div>
           <div class="sub" style="font-size:11px;line-height:1.45;margin-bottom:10px">免等 App Store 上架即可接收即時手機通知！（註：LINE Notify 官方已停服，建議使用免費最穩定的 Telegram Bot 或 LINE Messaging API）</div>
           <div style="display:grid;gap:8px;font-size:12px">
             <label style="display:flex;justify-content:space-between;align-items:center;padding-bottom:6px;border-bottom:1px solid var(--border)">
@@ -2912,7 +3003,7 @@
               <button id="btn-test-push" class="btn-ghost" style="font-weight:700">📨 發送測試推播</button>
             </div>
           </div>
-        </div>
+        </div>` : ""}
 
         <div class="card">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
@@ -2967,11 +3058,11 @@
 
     const collectPushInputs = () => ({
       ...pushConfig,
-      telegram_bot_token: ($("#push-tg-token")?.value || "").trim(),
-      telegram_chat_id: ($("#push-tg-chat")?.value || "").trim(),
-      line_channel_access_token: ($("#push-line-token")?.value || "").trim(),
-      line_user_id: ($("#push-line-uid")?.value || "").trim(),
-      webhook_url: ($("#push-webhook")?.value || "").trim()
+      telegram_bot_token: $("#push-tg-token") ? ($("#push-tg-token").value || "").trim() : pushConfig.telegram_bot_token,
+      telegram_chat_id: $("#push-tg-chat") ? ($("#push-tg-chat").value || "").trim() : pushConfig.telegram_chat_id,
+      line_channel_access_token: $("#push-line-token") ? ($("#push-line-token").value || "").trim() : pushConfig.line_channel_access_token,
+      line_user_id: $("#push-line-uid") ? ($("#push-line-uid").value || "").trim() : pushConfig.line_user_id,
+      webhook_url: $("#push-webhook") ? ($("#push-webhook").value || "").trim() : pushConfig.webhook_url
     });
     const btnWebPush = $("#btn-web-push");
     if (btnWebPush) {

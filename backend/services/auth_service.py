@@ -341,6 +341,7 @@ DEFAULT_FREE_PERMISSIONS: dict[str, Any] = {
     "free_vip_strategies": False,      # 進階 VIP 策略（預設限 VIP，總管可隨時開放）
     "free_show_banner": True,          # 免費版底部方案橫幅
     "free_watchlist_max_groups": 2,    # 免費會員自選群組數量上限
+    "enable_push_channels": False,     # 即時手機推播通道（Telegram/LINE/Web Push）：預設鎖定僅超級總管可見，須由總管手動開放
 }
 
 

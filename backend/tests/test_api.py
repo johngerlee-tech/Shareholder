@@ -1336,13 +1336,19 @@ def test_board_insider_dedup_and_dividend_yield_eps_accuracy(client: TestClient)
     finally:
         db.close()
 
-    # 3. 驗證前端 PWA 版本一致性（index.html / sw.js / app.js 絕不同步漏改）與 Google 登入免責解鎖元件
+    # 3. 驗證前端 PWA 版本一致性（index.html / sw.js / app.js 絕不同步漏改）、Google 登入、星星分類彈窗與推播通道總管鎖定
     import re
     app_js = client.get("/app/app.js").text
     sw_js = client.get("/app/sw.js").text
     idx_html = client.get("/app").text
+    admin_html = client.get("/admin").text
     assert "每股盈餘" in app_js and "除息前一日收盤價" in app_js and "sl.change_text" in app_js
     assert "google-consent-gate" in app_js and "gsiInitialized" in app_js and "mountGoogleButton" in app_js
+    assert "openWatchlistPickerModal" in app_js and "data-strategy-star" in app_js
+    assert "canSeePushChannels" in app_js and "enable_push_channels" in app_js
+    assert "p-push-channels" in admin_html and "enable_push_channels" in admin_html
+    cfg = client.get("/api/v1/auth/config").json()
+    assert cfg["free_permissions"]["enable_push_channels"] is False
     m_app = re.search(r'PWA_VERSION\s*=\s*"(v\d+)"', app_js)
     m_sw = re.search(r'chip-chaser-pwa-(v\d+)', sw_js)
     m_idx = re.search(r'/app/app\.js\?v=(\d+)', idx_html)
