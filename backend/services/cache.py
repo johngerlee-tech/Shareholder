@@ -51,6 +51,14 @@ class CacheService:
                 pass
         self._memory[key] = (time.time() + ttl, payload)
 
+    def delete(self, key: str) -> None:
+        self._memory.pop(key, None)
+        if self._redis is not None:
+            try:
+                self._redis.delete(key)
+            except Exception:
+                pass
+
     def clear(self) -> None:
         self._memory.clear()
 

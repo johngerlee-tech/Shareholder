@@ -319,3 +319,19 @@ class DailyGovBank(Base):
     trade_date: Mapped[date] = mapped_column(Date, nullable=False)
     net_amount_10k: Mapped[float] = mapped_column(Float, default=0.0)  # 八大行庫合計買賣超金額（萬元）
     net_lots: Mapped[int] = mapped_column(Integer, default=0)  # 依當日收盤價換算之買賣超張數
+
+
+class StockFundamentalHistory(Base):
+    """個股真實基本面歷史落地表（月營收／季獲利／歷年股利，供跨重啟保存與外部 403 備援）"""
+
+    __tablename__ = "stock_fundamental_history"
+    __table_args__ = (
+        UniqueConstraint("stock_id", "kind", name="uq_fund_hist_stock_kind"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    stock_id: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    kind: Mapped[str] = mapped_column(String(24), nullable=False)  # revenue / earnings / dividends
+    source: Mapped[str] = mapped_column(String(32), default="finmind")
+    payload_json: Mapped[str] = mapped_column(Text, default="[]")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)

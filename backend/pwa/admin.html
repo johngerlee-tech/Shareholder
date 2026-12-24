@@ -114,6 +114,7 @@
       <div class="filter-bar" style="margin-bottom:14px">
         <button class="chip active" data-adm-tab="members">👥 註冊會員審批與 VIP 升級</button>
         <button class="chip" data-adm-tab="perms">⚙️ 免費會員開放權限設定</button>
+        <button class="chip" data-adm-tab="diag">🩺 資料源診斷 (FinMind)</button>
       </div>
 
       <div id="tab-members">
@@ -186,6 +187,19 @@
             </div>
             <button id="btn-save-perms" class="btn btn-gold" style="padding:11px;font-size:14px;margin-top:4px">💾 儲存全站開放權限設定</button>
           </div>
+        </div>
+      </div>
+
+      <div id="tab-diag" class="hidden">
+        <div class="card" style="max-width:720px">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px">
+            <div>
+              <h3 style="margin:0;font-size:16px">🩺 FinMind 與免 Token 備援即時診斷</h3>
+              <div class="sub" style="font-size:11px;margin-top:3px">僅限超級總管檢視（Token 採遮罩保密）；可一眼區分「Token 被拒」或「Render 機房 IP 403 封鎖」</div>
+            </div>
+            <button id="btn-run-diag" class="btn btn-gold">🔄 立即檢測</button>
+          </div>
+          <div id="diag-result" class="sub" style="font-size:13px;line-height:1.6">點擊「立即檢測」開始實測 FinMind、富邦 DJ、Yahoo 股市與資料庫落地狀態...</div>
         </div>
       </div>
     </section>
@@ -333,15 +347,68 @@
         $("#p-max-groups").value = Number(p.free_watchlist_max_groups || 2);
       }
 
+      async function runFinmindDiag() {
+        const box = $("#diag-result");
+        if (!box) return;
+        box.innerHTML = "⏳ 正在同時實測 FinMind（帶 Token／匿名）、富邦 DJ、Yahoo 股市與資料庫落地筆數...";
+        try {
+          const d = await api("/admin/diagnostics/finmind?stock_id=2330");
+          const fmtProbe = (p) => {
+            if (!p) return '<span class="sub">未設定</span>';
+            const badge = p.ok ? '<span class="badge b-ok">正常</span>' : `<span class="badge b-rej">HTTP ${p.http_status}</span>`;
+            return `${badge} 筆數：${p.rows} ・ 耗時：${p.elapsed_ms}ms ${p.msg ? `（${esc(p.msg)}）` : ""}`;
+          };
+          const dj = d.backup_sources?.fubon_dj || {};
+          const yh = d.backup_sources?.yahoo_tw_dividends || {};
+          box.innerHTML = `
+            <div style="padding:10px 12px;border-radius:10px;background:var(--elev);border:1px solid var(--border);margin-bottom:12px;font-weight:700;color:var(--text)">
+              ${esc(d.verdict)}
+            </div>
+            <div style="display:grid;gap:8px;font-size:12px">
+              <div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border)">
+                <span class="sub">CHIP_FINMIND_TOKEN 狀態</span>
+                <strong>${d.token_configured ? `已設定（長度 ${d.token_length}，尾碼 ${esc(d.token_tail)}）` : "未設定"}</strong>
+              </div>
+              <div style="display:flex;justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px solid var(--border)">
+                <span class="sub">FinMind 帶 Token 實測</span>
+                <span style="text-align:right">${fmtProbe(d.finmind_with_token)}</span>
+              </div>
+              <div style="display:flex;justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px solid var(--border)">
+                <span class="sub">FinMind 匿名實測</span>
+                <span style="text-align:right">${fmtProbe(d.finmind_anonymous)}</span>
+              </div>
+              <div style="display:flex;justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px solid var(--border)">
+                <span class="sub">備援：富邦 DJ（月營收／季獲利）</span>
+                <span><span class="badge ${dj.ok ? "b-ok" : "b-rej"}">${dj.ok ? "暢通" : "異常"}</span> 月營收 ${dj.revenue_months || 0} 月 / 季報 ${dj.earnings_quarters || 0} 季（${dj.elapsed_ms || 0}ms）</span>
+              </div>
+              <div style="display:flex;justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px solid var(--border)">
+                <span class="sub">備援：Yahoo 股市（歷年股利）</span>
+                <span><span class="badge ${yh.ok ? "b-ok" : "b-rej"}">${yh.ok ? "暢通" : "異常"}</span> 股利 ${yh.dividend_rows || 0} 筆（${yh.elapsed_ms || 0}ms）</span>
+              </div>
+              <div style="display:flex;justify-content:space-between;gap:8px;padding:6px 0">
+                <span class="sub">PostgreSQL 已落地基本面歷史檔數</span>
+                <strong class="gold">${d.persisted_history_rows || 0} 筆</strong>
+              </div>
+              <div class="sub" style="font-size:11px;text-align:right">檢測時間：${esc(d.checked_at)}</div>
+            </div>
+          `;
+        } catch (err) {
+          box.innerHTML = `<span style="color:var(--up)">診斷失敗：${esc(err.message)}</span>`;
+        }
+      }
+
       document.querySelectorAll("[data-adm-tab]").forEach((btn) => {
         btn.onclick = () => {
           const tab = btn.dataset.admTab;
           document.querySelectorAll("[data-adm-tab]").forEach((x) => x.classList.toggle("active", x === btn));
           $("#tab-members").classList.toggle("hidden", tab !== "members");
           $("#tab-perms").classList.toggle("hidden", tab !== "perms");
+          $("#tab-diag").classList.toggle("hidden", tab !== "diag");
           if (tab === "perms") loadPermissions().catch((e) => showToast(e.message));
+          if (tab === "diag") runFinmindDiag();
         };
       });
+      $("#btn-run-diag").onclick = runFinmindDiag;
 
       $("#btn-save-perms").onclick = async () => {
         try {

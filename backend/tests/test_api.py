@@ -1532,6 +1532,130 @@ def test_pre_launch_qa_zero_fake_data_isolation_tpex_and_dj_brokers(client: Test
     assert _clean_finmind_token('  "Bearer abc123"  ') == "abc123"
 
 
+def test_fundamentals_backup_persistence_and_admin_finmind_diagnostics(client: TestClient, monkeypatch):
+    """
+    驗證：
+    1. 當 FinMind 遇 403 封鎖回傳空值時，自動無縫切換至富邦 DJ（月營收／季獲利）與 Yahoo 股市（歷年股利）免 Token 真實備援
+    2. 取得之真實歷史自動落地保存於 StockFundamentalHistory；即使後續外部全斷仍可由資料庫提供真實歷史（且零假數據）
+    3. 超級總管專屬 /api/v1/admin/diagnostics/finmind 僅允許 johngerlee@gmail.com 存取（一般會員 403）
+    """
+    from database import SessionLocal
+    from models.entities import StockFundamentalHistory
+    from services.cache import cache_service
+    from services.fundamentals_service import (
+        fetch_dividend_series,
+        fetch_earnings_series,
+        fetch_revenue_series,
+        parse_dj_monthly_revenue_html,
+        parse_dj_quarterly_earnings_html,
+        parse_yahoo_tw_dividends_payload,
+    )
+
+    # 1. 解析器單元驗證（富邦 DJ zch / zce + Yahoo TW dividends）
+    rev_html = """
+    <table>
+      <tr><td>年/月</td><td>營收</td><td>月增率</td></tr>
+      <tr><td>115/11</td><td>502,213</td><td>-11.45%</td></tr>
+      <tr><td>115/10</td><td>567,160</td><td>-19.79%</td></tr>
+    </table>
+    """
+    parsed_rev = parse_dj_monthly_revenue_html(rev_html)
+    assert len(parsed_rev) == 2
+    assert parsed_rev[0] == {"revenue_year": 2026, "revenue_month": 11, "revenue": 502213000.0}
+
+    earn_html = """
+    <table>
+      <tr><td>114.4Q</td><td>1,173</td><td>912</td><td>260</td><td>22.20%</td><td>96</td><td>8.23%</td><td>29</td><td>125</td><td>95</td><td>1.30</td></tr>
+      <tr><td>114.3Q</td><td>966</td><td>747</td><td>220</td><td>22.72%</td><td>70</td><td>7.26%</td><td>29</td><td>99</td><td>73</td><td>1.00</td></tr>
+      <tr><td>114.2Q</td><td>950</td><td>730</td><td>220</td><td>23.16%</td><td>80</td><td>8.42%</td><td>10</td><td>90</td><td>73</td><td>1.00</td></tr>
+      <tr><td>114.1Q</td><td>920</td><td>710</td><td>210</td><td>22.83%</td><td>75</td><td>8.15%</td><td>12</td><td>87</td><td>73</td><td>1.00</td></tr>
+    </table>
+    """
+    parsed_earn = parse_dj_quarterly_earnings_html(earn_html)
+    assert len(parsed_earn) == 4
+    assert sum(x["eps"] for x in parsed_earn) == 4.30
+    assert parsed_earn[0]["gross_margin_pct"] == 22.2 and parsed_earn[0]["operating_margin_pct"] == 8.2
+
+    yh_payload = {
+        "dividends": [
+            {"year": "2024", "period": "FY", "exDate": "2025-07-30T00:00:00+08:00", "ytmCashByExDate": "3.32", "exDividend": {"cash": "2.90", "cashPayDate": "2025-08-28T00:00:00+08:00", "date": "2025-07-30T00:00:00+08:00"}},
+            {"year": "2025", "period": "FY", "exDate": "2026-07-28T00:00:00+08:00", "ytmCashByExDate": "2.75", "exDividend": {"cash": "2.80", "cashPayDate": "2026-08-28T00:00:00+08:00", "date": "2026-07-28T00:00:00+08:00"}},
+        ]
+    }
+    parsed_div = parse_yahoo_tw_dividends_payload(yh_payload)
+    assert len(parsed_div) == 2 and parsed_div[1]["_yahoo_ytm_pct"] == 2.75
+
+    # 2. 模擬 FinMind 完全 403（回傳 []）-> 應自動走備援並落地寫入 StockFundamentalHistory
+    cache_service.clear()
+    monkeypatch.setattr("services.fundamentals_service._finmind_get", lambda *a, **kw: [])
+    monkeypatch.setattr("services.fundamentals_service._fetch_dj_monthly_revenue", lambda sid: parsed_rev if sid == "6416" else [])
+    monkeypatch.setattr("services.fundamentals_service._fetch_dj_quarterly_earnings", lambda sid: parsed_earn if sid == "6416" else [])
+    monkeypatch.setattr("services.fundamentals_service._monthly_close_map", lambda db, sid: {"2026-11": 177.0, "2025-12": 91.2})
+
+    db = SessionLocal()
+    try:
+        db.query(StockFundamentalHistory).filter_by(stock_id="6416").delete()
+        db.commit()
+
+        r1 = fetch_revenue_series(db, "6416", mode="month")
+        assert r1["source"] == "fubon_dj" and len(r1["points"]) == 2
+        assert r1["points"][-1]["revenue_billion"] == 5.02
+
+        e1 = fetch_earnings_series(db, "6416", mode="quarter")
+        assert e1["source"] == "fubon_dj" and len(e1["points"]) == 4
+
+        d1 = fetch_dividend_series(
+            db,
+            "6416",
+            dividend_rows_override=parsed_div,
+            daily_closes_override={"2025-07-29": 87.3, "2026-07-27": 102.0},
+            annual_eps_override=None,
+        )
+        by_y = {x["year"]: x for x in d1["table"]}
+        assert by_y[2025]["cash_yield_pct"] == 2.75 and by_y[2025]["eps"] == 4.3
+        assert by_y[2024]["cash_yield_pct"] == 3.32
+
+        # 確認已落地寫入資料庫，接著模擬「連備援也全部斷線」，仍可由資料庫歷史正常回傳
+        assert db.query(StockFundamentalHistory).filter_by(stock_id="6416", kind="revenue").first() is not None
+        assert db.query(StockFundamentalHistory).filter_by(stock_id="6416", kind="earnings").first() is not None
+        cache_service.clear()
+        monkeypatch.setattr("services.fundamentals_service._fetch_dj_monthly_revenue", lambda sid: [])
+        monkeypatch.setattr("services.fundamentals_service._fetch_dj_quarterly_earnings", lambda sid: [])
+        r2 = fetch_revenue_series(db, "6416", mode="month")
+        assert len(r2["points"]) == 2 and r2["points"][-1]["revenue_billion"] == 5.02
+    finally:
+        db.close()
+
+    # 3. 超級總管診斷 API 權限隔離驗證（一般會員 403；超級總管 200 且不洩漏明文 Token）
+    normal = client.post("/api/v1/auth/login", json={"email": "investor@example.com", "password": "secret123"}).json()
+    assert client.get("/api/v1/admin/diagnostics/finmind", headers={"Authorization": f"Bearer {normal['access_token']}"}).status_code == 403
+
+    monkeypatch.setattr(
+        "api.routes.diagnose_finmind_and_backups",
+        lambda db, stock_id="2330": {
+            "checked_at": "2026-12-24T23:20:00+08:00",
+            "sample_stock_id": stock_id,
+            "token_configured": True,
+            "token_length": 40,
+            "token_tail": "...abcd",
+            "verdict": "🚫 伺服器出口 IP 遭 FinMind 回傳 HTTP 403 封鎖",
+            "finmind_with_token": {"ok": False, "http_status": 403, "rows": 0, "elapsed_ms": 210},
+            "finmind_anonymous": {"ok": False, "http_status": 403, "rows": 0, "elapsed_ms": 195},
+            "backup_sources": {"fubon_dj": {"ok": True, "revenue_months": 48, "earnings_quarters": 50}, "yahoo_tw_dividends": {"ok": True, "dividend_rows": 60}},
+            "persisted_history_rows": 2,
+        },
+    )
+    admin_login = client.post("/api/v1/auth/login", json={"email": "johngerlee@gmail.com", "password": "admin-password-123"}).json()
+    diag = client.get("/api/v1/admin/diagnostics/finmind?stock_id=2330", headers={"Authorization": f"Bearer {admin_login['access_token']}"})
+    assert diag.status_code == 200
+    d_body = diag.json()
+    assert d_body["token_configured"] is True and d_body["token_tail"] == "...abcd"
+    assert d_body["backup_sources"]["fubon_dj"]["ok"] is True
+    assert d_body["persisted_history_rows"] == 2
+    assert "tab-diag" in client.get("/admin").text and "btn-run-diag" in client.get("/admin").text
+
+
+
 
 
 

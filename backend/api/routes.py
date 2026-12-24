@@ -91,6 +91,7 @@ from services.chip_engine import (
     run_strategy_screen,
 )
 from services.fundamentals_service import (
+    diagnose_finmind_and_backups,
     fetch_dividend_series,
     fetch_earnings_series,
     fetch_revenue_series,
@@ -331,6 +332,18 @@ def admin_put_permissions(
     admin_user = require_super_admin(db, authorization)
     updated = update_free_permissions(db, admin_user, payload or {})
     return {"status": "saved", "admin": admin_user.email, "free_permissions": updated}
+
+
+@router.get("/admin/diagnostics/finmind", tags=["Admin"])
+def admin_diagnose_finmind(
+    stock_id: str = Query("2330", description="抽測股票代號"),
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    db: Session = Depends(get_db),
+):
+    """超級總管專屬：即時診斷 FinMind Token / 機房 IP 狀態、免 Token 備援來源與資料庫落地筆數"""
+    admin_user = require_super_admin(db, authorization)
+    report = diagnose_finmind_and_backups(db, stock_id=stock_id.strip() or "2330")
+    return {"admin": admin_user.email, **report}
 
 
 @router.get("/quotes/batch", tags=["Realtime"])
