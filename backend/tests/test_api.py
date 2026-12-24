@@ -1170,6 +1170,25 @@ def test_norway_tdcc_1000_cnyes_realtime_market_intraday_and_watchlist_v16(clien
         assert sync_tdcc_major_history_from_bundle(db, weeks=6) >= 1
         b_row = db.query(WeeklyTDCCChip).filter_by(stock_id="2330", data_date=date(2026, 12, 11), level=15).first()
         assert b_row is not None and abs(b_row.ratio_pct - 84.15) < 0.05
+
+        # 驗證集保官方 qryStock HTML 解析與 1~15 級距覆寫補全（大戶＋散戶皆有真實值）
+        from scrapers.tdcc_scraper import parse_tdcc_qrystock_html, sync_tdcc_stock_history_official
+        sample_qrystock = """
+        <table>
+          <tr><td>1</td><td>1-999</td><td>17,190</td><td>304,572</td><td>0.41</td></tr>
+          <tr><td>2</td><td>1,000-5,000</td><td>4,339</td><td>8,082,894</td><td>11.01</td></tr>
+          <tr><td>3</td><td>5,001-10,000</td><td>600</td><td>3,900,000</td><td>5.36</td></tr>
+          <tr><td>15</td><td>1,000,001以上</td><td>4</td><td>26,624,000</td><td>36.29</td></tr>
+          <tr><td>16</td><td>合 計</td><td>22,566</td><td>73,348,460</td><td>100.00</td></tr>
+        </table>
+        """
+        q_levels = parse_tdcc_qrystock_html(sample_qrystock)
+        assert len(q_levels) == 4 and q_levels[-1]["level"] == 15 and q_levels[-1]["ratio_pct"] == 36.29
+        override_rows = [{"stock_id": "2330", "data_date": date(2026, 12, 11), **item} for item in q_levels]
+        assert sync_tdcc_stock_history_official(db, "2330", rows_override=override_rows) >= 3
+        lvl1 = db.query(WeeklyTDCCChip).filter_by(stock_id="2330", data_date=date(2026, 12, 11), level=1).first()
+        lvl15 = db.query(WeeklyTDCCChip).filter_by(stock_id="2330", data_date=date(2026, 12, 11), level=15).first()
+        assert lvl1 is not None and lvl1.ratio_pct == 0.41 and lvl15.holders == 4
     finally:
         db.close()
 
@@ -1207,6 +1226,16 @@ def test_norway_tdcc_1000_cnyes_realtime_market_intraday_and_watchlist_v16(clien
     assert "大戶(&gt;" not in app_js
     assert "/market/intraday?index=" in app_js and "mkt-bi-pos" in app_js
     assert 'cache: "no-store"' in app_js and "pageshow" in app_js
+
+    # 5. 確認註冊／Google 登入之投資風險免責同意書（前端強制勾選＋後端拒絕 accepted_disclaimer=False）
+    assert "投資風險免責同意書" in app_js and "auth-agree-disclaimer" in app_js and "自負投資盈虧責任" in app_js
+    rej_reg = client.post(
+        "/api/v1/auth/register",
+        json={"email": "noagree@example.com", "password": "password123", "accepted_disclaimer": False},
+    )
+    assert rej_reg.status_code == 400 and "免責同意書" in rej_reg.json()["detail"]
+    rej_g = client.post("/api/v1/auth/google", json={"id_token": "dummy", "accepted_disclaimer": False})
+    assert rej_g.status_code == 400 and "免責同意書" in rej_g.json()["detail"]
 
 
 

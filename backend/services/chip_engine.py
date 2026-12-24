@@ -84,7 +84,13 @@ def compute_chip_detail(
     for r in rows:
         by_date[r.data_date].append(r)
 
-    sorted_dates = sorted(by_date.keys())
+    # 若該股已具備完整 1~15 級距週報（單週 >= 10 級距），排除僅有單一 level=15 基準佔位的舊日期，
+    # 徹底杜絕個股詳情頁出現小股東 0.0%、人數暴衝或 >400 張門檻缺級距之失真數據！
+    complete_dates = [d for d, drows in by_date.items() if len(drows) >= 10]
+    if complete_dates:
+        sorted_dates = sorted(complete_dates)
+    else:
+        sorted_dates = sorted(by_date.keys())
     history: list[WeeklyChipHistoryPointDTO] = []
 
     for d in sorted_dates:

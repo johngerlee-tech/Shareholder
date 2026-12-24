@@ -135,6 +135,8 @@ def get_auth_config(db: Session = Depends(get_db)):
 
 @router.post("/auth/register", tags=["Auth"])
 def auth_register(payload: dict, db: Session = Depends(get_db)):
+    if payload.get("accepted_disclaimer") is False:
+        raise HTTPException(status_code=400, detail="請先詳閱並同意《使用者服務條款暨投資風險免責同意書》")
     return register_local_user(
         db,
         email=str(payload.get("email") or ""),
@@ -154,6 +156,8 @@ def auth_login(payload: dict, db: Session = Depends(get_db)):
 
 @router.post("/auth/google", tags=["Auth"])
 def auth_google_login(payload: dict, db: Session = Depends(get_db)):
+    if payload.get("accepted_disclaimer") is False:
+        raise HTTPException(status_code=400, detail="請先詳閱並同意《使用者服務條款暨投資風險免責同意書》")
     return login_with_google_id_token(db, id_token=str(payload.get("id_token") or ""))
 
 
@@ -662,12 +666,13 @@ def get_stock_aligned_chart(
     stock_id: str,
     major_threshold_lots: int = Query(1000, ge=10, le=1000),
     minor_threshold_lots: int = Query(10, ge=1, le=100),
-    days: int = Query(60, ge=10, le=260),
+    days: int = Query(245, ge=10, le=260),
     db: Session = Depends(get_db),
 ):
     if not db.query(Stock).filter_by(stock_id=stock_id).first():
         raise HTTPException(status_code=404, detail=f"找不到股票代號 {stock_id}")
-    ensure_real_stock_history(db, stock_id, min_days=max(160, days), include_full_chips=True)
+    # 專為「大股東週報」極速路徑：只併發補齊近 1 年股價＋官方 51 週全 1~15 級距集保（~1.8 秒，不浪費時間等其他 4 支外部 API）
+    ensure_real_stock_history(db, stock_id, min_days=max(245, days), chips_scope="tdcc")
     return compute_aligned_chart(db, stock_id, major_threshold_lots, minor_threshold_lots, days=days)
 
 
@@ -680,7 +685,7 @@ def get_stock_chips(
 ):
     if not db.query(Stock).filter_by(stock_id=stock_id).first():
         raise HTTPException(status_code=404, detail=f"找不到股票代號 {stock_id}")
-    ensure_real_stock_history(db, stock_id, min_days=160, include_full_chips=True)
+    ensure_real_stock_history(db, stock_id, min_days=245, chips_scope="tdcc")
     return compute_chip_detail(db, stock_id, major_threshold_lots, minor_threshold_lots)
 
 

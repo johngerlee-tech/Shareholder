@@ -63,8 +63,8 @@
     try { localStorage.setItem(k, JSON.stringify(v)); } catch { }
   };
 
-  // SWR 秒開本地快取引擎（升版 v4 清除舊版快取，切分頁 0.05 秒秒顯上次數據）
-  const SWR_KEY = "chip_swr_cache_v4";
+  // SWR 秒開本地快取引擎（升版 v5 清除舊版 6 週集保快取，切分頁 0.05 秒秒顯上次數據）
+  const SWR_KEY = "chip_swr_cache_v5";
   const swrMem = loadJSON(SWR_KEY, {});
   function swrRead(path) {
     const entry = swrMem[path];
@@ -89,7 +89,7 @@
   let lastMarketOpen = false;
   let tabRenderSeq = 0; // 全域分頁切換序號，徹底杜絕慢回應覆蓋新分頁
 
-  const PWA_VERSION = "v16";
+  const PWA_VERSION = "v17";
   const AUTH_TOKEN_KEY = "chip_auth_token_v1";
   const AUTH_USER_KEY = "chip_auth_user_v1";
   const DEFAULT_PERMS = {
@@ -146,7 +146,7 @@
     watchlistSort: { key: null, dir: "desc" },
     thresholds: loadJSON("chip_thresholds_v2", { "2330": { major: 1000, minor: 10 } }),
     kline: { interval: "1d", minutePick: "60m", adjusted: false },
-    majorChart: { fixedScale: false },
+    majorChart: { fixedScale: false, days: 240 },
     brokerDaily: { days: 1 },
     brokerMF: { topN: 3 },
     fundUI: { revMode: "month", revYear: null, earnMode: "quarter", earnMetric: "eps", divTab: "yield" },
@@ -277,9 +277,24 @@
     switchTab(state.tab);
   }
 
+  const DISCLAIMER_VERSION = "2026-12-v1";
+  const DISCLAIMER_KEY = "chip_disclaimer_accepted_v1";
+  const DISCLAIMER_HTML = `
+    <div style="font-size:12px;line-height:1.65;color:var(--text-sub);display:grid;gap:8px">
+      <div style="font-weight:700;color:var(--text);font-size:13px">《籌碼追追追》使用者服務條款暨投資風險免責同意書</div>
+      <p style="margin:0"><strong style="color:var(--text)">一、資料性質與來源說明：</strong>本系統（以下簡稱「本服務」）所呈現之台股即時／盤後股價、走勢圖、K 線、集保戶股權分散表、三大法人、官股與分點主力、資券當沖、基本面及財經新聞等資訊，係彙整自公開資訊平台（包括但不限於臺灣證券交易所 TWSE、證券櫃檯買賣中心 TPEx、臺灣集中保管結算所 TDCC、期交所 TAIFEX、公開資訊觀測站 MOPS 及各大財經資訊來源），僅供使用者作為數據查詢、學術研究與投資輔助參考之用。</p>
+      <p style="margin:0"><strong style="color:var(--text)">二、資訊正確性與延遲免責：</strong>受限於網路傳輸、交易所或第三方資料源異動、系統維護與揭露時間差等因素，本服務所提供之各項數據與圖表<strong>容或有遺漏、延遲、中斷或錯誤之情形</strong>。本服務不對任何資訊之即時性、正確性、完整性或適用性作任何明示或默示之保證；所有正式公告與交易資訊，請務必以各官方公開網站（TWSE、TPEx、TDCC、MOPS 等）發布之原始資料為準。</p>
+      <p style="margin:0"><strong style="color:var(--text)">三、非投資建議與盈虧自負：</strong>本服務所列之任何排行、指標、圖表與策略篩選結果，均<strong>不構成任何有價證券之買賣要約、招攬、推薦或投資建議</strong>，亦<strong>不保證、不擔保使用者之任何投資獲利或盈虧</strong>。金融市場投資具有高度風險，使用者應本於獨立判斷並審慎評估自身風險承受能力；<strong>凡因參考或使用本服務資訊所作之任何投資決策及其盈虧結果，概由使用者自行承擔全部責任</strong>，本服務及開發團隊不負任何法律責任或損害賠償責任。</p>
+      <p style="margin:0"><strong style="color:var(--text)">四、帳號與合理使用：</strong>使用者完成註冊或使用 Google 帳號登入，即表示已充分審閱、理解並同意本同意書全部條款。帳號僅供個人合理查詢使用，禁止未經授權之惡意爬蟲、商業轉售或影響系統運作之行為。</p>
+    </div>
+  `;
+
   function openAuthModal(defaultMode = "login") {
     let mode = defaultMode;
+    let agreed = Boolean(loadJSON(DISCLAIMER_KEY, "") === DISCLAIMER_VERSION && mode === "login");
+
     const draw = () => {
+      const requireConsent = mode === "register" || !agreed;
       openModal(mode === "register" ? "首次註冊《籌碼追追追》" : "登入《籌碼追追追》", `
         <div style="display:grid;gap:10px">
           <div class="seg-bar">
@@ -287,22 +302,31 @@
             <button class="seg-btn ${mode === "register" ? "active" : ""}" data-auth-m="register">第一次註冊</button>
           </div>
           <div style="background:rgba(245,181,46,0.1);border:1px solid rgba(245,181,46,0.3);border-radius:10px;padding:8px 10px;font-size:11px;line-height:1.45">
-            🎁 註冊後立即免費啟用：自選 2 組雲端同步、即時分時／K 線、15 項挖寶排行與基礎策略。<span class="sub">（VIP 商用功能待上架後開放）</span>
+            🎁 註冊後立即免費啟用：自選 2 組雲端同步、即時分時／K 線、16 項挖寶排行與基礎策略。<span class="sub">（VIP 商用功能待上架後開放）</span>
           </div>
+
+          <div id="auth-disclaimer-box" style="background:var(--bg-elevated);border:1px solid var(--border);border-radius:10px;padding:10px;max-height:150px;overflow-y:auto;-webkit-overflow-scrolling:touch">
+            ${DISCLAIMER_HTML}
+          </div>
+          <label id="auth-agree-wrap" style="display:flex;align-items:flex-start;gap:8px;font-size:12px;line-height:1.45;cursor:pointer;padding:6px 8px;border-radius:8px;background:${agreed ? "rgba(34,197,94,0.1)" : "rgba(239,68,68,0.08)"};border:1px solid ${agreed ? "rgba(34,197,94,0.35)" : "rgba(239,68,68,0.3)"}">
+            <input id="auth-agree-disclaimer" type="checkbox" ${agreed ? "checked" : ""} style="margin-top:3px;width:16px;height:16px;flex-shrink:0" />
+            <span>我已詳閱並完全同意上述<strong>《使用者服務條款暨投資風險免責同意書》</strong>，了解本系統僅供數據查詢與參考、容或有資訊誤差，不擔保任何投資盈虧，願<strong>自負投資盈虧責任</strong>。</span>
+          </label>
+
           ${mode === "register" ? `<input id="auth-name" class="input" placeholder="顯示暱稱（選填）" />` : ""}
           <input id="auth-email" class="input" type="email" autocomplete="email" placeholder="電子信箱（Email）" />
           <input id="auth-pass" class="input" type="password" autocomplete="${mode === "register" ? "new-password" : "current-password"}" placeholder="密碼（至少 6 碼）" />
           <div id="auth-err" class="up" style="font-size:12px;display:none"></div>
-          <button id="auth-submit" class="btn-primary">${mode === "register" ? "建立免費帳號並登入" : "登入帳號"}</button>
+          <button id="auth-submit" class="btn-primary" style="${mode === "register" && !agreed ? "opacity:0.55" : ""}">${mode === "register" ? "同意條款並建立免費帳號" : "登入帳號"}</button>
 
           <div style="display:flex;align-items:center;gap:8px;margin:2px 0">
             <div style="flex:1;height:1px;background:var(--border)"></div>
-            <span class="sub" style="font-size:11px">或使用第三方認證</span>
+            <span class="sub" style="font-size:11px">或使用 Google 帳號認證</span>
             <div style="flex:1;height:1px;background:var(--border)"></div>
           </div>
 
-          <div id="google-signin-slot" style="display:flex;justify-content:center;min-height:40px">
-            <button id="btn-google-fallback" class="btn-ghost" style="width:100%;padding:10px;font-weight:700">G 使用 Google 帳號登入</button>
+          <div id="google-signin-slot" style="display:flex;justify-content:center;min-height:42px">
+            <button id="btn-google-fallback" class="btn-ghost" style="width:100%;padding:10px;font-weight:700;${!agreed ? "opacity:0.55" : ""}">G ${agreed ? "使用 Google 帳號登入" : "請先勾選同意免責同意書後使用 Google 登入"}</button>
           </div>
 
           <button id="btn-guest-continue" class="gold-link" style="padding:4px 0;font-size:12px;color:var(--text-sub)">先以免費訪客身分體驗</button>
@@ -316,15 +340,89 @@
         sessionStorage.setItem("chip_guest_ok", "1");
         closeModal();
       };
+
+      const mountGoogleSlot = () => {
+        const slot = $("#google-signin-slot");
+        if (!slot) return;
+        if (!agreed) {
+          slot.innerHTML = `<button id="btn-google-locked" class="btn-ghost" style="width:100%;padding:10px;font-weight:700;opacity:0.6">G 請先勾選上方免責同意書以啟用 Google 登入</button>`;
+          $("#btn-google-locked").onclick = () => {
+            const errEl = $("#auth-err");
+            if (errEl) {
+              errEl.textContent = "使用 Google 帳號登入前，請先詳閱並勾選同意《投資風險免責同意書》";
+              errEl.style.display = "block";
+            }
+            $("#auth-agree-wrap")?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+            showToast("請先勾選同意《投資風險免責同意書》");
+          };
+          return;
+        }
+        if (auth.googleEnabled && auth.googleClientId && window.google?.accounts?.id) {
+          slot.innerHTML = "";
+          window.google.accounts.id.initialize({
+            client_id: auth.googleClientId,
+            callback: async (resp) => {
+              try {
+                saveJSON(DISCLAIMER_KEY, DISCLAIMER_VERSION);
+                const res = await apiFetch("/auth/google", {
+                  method: "POST",
+                  body: JSON.stringify({ id_token: resp.credential, accepted_disclaimer: true })
+                });
+                setAuthSession(res.access_token, res.user);
+                closeModal();
+                showToast(`Google 登入成功：${res.user.display_name}（免費版）`);
+                switchTab(state.tab);
+              } catch (err) {
+                showToast(`Google 登入失敗：${err.message}`);
+              }
+            }
+          });
+          window.google.accounts.id.renderButton(slot, { theme: "filled_black", size: "large", width: 300, text: "continue_with" });
+        } else {
+          slot.innerHTML = `<button id="btn-google-fallback" class="btn-ghost" style="width:100%;padding:10px;font-weight:700">G 使用 Google 帳號登入</button>`;
+          $("#btn-google-fallback").onclick = () => {
+            showToast("請於 Render 環境變數填入 CHIP_GOOGLE_CLIENT_ID 即可啟用 Google 一鍵登入，目前可先用 Email 註冊！");
+          };
+        }
+      };
+
+      const agreeCb = $("#auth-agree-disclaimer");
+      if (agreeCb) {
+        agreeCb.onchange = () => {
+          agreed = agreeCb.checked;
+          if (agreed) saveJSON(DISCLAIMER_KEY, DISCLAIMER_VERSION);
+          const wrap = $("#auth-agree-wrap");
+          if (wrap) {
+            wrap.style.background = agreed ? "rgba(34,197,94,0.1)" : "rgba(239,68,68,0.08)";
+            wrap.style.borderColor = agreed ? "rgba(34,197,94,0.35)" : "rgba(239,68,68,0.3)";
+          }
+          const subBtn = $("#auth-submit");
+          if (subBtn && mode === "register") subBtn.style.opacity = agreed ? "1" : "0.55";
+          const errEl = $("#auth-err");
+          if (agreed && errEl) errEl.style.display = "none";
+          mountGoogleSlot();
+        };
+      }
+
       $("#auth-submit").onclick = async () => {
         const email = ($("#auth-email")?.value || "").trim();
         const password = $("#auth-pass")?.value || "";
         const display_name = ($("#auth-name")?.value || "").trim();
         const errEl = $("#auth-err");
         errEl.style.display = "none";
+        if ((mode === "register" || requireConsent) && !agreed) {
+          errEl.textContent = "請先詳閱並勾選同意《使用者服務條款暨投資風險免責同意書》";
+          errEl.style.display = "block";
+          showToast("請先勾選同意免責同意書");
+          return;
+        }
         try {
+          if (agreed) saveJSON(DISCLAIMER_KEY, DISCLAIMER_VERSION);
           const ep = mode === "register" ? "/auth/register" : "/auth/login";
-          const res = await apiFetch(ep, { method: "POST", body: JSON.stringify({ email, password, display_name }) });
+          const res = await apiFetch(ep, {
+            method: "POST",
+            body: JSON.stringify({ email, password, display_name, accepted_disclaimer: agreed })
+          });
           setAuthSession(res.access_token, res.user);
           closeModal();
           showToast(`歡迎 ${res.user.display_name}！（免費版已啟用）`);
@@ -335,31 +433,7 @@
         }
       };
 
-      // Google Identity Services 官方登入按鈕整合
-      const fbBtn = $("#btn-google-fallback");
-      if (auth.googleEnabled && auth.googleClientId && window.google?.accounts?.id) {
-        const slot = $("#google-signin-slot");
-        slot.innerHTML = "";
-        window.google.accounts.id.initialize({
-          client_id: auth.googleClientId,
-          callback: async (resp) => {
-            try {
-              const res = await apiFetch("/auth/google", { method: "POST", body: JSON.stringify({ id_token: resp.credential }) });
-              setAuthSession(res.access_token, res.user);
-              closeModal();
-              showToast(`Google 登入成功：${res.user.display_name}（免費版）`);
-              switchTab(state.tab);
-            } catch (err) {
-              showToast(`Google 登入失敗：${err.message}`);
-            }
-          }
-        });
-        window.google.accounts.id.renderButton(slot, { theme: "filled_black", size: "large", width: 300, text: "continue_with" });
-      } else if (fbBtn) {
-        fbBtn.onclick = () => {
-          showToast("請於 Render 環境變數填入 CHIP_GOOGLE_CLIENT_ID 即可啟用 Google 一鍵登入，目前可先用 Email 註冊！");
-        };
-      }
+      mountGoogleSlot();
     };
     draw();
   }
@@ -2014,16 +2088,18 @@
     ChipCharts.mountLinkedKLineChart($("#kl-canvas"), res.bars, subPanels, $("#kl-header"));
   }
 
-  // ---- 4-3. 大股東週報（6x6 彈性張數選擇＋雙圖同步十字線） ----
+  // ---- 4-3. 大股東週報（6x6 彈性張數選擇＋近 1 年官方完整 51 週雙圖同步十字線） ----
   async function renderSubMajorWeekly(body, sid) {
     const thr = getThr(sid);
     const majorOpts = [100, 200, 400, 600, 800, 1000];
     const minorOpts = [10, 20, 30, 40, 50, 100];
+    const reqDays = state.majorChart.days || 240;
 
-    const [aligned, chips] = await Promise.all([
-      apiFetch(`/stocks/${sid}/charts/aligned?major_threshold_lots=${thr.major}&minor_threshold_lots=${thr.minor}&days=180`),
-      apiFetch(`/stocks/${sid}/chips?major_threshold_lots=${thr.major}&minor_threshold_lots=${thr.minor}`)
-    ]);
+    body.innerHTML = `<div class="loading-box"><div class="spinner"></div>載入近 1 年官方集保大股東週報（1～15 級距）...</div>`;
+
+    // 先查 aligned 完成 1 年 51 週官方集保補齊，再查 chips 直接秒讀已寫入之完整資料（徹底避免併發競態 500）
+    const aligned = await apiFetch(`/stocks/${sid}/charts/aligned?major_threshold_lots=${thr.major}&minor_threshold_lots=${thr.minor}&days=${reqDays}`);
+    const chips = await apiFetch(`/stocks/${sid}/chips?major_threshold_lots=${thr.major}&minor_threshold_lots=${thr.minor}`);
 
     const sum = chips.summary;
     const levelsHtml = (chips.levels || []).slice().reverse().map((l) => `
