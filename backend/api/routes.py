@@ -5,7 +5,7 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from config import get_settings
-from database import engine, get_db
+from database import SessionLocal, engine, get_db
 from models.entities import (
     AlertRule,
     BrokerBranchTrade,
@@ -120,24 +120,29 @@ def _optional_user_id(db: Session, authorization: str | None) -> int | None:
 
 
 @router.api_route("/health", methods=["GET", "HEAD"], response_model=HealthResponse, tags=["System"])
-def health_check(db: Session = Depends(get_db)):
+def health_check():
+    """極速健康檢查：命中快取時 0 DB 連線、非阻塞背景觸發補更，杜絕 Render 5 秒探活逾時"""
     settings = get_settings()
     if engine.dialect.name == "postgresql":
         maybe_trigger_daily_catchup()
     cached = cache_service.get_json("system:health_meta")
     if cached:
         return HealthResponse(**cached)
-    latest_trade, latest_tdcc = get_latest_dates(db)
-    resp = HealthResponse(
-        status="ok",
-        app_name=settings.app_name,
-        version=settings.app_version,
-        latest_trade_date=latest_trade,
-        latest_tdcc_date=latest_tdcc,
-        stock_count=db.query(Stock).count(),
-    )
+    db = SessionLocal()
+    try:
+        latest_trade, latest_tdcc = get_latest_dates(db)
+        resp = HealthResponse(
+            status="ok",
+            app_name=settings.app_name,
+            version=settings.app_version,
+            latest_trade_date=latest_trade,
+            latest_tdcc_date=latest_tdcc,
+            stock_count=db.query(Stock).count(),
+        )
+    finally:
+        db.close()
     if engine.dialect.name == "postgresql":
-        cache_service.set_json("system:health_meta", resp.model_dump(mode="json"), ttl_seconds=30)
+        cache_service.set_json("system:health_meta", resp.model_dump(mode="json"), ttl_seconds=300)
     return resp
 
 

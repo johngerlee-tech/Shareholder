@@ -13,7 +13,7 @@ from database import SessionLocal, engine, init_db
 from scrapers.scheduler import create_scheduler
 from scrapers.tdcc_scraper import sync_tdcc_major_history_from_bundle
 from seed_data import seed_sample_database
-from services.auto_sync import maybe_trigger_daily_catchup
+from services.auto_sync import maybe_trigger_daily_catchup, refresh_health_meta_cache
 from services.history_sync import purge_demo_seed_data
 
 
@@ -29,6 +29,10 @@ async def lifespan(_app: FastAPI):
             purged = bool(res.get("purged"))
             try:
                 sync_tdcc_major_history_from_bundle(db, weeks=6)
+            except Exception:
+                pass
+            try:
+                refresh_health_meta_cache(db)
             except Exception:
                 pass
         finally:

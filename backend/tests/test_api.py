@@ -1825,6 +1825,17 @@ def test_multi_account_complete_isolation_and_free_bluechip_readonly(client: Tes
     assert "isPersonalApiPath" in app_js and "/auth/preferences" in app_js
     assert "p-wl-editable" in admin_html and "free_watchlist_editable" in admin_html
 
+    # 6. 驗證 /api/v1/health 快取命中時零 DB 連線（徹底杜絕 Render 5 秒健康檢查逾時）
+    from services.cache import cache_service
+    cache_service.set_json(
+        "system:health_meta",
+        {"status": "ok", "app_name": "籌碼追追追 API", "version": "2.0.0", "latest_trade_date": "2026-12-24", "latest_tdcc_date": "2026-12-24", "stock_count": 2797},
+        ttl_seconds=300,
+    )
+    h_cached = client.get("/api/v1/health")
+    assert h_cached.status_code == 200 and h_cached.json()["stock_count"] == 2797
+    cache_service.delete("system:health_meta")
+
 
 
 

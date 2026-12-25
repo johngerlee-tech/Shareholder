@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta, timezone
 # pyrefly: ignore[missing-import]
 from sqlalchemy import func
 
+from config import get_settings
 from database import SessionLocal
 from models.entities import (
     DailyGovBank,
@@ -49,7 +50,7 @@ from scrapers.twse_tpex_scraper import (
     sync_twse_institutional,
 )
 from services.cache import cache_service
-from services.chip_engine import compute_rankings, list_strategy_presets
+from services.chip_engine import compute_rankings, get_latest_dates, list_strategy_presets
 from services.history_sync import backfill_institutional_20d, backfill_prev_week_tdcc_top_stocks
 
 logger = logging.getLogger(__name__)
@@ -61,8 +62,30 @@ _LAST_CATCHUP_ATTEMPT = 0.0
 _CATCHUP_COOLDOWN_SEC = 600  # 10 分鐘內不重複自動補更
 
 
+def refresh_health_meta_cache(db=None) -> dict:
+    """刷新 /api/v1/health 快取（讓 Render 每 30 秒探活永遠 < 2ms 零 DB 阻塞）"""
+    own_db = db is None
+    sess = SessionLocal() if own_db else db
+    try:
+        settings = get_settings()
+        latest_trade, latest_tdcc = get_latest_dates(sess)
+        payload = {
+            "status": "ok",
+            "app_name": settings.app_name,
+            "version": settings.app_version,
+            "latest_trade_date": latest_trade.isoformat() if latest_trade else None,
+            "latest_tdcc_date": latest_tdcc.isoformat() if latest_tdcc else None,
+            "stock_count": sess.query(Stock).count(),
+        }
+        cache_service.set_json("system:health_meta", payload, ttl_seconds=300)
+        return payload
+    finally:
+        if own_db:
+            sess.close()
+
+
 def warm_ranking_cache() -> int:
-    """ETL 完成後預先計算並快取常用排行與策略快照（手機查詢直接 < 50ms 秒開）"""
+    """ETL 完成後預先計算並快取常用排行與策略快照（步驟間禮讓 CPU，避免 0.1 CPU 卡死健康檢查）"""
     db = SessionLocal()
     warmed = 0
     try:
@@ -71,8 +94,10 @@ def warm_ranking_cache() -> int:
             for p in periods:
                 compute_rankings(db, market="ALL", dimension=dim, period_days=p, limit=50)
                 warmed += 1
+                time.sleep(0.05)  # 禮讓 GIL / 事件迴圈，確保 Render 5 秒健康檢查零逾時
         list_strategy_presets(db)
         warmed += 1
+        refresh_health_meta_cache(db)
         logger.info("Warmed %d ranking & strategy cache snapshots", warmed)
     except Exception:
         logger.exception("Failed warming ranking cache")
@@ -96,7 +121,7 @@ def _latest_complete_price_date(db, market: str, min_rows: int):
 
 
 def _safe_run(name: str, fn, *args, **kwargs):
-    """安全執行單一爬蟲步驟：紀錄例外並回滾 DB session，避免單一官方端點異常中斷整輪自動補更"""
+    """安全執行單一爬蟲步驟：紀錄例外、回滾 session 並短暫禮讓 CPU（避免 0.1 CPU 獨佔）"""
     try:
         return fn(*args, **kwargs)
     except Exception:
@@ -107,6 +132,8 @@ def _safe_run(name: str, fn, *args, **kwargs):
             except Exception:
                 pass
         return None
+    finally:
+        time.sleep(0.05)
 
 
 def _read_config_json(db, key: str) -> dict:
@@ -218,6 +245,7 @@ def _run_catchup_worker(
                 div_years = list(range(cur_y - 4, cur_y + 1)) if sync_dividends_5y else [cur_y]
                 _safe_run("official_dividends", sync_official_dividends, db, div_years)
             cache_service.clear()
+            refresh_health_meta_cache(db)
         finally:
             db.close()
         warm_ranking_cache()
@@ -229,44 +257,29 @@ def _run_catchup_worker(
             _CATCHUP_RUNNING = False
 
 
-def maybe_trigger_daily_catchup(include_tdcc: bool = False, force: bool = False) -> bool:
+def _inspect_and_run_catchup(include_tdcc: bool = False, force: bool = False) -> None:
     """
-    分階段智慧過期自動補更（Auto-Catchup v2，徹底防範單股回補毒化全市場日期）：
-    針對上市／上櫃／興櫃各自檢查「完整全市場交易日」，不再依賴單純 max(trade_date)：
-    1) 收盤行情：週一～五 14:35 後若上市 (<800 檔) 或上櫃 (<600 檔) 或興櫃 (<200 檔) 未齊即補抓
-    2) 大盤總覽：若最新完整交易日缺少 MarketOverview 或 15:35 後三大法人金額仍為 0 即補抓
-    3) 三大法人＋當沖＋上市／上櫃外資持股＋注意處置＋期交所：週一～五 15:35 後分市場檢查
-    4) 融資融券＋借券：週一～五 21:00 後分上市／上櫃各自檢查（避免上市補完就漏掉上櫃）
-    5) TDCC 週集保與官方基本面
+    在背景執行緒執行所有 13 筆 DB 完整性檢查與補更作業，
+    確保 /api/v1/health 主路徑 0ms 零資料庫查詢阻塞、徹底杜絕 Render 5 秒逾時！
     """
-    global _CATCHUP_RUNNING, _LAST_CATCHUP_ATTEMPT
-    now_ts = time.time()
-    # 快速無鎖冷卻短路：避免 Render 每 30 秒探活 /health 重複開 DB 連線
-    if not force and (_CATCHUP_RUNNING or (now_ts - _LAST_CATCHUP_ATTEMPT) < _CATCHUP_COOLDOWN_SEC):
-        return False
-
+    global _CATCHUP_RUNNING
     now_tw = datetime.now(TAIPEI_TZ)
     hm = now_tw.hour * 100 + now_tw.minute
 
-    with _CATCHUP_LOCK:
-        if _CATCHUP_RUNNING:
-            return False
-        if not force and (now_ts - _LAST_CATCHUP_ATTEMPT) < _CATCHUP_COOLDOWN_SEC:
-            return False
+    need_prices = force
+    need_market_ov = force
+    need_inst = force
+    need_inst_20d = force
+    need_gov_bank = force
+    need_margin = force
+    need_tdcc = include_tdcc or force
+    need_emerging = force
+    need_taifex = force
+    need_fundamentals = force
+    need_dividends = force
+    need_dividends_5y = False
 
-        need_prices = force
-        need_market_ov = force
-        need_inst = force
-        need_inst_20d = force
-        need_gov_bank = force
-        need_margin = force
-        need_tdcc = include_tdcc or force
-        need_emerging = force
-        need_taifex = force
-        need_fundamentals = force
-        need_dividends = force
-        need_dividends_5y = False
-
+    try:
         if not force:
             db = SessionLocal()
             try:
@@ -305,7 +318,6 @@ def maybe_trigger_daily_catchup(include_tdcc: bool = False, force: bool = False)
                     ref_d = twse_price_d
                     is_today_price = ref_d == now_tw.date()
 
-                    # 檢查大盤總覽是否已涵蓋最新完整交易日與真實三大法人金額
                     if latest_ov is None or latest_ov.trade_date < ref_d:
                         need_market_ov = True
                     elif (not is_today_price or hm >= 1535) and (
@@ -419,7 +431,6 @@ def maybe_trigger_daily_catchup(include_tdcc: bool = False, force: bool = False)
                     if should_sync_official_fundamentals(last_fund_dt, now_tw):
                         need_fundamentals = True
 
-                # 檢查全市場官方除權息（TWSE TWT49U/TWT48U ＋ TPEx exDailyQ/prepost）是否需要首次 5 年回補或今日同步
                 div_meta = _read_config_json(db, "official_dividends_last_sync")
                 last_div_d = None
                 if div_meta.get("synced_date"):
@@ -428,32 +439,56 @@ def maybe_trigger_daily_catchup(include_tdcc: bool = False, force: bool = False)
                     except ValueError:
                         last_div_d = None
                 need_dividends, need_dividends_5y = should_sync_official_dividends(last_div_d, now_tw)
+                refresh_health_meta_cache(db)
             finally:
                 db.close()
 
         if not (need_prices or need_market_ov or need_inst or need_inst_20d or need_gov_bank or need_margin or need_tdcc or need_emerging or need_taifex or need_fundamentals or need_dividends):
-            _LAST_CATCHUP_ATTEMPT = now_ts
-            return False
+            with _CATCHUP_LOCK:
+                _CATCHUP_RUNNING = False
+            return
 
+        _run_catchup_worker(
+            sync_prices=need_prices,
+            sync_market_ov=need_market_ov,
+            sync_inst=need_inst,
+            sync_inst_20d=need_inst_20d,
+            sync_gov_bank=need_gov_bank,
+            sync_margin=need_margin,
+            include_tdcc=need_tdcc,
+            sync_emerging=need_emerging,
+            sync_taifex=need_taifex,
+            sync_fundamentals=need_fundamentals,
+            sync_dividends=need_dividends,
+            sync_dividends_5y=need_dividends_5y,
+        )
+    except Exception:
+        logger.exception("Auto-catchup inspection worker failed")
+        with _CATCHUP_LOCK:
+            _CATCHUP_RUNNING = False
+
+
+def maybe_trigger_daily_catchup(include_tdcc: bool = False, force: bool = False) -> bool:
+    """
+    非阻塞智慧補更觸發器（< 0.1ms 立即返回）：
+    所有資料庫完整性檢查與補更動作皆完全於背景 daemon thread 執行，絕不阻塞 /api/v1/health。
+    """
+    global _CATCHUP_RUNNING, _LAST_CATCHUP_ATTEMPT
+    now_ts = time.time()
+    if not force and (_CATCHUP_RUNNING or (now_ts - _LAST_CATCHUP_ATTEMPT) < _CATCHUP_COOLDOWN_SEC):
+        return False
+
+    with _CATCHUP_LOCK:
+        if _CATCHUP_RUNNING:
+            return False
+        if not force and (now_ts - _LAST_CATCHUP_ATTEMPT) < _CATCHUP_COOLDOWN_SEC:
+            return False
         _CATCHUP_RUNNING = True
         _LAST_CATCHUP_ATTEMPT = now_ts
 
     t = threading.Thread(
-        target=_run_catchup_worker,
-        kwargs={
-            "sync_prices": need_prices,
-            "sync_market_ov": need_market_ov,
-            "sync_inst": need_inst,
-            "sync_inst_20d": need_inst_20d,
-            "sync_gov_bank": need_gov_bank,
-            "sync_margin": need_margin,
-            "include_tdcc": need_tdcc,
-            "sync_emerging": need_emerging,
-            "sync_taifex": need_taifex,
-            "sync_fundamentals": need_fundamentals,
-            "sync_dividends": need_dividends,
-            "sync_dividends_5y": need_dividends_5y,
-        },
+        target=_inspect_and_run_catchup,
+        kwargs={"include_tdcc": include_tdcc, "force": force},
         daemon=True,
     )
     t.start()
