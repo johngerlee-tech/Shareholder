@@ -1824,6 +1824,9 @@ def test_multi_account_complete_isolation_and_free_bluechip_readonly(client: Tes
     assert "loadUserScopedState" in app_js and "canEditWatchlist" in app_js and "promptWatchlistUpgrade" in app_js
     assert "isPersonalApiPath" in app_js and "/auth/preferences" in app_js
     assert "p-wl-editable" in admin_html and "free_watchlist_editable" in admin_html
+    # 確認挖寶排行已移除第一列「全部/上市/上櫃/興櫃」與大盤卡片，並具備 AbortController 防卡頓切換
+    assert "data-mkt=" not in app_js and "market-overview-card" not in app_js
+    assert "activeRankingController" in app_js and "siblingDims" in app_js
 
     # 6. 驗證 /api/v1/health 快取命中時零 DB 連線（徹底杜絕 Render 5 秒健康檢查逾時）
     from services.cache import cache_service

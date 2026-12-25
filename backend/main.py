@@ -13,7 +13,7 @@ from database import SessionLocal, engine, init_db
 from scrapers.scheduler import create_scheduler
 from scrapers.tdcc_scraper import sync_tdcc_major_history_from_bundle
 from seed_data import seed_sample_database
-from services.auto_sync import maybe_trigger_daily_catchup, refresh_health_meta_cache
+from services.auto_sync import maybe_trigger_daily_catchup, refresh_health_meta_cache, trigger_background_ranking_warm
 from services.history_sync import purge_demo_seed_data
 
 
@@ -37,7 +37,9 @@ async def lifespan(_app: FastAPI):
                 pass
         finally:
             db.close()
-        maybe_trigger_daily_catchup(include_tdcc=purged, force=purged)
+        started_etl = maybe_trigger_daily_catchup(include_tdcc=purged, force=purged)
+        if not started_etl:
+            trigger_background_ranking_warm()
     elif settings.auto_seed_if_empty:
         # 本機 SQLite 開發／測試環境仍自動植入樣本供離線驗證
         db = SessionLocal()

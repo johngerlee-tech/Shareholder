@@ -97,7 +97,7 @@
   let lastMarketOpen = false;
   let tabRenderSeq = 0; // 全域分頁切換序號，徹底杜絕慢回應覆蓋新分頁
 
-  const PWA_VERSION = "v22";
+  const PWA_VERSION = "v23";
   const AUTH_TOKEN_KEY = "chip_auth_token_v1";
   const AUTH_USER_KEY = "chip_auth_user_v1";
   const DEFAULT_PERMS = {
@@ -1743,57 +1743,37 @@
     }
   }
 
-  // ==================== 2. 挖寶排行／大盤（免橫滑雙層分類＋不跳回第一頁籤） ====================
+  // ==================== 2. 挖寶排行（純 16 項分類排行・移除大盤與市場切換列・AbortController 秒切） ====================
 
   let rankingFetchSeq = 0;
+  let activeRankingController = null;
 
   async function renderRanking(mySeq = tabRenderSeq) {
-    $("#nav-title").textContent = "籌碼追追追";
+    $("#nav-title").textContent = "挖寶排行";
     const main = $("#main-content");
     const r = state.ranking;
+    r.market = "ALL"; // 固定全市場，不顯示「全部/上市/上櫃/興櫃」第一列
     r.category = getDimCategory(r.dimension);
     const myRankSeq = ++rankingFetchSeq;
 
-    const rankPath = `/rankings?market=${r.market}&dimension=${r.dimension}&period_days=${r.periodDays}&sort_order=${r.sortOrder}&exclude_low_volume=${r.excludeLowVolume}&limit=50`;
-    const cachedOv = swrRead("/market/overview");
+    // 取消前一個尚未完成之排行請求，避免快速連點「第一分類 → 第二分類」時舊請求佔線卡死
+    if (activeRankingController) {
+      try { activeRankingController.abort(); } catch { }
+    }
+    const ctrl = new AbortController();
+    activeRankingController = ctrl;
+
+    const rankPath = `/rankings?market=ALL&dimension=${r.dimension}&period_days=${r.periodDays}&sort_order=${r.sortOrder}&exclude_low_volume=${r.excludeLowVolume}&limit=50`;
     const cachedRank = swrRead(rankPath);
-    if (cachedOv) r.overview = cachedOv;
-    if (cachedRank) r.data = cachedRank;
+    const activeDimMeta = RANKING_DIMS.find((d) => d[0] === r.dimension) || RANKING_DIMS[0];
+    const supportsPeriod = activeDimMeta[3];
+    const activeCat = RANKING_CATEGORIES.find((c) => c.id === r.category) || RANKING_CATEGORIES[0];
+    const catDims = activeCat.dims.map((id) => RANKING_DIMS.find((d) => d[0] === id)).filter(Boolean);
 
-    const applyLiveOv = (ov) => {
-      if (!ov) return ov;
-      const copy = { ...ov };
-      if (liveMarket.taiex && liveMarket.taiex.price > 0) {
-        copy.taiex_close = liveMarket.taiex.price;
-        copy.taiex_change = liveMarket.taiex.change;
-        copy.taiex_change_pct = liveMarket.taiex.change_pct;
-      }
-      if (liveMarket.tpex && liveMarket.tpex.price > 0) {
-        copy.tpex_close = liveMarket.tpex.price;
-        copy.tpex_change = liveMarket.tpex.change;
-        copy.tpex_change_pct = liveMarket.tpex.change_pct;
-      }
-      return copy;
-    };
-
-    const paintRanking = () => {
-      if (mySeq !== tabRenderSeq || state.tab !== "ranking") return;
-      if (!r.overview || !r.data) return;
-      const o = applyLiveOv(r.overview);
-      const totalStocks = Math.max(1, o.advancing_count + o.unchanged_count + o.declining_count);
-      const upPct = (o.advancing_count / totalStocks) * 100;
-      const flatPct = (o.unchanged_count / totalStocks) * 100;
-      const totInst = o.foreign_net_billion + o.trust_net_billion + o.dealer_net_billion;
-
-      const markets = [["ALL", "全部"], ["TWSE", "上市"], ["TPEx", "上櫃"], ["EMERGING", "興櫃"]];
-      const activeDimMeta = RANKING_DIMS.find((d) => d[0] === r.dimension) || RANKING_DIMS[0];
-      const supportsPeriod = activeDimMeta[3];
-      const activeCat = RANKING_CATEGORIES.find((c) => c.id === r.category) || RANKING_CATEGORIES[0];
-      const catDims = activeCat.dims.map((id) => RANKING_DIMS.find((d) => d[0] === id)).filter(Boolean);
-      const stockOrder = (r.data.items || []).map((x) => x.stock_id);
-      const liveHm = (liveMarket.updatedTime || "").split(" ")[1]?.slice(0, 5) || "";
-
-      const listHtml = (r.data.items || []).map((item) => {
+    const buildRowsHtml = (rankData) => {
+      const items = rankData?.items || [];
+      if (!items.length) return '<div class="loading-box">此條件目前無符合標的（資料同步中請稍後重整）</div>';
+      return items.map((item) => {
         const lq = liveQuotes[item.stock_id];
         const dispP = lq ? lq.price : item.price;
         const dispChg = lq ? lq.change : item.change;
@@ -1834,43 +1814,17 @@
           </div>
         `;
       }).join("");
+    };
 
-      const prevY = window.scrollY;
+    const paintRanking = (rankData, isLoading = false) => {
+      if (mySeq !== tabRenderSeq || state.tab !== "ranking") return;
+      const stockOrder = (rankData?.items || []).map((x) => x.stock_id);
+      const dateText = rankData
+        ? `${rankData.date_label}（共 ${rankData.total_count} 檔）`
+        : `載入「${activeDimMeta[1]}」排行中...`;
+
       main.innerHTML = `
-        <div class="section-pad" id="market-overview-card">
-          <div class="grid-2" style="margin-bottom:10px">
-            <div class="card" id="card-taiex" style="cursor:pointer">
-              <div style="display:flex;justify-content:space-between;font-size:12px" class="sub"><span>加權指數 📈</span><span id="live-taiex-vol" class="mono">量 ${o.taiex_volume_billion.toFixed(0)}億</span></div>
-              <div id="live-taiex-close" class="mono ${colorCls(o.taiex_change)}" style="font-size:21px;font-weight:800;margin:4px 0">${o.taiex_close.toFixed(2)}</div>
-              <div id="live-taiex-chg" class="mono ${colorCls(o.taiex_change)}" style="font-size:12.5px;font-weight:600">${fmtSigned(o.taiex_change)} (${fmtSigned(o.taiex_change_pct, 2, "%")})</div>
-            </div>
-            <div class="card" id="card-tpex" style="cursor:pointer">
-              <div style="display:flex;justify-content:space-between;font-size:12px" class="sub"><span>櫃買指數 📈</span><span id="live-market-date" class="mono">${lastMarketOpen ? `<span class="live-dot"></span>盤中 ${liveHm}` : o.trade_date.slice(5)}</span></div>
-              <div id="live-tpex-close" class="mono ${colorCls(o.tpex_change)}" style="font-size:21px;font-weight:800;margin:4px 0">${o.tpex_close.toFixed(2)}</div>
-              <div id="live-tpex-chg" class="mono ${colorCls(o.tpex_change)}" style="font-size:12.5px;font-weight:600">${fmtSigned(o.tpex_change)} (${fmtSigned(o.tpex_change_pct, 2, "%")})</div>
-            </div>
-          </div>
-          <div class="card" id="card-mkt-chips" style="cursor:pointer">
-            <div class="ratio-bar">
-              <div class="ratio-up" style="width:${upPct.toFixed(1)}%"></div>
-              <div class="ratio-flat" style="width:${flatPct.toFixed(1)}%"></div>
-              <div class="ratio-down" style="flex:1"></div>
-            </div>
-            <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:10px;font-weight:600" class="mono">
-              <span class="up">漲 ${o.advancing_count}</span><span class="sub">平 ${o.unchanged_count}</span><span class="down">跌 ${o.declining_count}</span>
-            </div>
-            <div class="grid-3" style="border-top:1px solid var(--border);padding-top:9px">
-              <div><div class="sub" style="font-size:11px">三大法人</div><div class="mono ${colorCls(totInst)}" style="font-size:13.5px;font-weight:700">${fmtSigned(totInst, 1, "億")}</div></div>
-              <div><div class="sub" style="font-size:11px">外資買賣超</div><div class="mono ${colorCls(o.foreign_net_billion)}" style="font-size:13.5px;font-weight:700">${fmtSigned(o.foreign_net_billion, 1, "億")}</div></div>
-              <div><div class="sub" style="font-size:11px">投信買賣超</div><div class="mono ${colorCls(o.trust_net_billion)}" style="font-size:13.5px;font-weight:700">${fmtSigned(o.trust_net_billion, 1, "億")}</div></div>
-            </div>
-          </div>
-        </div>
-
-        <div class="sticky-filter">
-          <div class="seg-bar" style="margin-bottom:7px">
-            ${markets.map(([val, lbl]) => `<button class="seg-btn ${r.market === val ? "active" : ""}" data-mkt="${val}">${lbl}</button>`).join("")}
-          </div>
+        <div class="sticky-filter" style="top:calc(env(safe-area-inset-top) + 54px)">
           <div style="display:flex;align-items:center;gap:6px;margin-bottom:7px">
             <div class="seg-bar" style="flex:1">
               ${RANKING_CATEGORIES.map((c) => `<button class="seg-btn ${r.category === c.id ? "active" : ""}" data-rank-cat="${c.id}">${c.label}</button>`).join("")}
@@ -1886,7 +1840,7 @@
               ${[1, 3, 5, 10, 20].map((d) => `<button class="thr-chip ${r.periodDays === d ? "active" : ""}" data-rank-days="${d}">${d}日</button>`).join("")}
             </div>` : ""}
           <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px">
-            <span class="mono" style="color:${r.dimension === "tdcc_major" ? "var(--orange)" : "var(--blue)"}">${esc(r.data.date_label)}（共 ${r.data.total_count} 檔）</span>
+            <span class="mono" style="color:${r.dimension === "tdcc_major" ? "var(--orange)" : "var(--blue)"}">${esc(dateText)}</span>
             <div style="display:flex;gap:5px;align-items:center">
               <button class="btn-ghost" style="padding:3px 7px;font-size:11px;${r.excludeLowVolume ? "color:var(--down)" : ""}" id="btn-toggle-vol">${r.excludeLowVolume ? "已濾低量" : "含低量"}</button>
               <button class="btn-ghost" style="padding:3px 7px;font-size:11px" id="btn-toggle-sort">${r.sortOrder === "desc" ? "↓ 買超/降冪" : "↑ 賣超/升冪"}</button>
@@ -1903,17 +1857,9 @@
           </div>
         </div>
 
-        <div id="ranking-list-wrap">${listHtml || '<div class="loading-box">此條件目前無符合標的（資料同步中請稍後重整）</div>'}</div>
+        <div id="ranking-list-wrap">${isLoading ? `<div class="loading-box"><div class="spinner"></div>載入「${esc(activeDimMeta[1])}」排行中...</div>` : buildRowsHtml(rankData)}</div>
       `;
-      if (prevY > 0) window.scrollTo({ top: prevY, behavior: "instant" });
 
-      const cTaiex = $("#card-taiex");
-      const cTpex = $("#card-tpex");
-      const cMktChips = $("#card-mkt-chips");
-      if (cTaiex) cTaiex.onclick = () => showMarketDetailModal("TAIEX");
-      if (cTpex) cTpex.onclick = () => showMarketDetailModal("TPEx");
-      if (cMktChips) cMktChips.onclick = () => showMarketDetailModal("TAIEX");
-      main.querySelectorAll("[data-mkt]").forEach((b) => { b.onclick = () => { r.market = b.dataset.mkt; renderRanking(mySeq); }; });
       main.querySelectorAll("[data-rank-cat]").forEach((b) => {
         b.onclick = () => {
           const cat = RANKING_CATEGORIES.find((c) => c.id === b.dataset.rankCat);
@@ -1962,26 +1908,36 @@
       });
     };
 
-    if (r.overview && r.data) {
-      paintRanking();
+    // 立即切換分類高亮：命中 SWR 快取 0.05s 秒顯，未命中則立即顯示新分類載入動畫（絕不卡住顯示舊分類的 50 檔股票！）
+    if (cachedRank) {
+      r.data = cachedRank;
+      paintRanking(cachedRank, false);
     } else {
-      main.innerHTML = `<div class="loading-box"><div class="spinner"></div>載入大盤與台股籌碼排行中...</div>`;
+      r.data = null;
+      paintRanking(null, true);
     }
 
     try {
-      const [ov, rank] = await Promise.all([apiFetch("/market/overview"), apiFetch(rankPath)]);
-      // 若使用者已切到別的分頁或改選其他排行維度，直接丟棄過期回應
+      const rank = await apiFetch(rankPath, { signal: ctrl.signal });
       if (mySeq !== tabRenderSeq || myRankSeq !== rankingFetchSeq || state.tab !== "ranking") return;
-      r.overview = ov;
       r.data = rank;
-      paintRanking();
+      paintRanking(rank, false);
       pollLiveQuotes();
       loadLiveSparklines(rank.items || []);
-    } catch (e) {
-      if (!r.overview || !r.data) {
-        if (mySeq === tabRenderSeq && state.tab === "ranking") {
-          main.innerHTML = `<div class="loading-box">無法取得排行資料（${esc(e.message)}），請點右上角重整。</div>`;
+
+      // 背景靜默預載同大分類其他子分類（每次只預載未命中快取者，讓下一次切換 0ms 秒開）
+      const siblingDims = activeCat.dims.filter((d) => d !== r.dimension).slice(0, 2);
+      siblingDims.forEach((sibDim) => {
+        const sibPath = `/rankings?market=ALL&dimension=${sibDim}&period_days=${r.periodDays}&sort_order=${r.sortOrder}&exclude_low_volume=${r.excludeLowVolume}&limit=50`;
+        if (!swrRead(sibPath)) {
+          apiFetch(sibPath).catch(() => { });
         }
+      });
+    } catch (e) {
+      if (e && e.name === "AbortError") return;
+      if (!cachedRank && mySeq === tabRenderSeq && myRankSeq === rankingFetchSeq && state.tab === "ranking") {
+        const wrap = $("#ranking-list-wrap");
+        if (wrap) wrap.innerHTML = `<div class="loading-box">無法取得排行資料（${esc(e.message)}），請點右上角重整。</div>`;
       }
     }
   }

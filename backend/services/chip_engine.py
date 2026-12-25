@@ -406,7 +406,7 @@ def build_stock_summaries_batch(
 
 
 def _batch_latest_prices(db: Session, stock_ids: list[str]) -> dict[str, DailyPrice]:
-    """極速批次查詢最新交易日收盤行情：先鎖定最近 7 個交易日避免掃描數十萬筆歷史 K 線"""
+    """極速批次查詢最新交易日收盤行情：全市場大集合免傳 2700+ IN 參數，直走 trade_date 複合索引"""
     if not stock_ids:
         return {}
     recent_dates = [
@@ -419,18 +419,14 @@ def _batch_latest_prices(db: Session, stock_ids: list[str]) -> dict[str, DailyPr
     ]
     if not recent_dates:
         return {}
-    rows = (
-        db.query(DailyPrice)
-        .filter(
-            DailyPrice.trade_date.in_(recent_dates),
-            DailyPrice.stock_id.in_(stock_ids),
-        )
-        .order_by(DailyPrice.trade_date.desc())
-        .all()
-    )
+    sid_set = set(stock_ids)
+    q = db.query(DailyPrice).filter(DailyPrice.trade_date.in_(recent_dates))
+    if len(stock_ids) <= 400:
+        q = q.filter(DailyPrice.stock_id.in_(stock_ids))
+    rows = q.order_by(DailyPrice.trade_date.desc()).all()
     latest: dict[str, DailyPrice] = {}
     for r in rows:
-        if r.stock_id not in latest:
+        if r.stock_id in sid_set and r.stock_id not in latest:
             latest[r.stock_id] = r
 
     # 僅針對近 7 日停牌／無交易之極少數標的退回全期補查
@@ -587,18 +583,41 @@ def _batch_institutional_recent_with_meta(
     if not complete_dates:
         complete_dates = [d for d, _ in date_counts[: max(1, period_days)]]
 
-    rows = (
-        db.query(DailyInstitutional)
-        .filter(
-            DailyInstitutional.stock_id.in_(stock_ids),
-            DailyInstitutional.trade_date.in_(complete_dates),
-        )
-        .order_by(DailyInstitutional.trade_date.desc())
-        .all()
-    )
-    grouped: dict[str, list[DailyInstitutional]] = defaultdict(list)
-    for r in rows:
-        grouped[r.stock_id].append(r)
+    from types import SimpleNamespace
+
+    sid_set = set(stock_ids)
+    row_q = db.query(
+        DailyInstitutional.stock_id,
+        DailyInstitutional.trade_date,
+        DailyInstitutional.foreign_net,
+        DailyInstitutional.trust_net,
+        DailyInstitutional.dealer_net,
+        DailyInstitutional.total_inst_net,
+        DailyInstitutional.margin_change,
+        DailyInstitutional.margin_balance,
+        DailyInstitutional.short_change,
+        DailyInstitutional.short_balance,
+    ).filter(DailyInstitutional.trade_date.in_(complete_dates))
+    if len(stock_ids) <= 400:
+        row_q = row_q.filter(DailyInstitutional.stock_id.in_(stock_ids))
+    rows = row_q.order_by(DailyInstitutional.trade_date.desc()).all()
+    grouped: dict[str, list] = defaultdict(list)
+    for sid, td, fn, tn, dn, tot, mc, mb, sc, sb in rows:
+        if sid in sid_set:
+            grouped[sid].append(
+                SimpleNamespace(
+                    stock_id=sid,
+                    trade_date=td,
+                    foreign_net=fn,
+                    trust_net=tn,
+                    dealer_net=dn,
+                    total_inst_net=tot,
+                    margin_change=mc,
+                    margin_balance=mb,
+                    short_change=sc,
+                    short_balance=sb,
+                )
+            )
     return grouped, complete_dates[0], len(complete_dates), is_full_market_db
 
 
@@ -875,6 +894,13 @@ def compute_rankings(
     query = db.query(Stock)
     if market != "ALL":
         query = query.filter(Stock.market == market)
+    # 處置股／注意股／外資持股比先行 SQL 窄篩，避免為 10～35 檔掃描全市場 2,797 檔日線
+    if dimension == "disposition":
+        query = query.filter(Stock.is_disposition.is_(True))
+    elif dimension == "attention":
+        query = query.filter(Stock.is_attention.is_(True))
+    elif dimension == "foreign_holding":
+        query = query.filter(Stock.foreign_holding_pct > 0)
     stocks = query.all()
     stock_ids = [s.stock_id for s in stocks]
 
@@ -1352,7 +1378,7 @@ def compute_rankings(
         total_count=len(candidates),
         items=items,
     )
-    cache_service.set_json(cache_key, dto.model_dump(mode="json"), ttl_seconds=120)
+    cache_service.set_json(cache_key, dto.model_dump(mode="json"), ttl_seconds=900)
     return dto
 
 

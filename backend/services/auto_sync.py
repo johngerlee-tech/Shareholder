@@ -85,25 +85,52 @@ def refresh_health_meta_cache(db=None) -> dict:
 
 
 def warm_ranking_cache() -> int:
-    """ETL 完成後預先計算並快取常用排行與策略快照（步驟間禮讓 CPU，避免 0.1 CPU 卡死健康檢查）"""
+    """ETL 完成或系統啟動後背景預熱全部 16 項挖寶排行與策略快照（手機切換直接 < 50ms 秒開）"""
     db = SessionLocal()
     warmed = 0
+    all_16_dims = (
+        "tdcc_major",
+        "foreign_net",
+        "trust_net",
+        "gov_bank_net",
+        "major_broker_net",
+        "foreign_ratio",
+        "trust_ratio",
+        "foreign_streak",
+        "trust_streak",
+        "foreign_holding",
+        "margin_change",
+        "short_change",
+        "day_trade",
+        "volume_surge",
+        "disposition",
+        "attention",
+    )
     try:
-        for dim in ("tdcc_major", "foreign_net", "trust_net", "gov_bank_net", "major_broker_net", "day_trade", "volume_surge", "margin_change"):
-            periods = (1, 5, 20) if dim in ("foreign_net", "trust_net", "gov_bank_net") else (5,)
+        for dim in all_16_dims:
+            periods = (1, 5) if dim in ("foreign_net", "trust_net", "gov_bank_net", "major_broker_net") else (5,)
             for p in periods:
-                compute_rankings(db, market="ALL", dimension=dim, period_days=p, limit=50)
-                warmed += 1
+                try:
+                    compute_rankings(db, market="ALL", dimension=dim, period_days=p, limit=50)
+                    warmed += 1
+                except Exception:
+                    logger.debug("Warm ranking skipped for %s/%s", dim, p)
                 time.sleep(0.05)  # 禮讓 GIL / 事件迴圈，確保 Render 5 秒健康檢查零逾時
         list_strategy_presets(db)
         warmed += 1
         refresh_health_meta_cache(db)
-        logger.info("Warmed %d ranking & strategy cache snapshots", warmed)
+        logger.info("Warmed %d ranking & strategy cache snapshots (all 16 dims)", warmed)
     except Exception:
         logger.exception("Failed warming ranking cache")
     finally:
         db.close()
     return warmed
+
+
+def trigger_background_ranking_warm() -> None:
+    """啟動後在背景執行緒預熱全部 16 項排行快取（不阻塞啟動與健康檢查）"""
+    t = threading.Thread(target=warm_ranking_cache, daemon=True)
+    t.start()
 
 
 def _latest_complete_price_date(db, market: str, min_rows: int):
