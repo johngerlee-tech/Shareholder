@@ -120,6 +120,48 @@ from services.realtime_and_news import (
 
 router = APIRouter()
 
+_PWA_VERSION_CACHE: dict[str, object] | None = None
+_PWA_RELEASE_NOTES = (
+    "開盤 09:00 即時走勢自動推進、盤中進行中日 K 棒、獨立行情四大分頁、護眼暖黑大字介面與新版本自動升級提醒"
+)
+
+
+def get_server_pwa_version() -> tuple[str, int]:
+    """自動從伺服器端 backend/pwa/app.js 讀取最新 PWA_VERSION（單一真相來源，零手動同步遺漏）"""
+    global _PWA_VERSION_CACHE
+    if _PWA_VERSION_CACHE is not None:
+        return str(_PWA_VERSION_CACHE["ver"]), int(_PWA_VERSION_CACHE["num"])
+    import re
+    from pathlib import Path
+
+    ver, num = "v1", 1
+    try:
+        app_js_path = Path(__file__).resolve().parents[1] / "pwa" / "app.js"
+        txt = app_js_path.read_text(encoding="utf-8", errors="ignore")
+        m = re.search(r'PWA_VERSION\s*=\s*"(v(\d+))"', txt)
+        if m:
+            ver, num = m.group(1), int(m.group(2))
+    except Exception:
+        pass
+    _PWA_VERSION_CACHE = {"ver": ver, "num": num}
+    return ver, num
+
+
+@router.get("/app/version", tags=["System"])
+def get_app_version_info(response: Response):
+    """極速 0-DB 版本檢查端點（強制 no-store，供手機 PWA 開啟時自動偵測是否有新版本可升級）"""
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    settings = get_settings()
+    pwa_ver, pwa_num = get_server_pwa_version()
+    return {
+        "app_name": settings.app_name,
+        "api_version": settings.app_version,
+        "pwa_version": pwa_ver,
+        "pwa_version_num": pwa_num,
+        "release_notes": _PWA_RELEASE_NOTES,
+        "force_update": False,
+    }
+
 
 def _optional_user_id(db: Session, authorization: str | None) -> int | None:
     if not authorization or not authorization.lower().startswith("bearer "):
@@ -134,10 +176,12 @@ def _optional_user_id(db: Session, authorization: str | None) -> int | None:
 def health_check():
     """極速健康檢查：命中快取時 0 DB 連線、非阻塞背景觸發補更，杜絕 Render 5 秒探活逾時"""
     settings = get_settings()
+    pwa_ver, _ = get_server_pwa_version()
     if engine.dialect.name == "postgresql":
         maybe_trigger_daily_catchup()
     cached = cache_service.get_json("system:health_meta")
     if cached:
+        cached.setdefault("pwa_version", pwa_ver)
         return HealthResponse(**cached)
     db = SessionLocal()
     try:
@@ -146,6 +190,7 @@ def health_check():
             status="ok",
             app_name=settings.app_name,
             version=settings.app_version,
+            pwa_version=pwa_ver,
             latest_trade_date=latest_trade,
             latest_tdcc_date=latest_tdcc,
             stock_count=db.query(Stock).count(),

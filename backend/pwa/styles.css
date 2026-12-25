@@ -212,6 +212,7 @@ body.in-detail-view .top-nav {
 }
 
 .tab-btn {
+  position: relative;
   background: none;
   border: none;
   color: var(--text-sub);
@@ -229,6 +230,16 @@ body.in-detail-view .top-nav {
   -webkit-user-select: none;
   user-select: none;
   transition: color 0.14s ease, background-color 0.14s ease;
+}
+.tab-update-dot {
+  position: absolute;
+  top: 5px;
+  right: calc(50% - 16px);
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--up);
+  box-shadow: 0 0 0 2px var(--bg);
 }
 .tab-btn > * {
   pointer-events: none;

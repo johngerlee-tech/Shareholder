@@ -9,6 +9,7 @@ class HealthResponse(BaseModel):
     status: str = "ok"
     app_name: str
     version: str
+    pwa_version: str = ""
     latest_trade_date: date | None = None
     latest_tdcc_date: date | None = None
     stock_count: int = 0
