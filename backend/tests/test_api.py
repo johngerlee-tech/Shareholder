@@ -1840,6 +1840,65 @@ def test_multi_account_complete_isolation_and_free_bluechip_readonly(client: Tes
     cache_service.delete("system:health_meta")
 
 
+def test_phase_abc_market_board_news_and_warm_obsidian_ui(client: TestClient):
+    """
+    驗證 PWA v24 護眼暖黑極簡大字改版 ＋ 獨立「行情」4 大子分頁 ＋「新聞」API 與前端結構：
+    1. /market/contributions：加權指數權值股貢獻點數（上漲/下跌 Top20）
+    2. /market/sectors：上市／上櫃類股市值加權表現與熱力圖代表股
+    3. /market/hot：漲幅／跌幅／成交值／成交量／週轉率（含上市櫃／興櫃切換）
+    4. /market/news：台股焦點新聞與自選新聞
+    5. 前端五格導覽（自選｜行情｜挖寶｜新聞｜設定）、暖黑無框配色、挖寶左滑加自選、個股頁 38px 報價＋🔔★
+    """
+    # 1. 加權指數貢獻點數
+    c_resp = client.get("/api/v1/market/contributions?limit=20")
+    assert c_resp.status_code == 200
+    c_body = c_resp.json()
+    assert c_body["taiex_close"] > 10000
+    assert isinstance(c_body["top_up"], list) and isinstance(c_body["top_down"], list)
+    assert len(c_body["top_up"]) + len(c_body["top_down"]) >= 1
+    if c_body["top_up"]:
+        assert c_body["top_up"][0]["points"] > 0
+
+    # 2. 類股表現（上市 TWSE 與上櫃 TPEx）
+    for mkt in ("TWSE", "TPEx"):
+        s_resp = client.get(f"/api/v1/market/sectors?market={mkt}")
+        assert s_resp.status_code == 200
+        s_body = s_resp.json()
+        assert s_body["market"] == mkt
+        assert len(s_body["sectors"]) >= 1
+        first_sec = s_body["sectors"][0]
+        assert first_sec["market_cap_yi"] > 0 and len(first_sec["top_stocks"]) >= 1
+
+    # 3. 熱門股五大排行＋上市櫃／興櫃
+    for kind in ("gain", "loss", "turnover", "volume", "turnover_rate"):
+        h_resp = client.get(f"/api/v1/market/hot?kind={kind}&scope=LISTED&limit=20")
+        assert h_resp.status_code == 200
+        h_body = h_resp.json()
+        assert h_body["kind"] == kind
+        assert len(h_body["items"]) >= 1
+    h_emg = client.get("/api/v1/market/hot?kind=gain&scope=EMERGING&limit=20")
+    assert h_emg.status_code == 200 and h_emg.json()["scope"] == "EMERGING"
+
+    # 4. 新聞端點
+    n_resp = client.get("/api/v1/market/news?tab=focus&limit=10")
+    assert n_resp.status_code == 200 and n_resp.json()["tab"] == "focus"
+
+    # 5. 前端 v24 暖黑大字設計系統與 5 格導覽檢核
+    idx_html = client.get("/app").text
+    css_text = client.get("/app/styles.css").text
+    app_js = client.get("/app/app.js").text
+    sw_js = client.get("/app/sw.js").text
+
+    for tab_lbl in ("<span>自選</span>", "<span>行情</span>", "<span>挖寶</span>", "<span>新聞</span>", "<span>設定</span>"):
+        assert tab_lbl in idx_html
+    assert "#141413" in css_text and "#dfba76" in css_text and "detail-price-big" in css_text
+    assert 'PWA_VERSION = "v24"' in app_js and "chip-chaser-pwa-v24" in sw_js and "styles.css?v=24" in idx_html
+    assert "renderMarket" in app_js and "layoutSquarifiedTreemap" in app_js and "renderNews" in app_js
+    assert "data-swipe-watch" in app_js and "data-quick-star" not in app_js
+    assert "btn-det-back" in app_js and "btn-det-alert" in app_js and "btn-det-star" in app_js
+
+
+
 
 
 

@@ -3,18 +3,18 @@ window.ChipCharts = (() => {
   const COL = {
     up: "#ef4444",
     down: "#22c55e",
-    gold: "#e5b869",
+    gold: "#dfba76",
     ma5: "#38bdf8",
     ma10: "#c084fc",
     ma20: "#f43f5e",
     ma60: "#f59e0b",
     cyan: "#2dd4bf",
-    grid: "rgba(148, 163, 184, 0.16)",
-    cross: "rgba(241, 245, 249, 0.65)",
-    textSub: "#94a3b8",
-    pillBg: "#0f172a",
-    pillText: "#f8fafc",
-    pillBorder: "rgba(248, 250, 252, 0.35)"
+    grid: "rgba(255, 255, 255, 0.08)",
+    cross: "rgba(245, 244, 240, 0.65)",
+    textSub: "#8f8c86",
+    pillBg: "#1d1c1a",
+    pillText: "#f5f4f0",
+    pillBorder: "rgba(223, 186, 118, 0.45)"
   };
 
   const fmtNum = (v, d = 2) => (v == null || Number.isNaN(v) ? "-" : Number(v).toFixed(d));
@@ -35,10 +35,10 @@ window.ChipCharts = (() => {
 
   function drawPill(ctx, text, x, y, align = "left", bg = COL.pillBg, fg = COL.pillText) {
     ctx.save();
-    ctx.font = "600 10px -apple-system, BlinkMacSystemFont, monospace";
-    const padX = 5;
+    ctx.font = "700 11px -apple-system, BlinkMacSystemFont, monospace";
+    const padX = 6;
     const w = ctx.measureText(text).width + padX * 2;
-    const h = 16;
+    const h = 18;
     let rx = x;
     if (align === "center") rx = x - w / 2;
     else if (align === "right") rx = x - w;
@@ -839,21 +839,21 @@ window.ChipCharts = (() => {
       octx.stroke();
       octx.restore();
 
-      // 上圖浮動數值框
-      const boxX = cx > W / 2 ? padL + 6 : W - padR - 122;
-      octx.fillStyle = "rgba(15,23,42,0.92)";
+      // 上圖浮動數值框（暖黑大字版）
+      const boxX = cx > W / 2 ? padL + 6 : W - padR - 134;
+      octx.fillStyle = "rgba(20,20,19,0.94)";
       octx.strokeStyle = COL.pillBorder;
-      octx.beginPath(); octx.roundRect(boxX, 20, 118, 48, 6); octx.fill(); octx.stroke();
-      octx.font = "600 10px monospace"; octx.textAlign = "left";
-      octx.fillStyle = "#f8fafc"; octx.fillText(p.tdcc_date || p.trade_date, boxX + 7, 33);
-      octx.fillStyle = COL.up; octx.fillText(`股價  ${fmtNum(p.close)}`, boxX + 7, 47);
-      octx.fillStyle = COL.gold; octx.fillText(`大戶  ${fmtNum(p.major_ratio_pct)}%`, boxX + 7, 61);
+      octx.beginPath(); octx.roundRect(boxX, 20, 128, 54, 6); octx.fill(); octx.stroke();
+      octx.font = "700 11.5px monospace"; octx.textAlign = "left";
+      octx.fillStyle = "#f5f4f0"; octx.fillText(p.tdcc_date || p.trade_date, boxX + 8, 35);
+      octx.fillStyle = COL.up; octx.fillText(`股價  ${fmtNum(p.close)}`, boxX + 8, 51);
+      octx.fillStyle = COL.gold; octx.fillText(`大戶  ${fmtNum(p.major_ratio_pct)}%`, boxX + 8, 67);
 
       // 下圖浮動數值框
-      octx.fillStyle = "rgba(15,23,42,0.92)";
-      octx.beginPath(); octx.roundRect(boxX, botTop + 6, 118, 36, 6); octx.fill(); octx.stroke();
-      octx.fillStyle = COL.gold; octx.fillText(`大股東 ${fmtNum(p.major_ratio_pct)}%`, boxX + 7, botTop + 20);
-      octx.fillStyle = COL.cyan; octx.fillText(`小股東 ${fmtNum(p.minor_ratio_pct)}%`, boxX + 7, botTop + 34);
+      octx.fillStyle = "rgba(20,20,19,0.94)";
+      octx.beginPath(); octx.roundRect(boxX, botTop + 6, 128, 40, 6); octx.fill(); octx.stroke();
+      octx.fillStyle = COL.gold; octx.fillText(`大股東 ${fmtNum(p.major_ratio_pct)}%`, boxX + 8, botTop + 22);
+      octx.fillStyle = COL.cyan; octx.fillText(`小股東 ${fmtNum(p.minor_ratio_pct)}%`, boxX + 8, botTop + 38);
 
       drawPill(octx, p.tdcc_date || p.trade_date, Math.min(W - 44, Math.max(44, cx)), topH + 10, "center");
     }
@@ -966,18 +966,18 @@ window.ChipCharts = (() => {
       octx.restore();
 
       const lines = cfg.tooltipLines(p);
-      const boxW = 132, boxH = 18 + lines.length * 14;
+      const boxW = 144, boxH = 20 + lines.length * 16;
       const boxX = cx > W / 2 ? padL + 6 : W - padR - boxW - 6;
-      octx.fillStyle = "rgba(15,23,42,0.94)";
+      octx.fillStyle = "rgba(20,20,19,0.94)";
       octx.strokeStyle = COL.pillBorder;
       octx.beginPath(); octx.roundRect(boxX, padT + 2, boxW, boxH, 6); octx.fill(); octx.stroke();
 
-      octx.font = "600 10px monospace"; octx.textAlign = "left";
-      octx.fillStyle = "#f8fafc";
-      octx.fillText(String(p.label), boxX + 8, padT + 14);
+      octx.font = "700 11.5px monospace"; octx.textAlign = "left";
+      octx.fillStyle = "#f5f4f0";
+      octx.fillText(String(p.label), boxX + 8, padT + 16);
       lines.forEach(([txt, col], li) => {
         octx.fillStyle = col;
-        octx.fillText(txt, boxX + 8, padT + 28 + li * 14);
+        octx.fillText(txt, boxX + 8, padT + 32 + li * 16);
       });
 
       drawPill(octx, String(p.label), Math.min(W - padR - 24, Math.max(padL + 24, cx)), H - 11, "center");

@@ -979,3 +979,65 @@ def fetch_media_news(db: Session, stock_id: str, limit: int = 15) -> dict:
     }
     cache_service.set_json(cache_key, result, ttl_seconds=900)
     return result
+
+
+def fetch_market_news(
+    db: Session,
+    tab: str = "focus",
+    stock_ids: list[str] | None = None,
+    limit: int = 20,
+) -> dict:
+    """台股大盤焦點財經新聞或自選股新聞快訊（Google News 台灣財經即時 RSS＋資料庫備援）"""
+    clean_ids = [s.strip() for s in (stock_ids or []) if s.strip()][:8]
+    norm_tab = "watchlist" if tab == "watchlist" and clean_ids else "focus"
+    cache_key = f"market:news:{norm_tab}:{','.join(clean_ids)}:{limit}"
+    cached = cache_service.get_json(cache_key)
+    if cached:
+        return cached
+
+    articles: list[dict] = []
+    source_tag = "google_news_tw"
+    try:
+        if norm_tab == "watchlist" and clean_ids:
+            stocks = db.query(Stock).filter(Stock.stock_id.in_(clean_ids)).all()
+            terms = [f'"{s.name}"' for s in stocks[:6]] or [f'"{sid}"' for sid in clean_ids[:6]]
+            query_str = f'({" OR ".join(terms)}) (台股 OR 股價 OR 營收 OR 法人 OR 財報)'
+        else:
+            query_str = '("台股" OR "加權指數" OR "外資" OR "櫃買" OR "權值股") (股市 OR 盤勢 OR 買超 OR 營收)'
+        encoded_q = urllib.parse.quote(query_str)
+        url = f"https://news.google.com/rss/search?q={encoded_q}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant"
+        with httpx.Client(timeout=10.0, headers=HTTP_HEADERS, follow_redirects=True) as client:
+            r = client.get(url)
+            if r.status_code == 200:
+                articles = parse_google_news_rss(r.content, limit=limit)
+    except Exception as exc:
+        logger.debug("Market news RSS fetch failed (%s): %s", norm_tab, exc)
+
+    if not articles:
+        source_tag = "database"
+        q = db.query(StockNews).filter(~StockNews.url.like("%news.example.com%"))
+        if norm_tab == "watchlist" and clean_ids:
+            q = q.filter(StockNews.stock_id.in_(clean_ids))
+        db_news = q.order_by(StockNews.published_at.desc()).limit(limit).all()
+        articles = [
+            {
+                "id": f"db-{n.id}",
+                "title": n.title,
+                "source": n.source,
+                "published_at": n.published_at.strftime("%Y/%m/%d %H:%M"),
+                "url": n.url,
+                "category": "財經",
+                "sentiment": n.sentiment,
+                "summary": n.summary,
+            }
+            for n in db_news
+        ]
+
+    result = {
+        "tab": norm_tab,
+        "source": source_tag,
+        "count": len(articles),
+        "items": articles,
+    }
+    cache_service.set_json(cache_key, result, ttl_seconds=600)
+    return result

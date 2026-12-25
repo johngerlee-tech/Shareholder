@@ -97,11 +97,17 @@ from services.fundamentals_service import (
     fetch_revenue_series,
 )
 from services.history_sync import ensure_real_stock_history, purge_demo_seed_data
+from services.market_board import (
+    compute_hot_stocks,
+    compute_sector_performance,
+    compute_taiex_contributions,
+)
 from services.realtime_and_news import (
     fetch_batch_intraday_sparklines,
     fetch_batch_realtime_quotes,
     fetch_intraday_data,
     fetch_market_intraday,
+    fetch_market_news,
     fetch_media_news,
     fetch_multi_interval_kline,
     is_taiwan_market_open,
@@ -415,6 +421,47 @@ def get_market_intraday_chart(
     """取得加權指數（TAIEX）或櫃買指數（TPEx）盤中 1 分鐘即時走勢圖與即時行情"""
     response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     return fetch_market_intraday(db, index_code=index)
+
+
+@router.get("/market/contributions", tags=["Market"])
+def get_market_contributions(
+    limit: int = Query(20, ge=5, le=50),
+    db: Session = Depends(get_db),
+):
+    """加權指數權值股貢獻點數（上漲 Top20 / 下跌 Top20）"""
+    return compute_taiex_contributions(db, limit=limit)
+
+
+@router.get("/market/sectors", tags=["Market"])
+def get_market_sectors(
+    market: str = Query("TWSE", pattern="^(TWSE|TPEx|TPEX|OTC)$"),
+    db: Session = Depends(get_db),
+):
+    """上市／上櫃類股表現熱力圖與產業漲跌清單"""
+    return compute_sector_performance(db, market=market)
+
+
+@router.get("/market/hot", tags=["Market"])
+def get_market_hot_stocks(
+    kind: str = Query("gain", pattern="^(gain|loss|turnover|volume|turnover_rate)$"),
+    scope: str = Query("LISTED", pattern="^(LISTED|EMERGING)$"),
+    limit: int = Query(50, ge=10, le=100),
+    db: Session = Depends(get_db),
+):
+    """熱門股五大即時排行（漲幅／跌幅／成交值／成交量／週轉率）"""
+    return compute_hot_stocks(db, kind=kind, scope=scope, limit=limit)
+
+
+@router.get("/market/news", tags=["News"])
+def get_market_news_feed(
+    tab: str = Query("focus", pattern="^(focus|watchlist)$"),
+    ids: str = Query("", description="自選股新聞查詢用之逗號分隔股票代號"),
+    limit: int = Query(20, ge=5, le=40),
+    db: Session = Depends(get_db),
+):
+    """台股大盤焦點新聞或自選股新聞快訊"""
+    id_list = [x.strip() for x in ids.split(",") if x.strip()]
+    return fetch_market_news(db, tab=tab, stock_ids=id_list, limit=limit)
 
 
 @router.get("/market/overview", response_model=MarketOverviewDTO, tags=["Market"])
