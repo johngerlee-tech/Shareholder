@@ -50,6 +50,16 @@ class Settings(BaseSettings):
     google_client_id: str = ""
     super_admin_emails: str = "johngerlee@gmail.com"
 
+    # 信箱驗證碼（OTP）與寄信服務設定（支援 Resend HTTPS API 或 Gmail/一般 SMTP；Google 登入自動免收驗證碼）
+    email_verification_required: bool = True
+    resend_api_key: str = ""
+    smtp_host: str = ""
+    smtp_port: int = 465
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_use_tls: bool = False
+    email_from: str = ""
+
     @property
     def resolved_database_url(self) -> str:
         """優先支援 CHIP_DATABASE_URL 或 Render 注入之 DATABASE_URL，並自動轉換為 psycopg v3 格式"""

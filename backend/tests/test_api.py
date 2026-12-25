@@ -13,6 +13,7 @@ if str(BACKEND_DIR) not in sys.path:
 TEST_DB_FILE = Path(tempfile.gettempdir()) / "test_chip_shareholder.db"
 os.environ["CHIP_DATABASE_URL"] = f"sqlite:///{TEST_DB_FILE.as_posix()}"
 os.environ["CHIP_ENABLE_SCHEDULER"] = "false"
+os.environ["CHIP_EMAIL_VERIFICATION_REQUIRED"] = "false"
 
 # pyrefly: ignore[missing-import]
 import pytest
@@ -1892,7 +1893,7 @@ def test_phase_abc_market_board_news_and_warm_obsidian_ui(client: TestClient):
     for tab_lbl in ("<span>自選</span>", "<span>行情</span>", "<span>挖寶</span>", "<span>新聞</span>", "<span>設定</span>"):
         assert tab_lbl in idx_html
     assert "#141413" in css_text and "#dfba76" in css_text and "detail-price-big" in css_text
-    assert 'PWA_VERSION = "v27"' in app_js and "chip-chaser-pwa-v27" in sw_js and "styles.css?v=27" in idx_html
+    assert 'PWA_VERSION = "v29"' in app_js and "chip-chaser-pwa-v29" in sw_js and "styles.css?v=29" in idx_html
     assert "renderMarket" in app_js and "layoutSquarifiedTreemap" in app_js and "renderNews" in app_js
     assert "data-swipe-watch" in app_js and "data-quick-star" not in app_js
     assert "btn-det-back" in app_js and "btn-det-alert" in app_js and "btn-det-star" in app_js
@@ -2026,11 +2027,155 @@ def test_monday_0905_realtime_opening_simulation(client: TestClient, monkeypatch
     ver_resp = client.get("/api/v1/app/version")
     assert ver_resp.status_code == 200
     ver_body = ver_resp.json()
-    assert ver_body["pwa_version"] == "v27" and ver_body["pwa_version_num"] == 27
+    assert ver_body["pwa_version"] == "v29" and ver_body["pwa_version_num"] == 29
     assert "no-store" in ver_resp.headers.get("cache-control", "")
-    assert client.get("/api/v1/health").json()["pwa_version"] == "v27"
+    assert client.get("/api/v1/health").json()["pwa_version"] == "v29"
     assert "checkAppVersionUpdate" in app_js and "openAppUpdateModal" in app_js and "升級至最新版本" in app_js
+
+    # 8. 驗證大股東週報改版：剔除零股 (exclude_odd_lots=true) 精準排除級距 1、移除 15 級距分佈並改為近 10 週大小股東持股明細＋VIP 持股人數
+    from datetime import date as _d
+    from database import SessionLocal
+    from models.entities import Stock as _Stock, WeeklyTDCCChip as _TDCC
+
+    with SessionLocal() as _db:
+        if not _db.query(_Stock).filter_by(stock_id="6191").first():
+            _db.add(_Stock(stock_id="6191", name="精成科", market="TWSE", industry="電子零組件業"))
+        _db.query(_TDCC).filter_by(stock_id="6191").delete()
+        for dt_v, h1, h2, h3, h15, p1, p2, p3, p15 in [
+            (_d(2026, 12, 18), 18000, 35000, 14706, 62, 0.30, 15.21, 20.00, 56.74),
+            (_d(2026, 12, 24), 17900, 34900, 14522, 64, 0.29, 15.10, 19.90, 57.00),
+        ]:
+            _db.add_all([
+                _TDCC(stock_id="6191", data_date=dt_v, level=1, holders=h1, shares=1500000, ratio_pct=p1),
+                _TDCC(stock_id="6191", data_date=dt_v, level=2, holders=h2, shares=75000000, ratio_pct=p2),
+                _TDCC(stock_id="6191", data_date=dt_v, level=3, holders=h3, shares=100000000, ratio_pct=p3),
+                _TDCC(stock_id="6191", data_date=dt_v, level=15, holders=h15, shares=285000000, ratio_pct=p15),
+            ])
+        _db.commit()
+
+    c_inc = client.get("/api/v1/stocks/6191/chips?major_threshold_lots=1000&minor_threshold_lots=10&exclude_odd_lots=false").json()
+    c_exc = client.get("/api/v1/stocks/6191/chips?major_threshold_lots=1000&minor_threshold_lots=10&exclude_odd_lots=true").json()
+    assert c_exc["summary"]["minor_holders"] < c_inc["summary"]["minor_holders"]
+    assert c_inc["summary"]["minor_holders"] - c_exc["summary"]["minor_holders"] == 17900
+    assert c_exc["history"][-1]["total_holders"] < c_inc["history"][-1]["total_holders"]
+    assert "最新集保 15 級距分佈" not in app_js
+    assert "近 10 週大小股東持股明細" in app_js and "剔除零股" in app_js and "data-maj-tbl" in app_js
     cache_service.clear()
+
+
+def test_email_otp_verification_and_strict_validation(client: TestClient, monkeypatch):
+    """驗證 Email 註冊嚴格格式檢核、6 位數信箱驗證碼（未驗證不可登入）、60 秒重發冷卻，以及 Google 登入免驗證碼。"""
+    import config as cfg_mod
+    import services.auth_service as auth_svc
+
+    sent_codes: list[tuple[str, str]] = []
+
+    def fake_send_email(to_email: str, code: str, display_name: str = "") -> str:
+        sent_codes.append((to_email, code))
+        return "mock_resend"
+
+    monkeypatch.setenv("CHIP_EMAIL_VERIFICATION_REQUIRED", "true")
+    cfg_mod.get_settings.cache_clear()
+    monkeypatch.setattr(auth_svc, "send_verification_email", fake_send_email)
+
+    try:
+        # 1. 不合法信箱、拼錯網域、拋棄式信箱必須直接跳出中文提醒並拒絕註冊
+        for bad_email, expect_kw in [
+            ("not-an-email", "@"),
+            ("abc..def@gmail.com", "點號"),
+            ("tester@gamil.com", "gmail.com"),
+            ("tester@mailinator.com", "臨時"),
+            ("tester@domain.123", "網域"),
+        ]:
+            r_bad = client.post(
+                "/api/v1/auth/register",
+                json={"email": bad_email, "password": "Password123", "display_name": "Bad", "accepted_disclaimer": True},
+            )
+            assert r_bad.status_code == 400, f"{bad_email} should be rejected, got {r_bad.status_code}: {r_bad.text}"
+            assert expect_kw in r_bad.json()["detail"]
+
+        # 2. 合法信箱註冊 -> 不可直接核發 access_token，必須寄出 6 位數驗證碼並進入待驗證狀態
+        target_email = "otp.tester@gmail.com"
+        r_reg = client.post(
+            "/api/v1/auth/register",
+            json={"email": target_email, "password": "Password123", "display_name": "OTP測試員", "accepted_disclaimer": True},
+        )
+        assert r_reg.status_code == 200, r_reg.text
+        reg_j = r_reg.json()
+        assert reg_j["requires_email_verification"] is True
+        assert "access_token" not in reg_j
+        assert len(sent_codes) == 1 and sent_codes[0][0] == target_email and len(sent_codes[0][1]) == 6
+        otp_code = sent_codes[0][1]
+
+        # 3. 尚未驗證前嘗試密碼登入 -> 強制阻擋（HTTP 403 + EMAIL_NOT_VERIFIED:）
+        r_login_blocked = client.post(
+            "/api/v1/auth/login",
+            json={"email": target_email, "password": "Password123"},
+        )
+        assert r_login_blocked.status_code == 403
+        assert r_login_blocked.json()["detail"].startswith("EMAIL_NOT_VERIFIED:")
+
+        # 4. 60 秒冷卻內重寄驗證碼 -> 回 429 防濫發
+        r_resend_fast = client.post("/api/v1/auth/resend-verification", json={"email": target_email})
+        assert r_resend_fast.status_code == 429
+
+        # 5. 輸入錯誤驗證碼 -> 400 並扣減剩餘次數
+        r_wrong = client.post("/api/v1/auth/verify-email", json={"email": target_email, "code": "000000" if otp_code != "000000" else "999999"})
+        assert r_wrong.status_code == 400
+        assert "不正確" in r_wrong.json()["detail"]
+
+        # 6. 輸入正確 6 位數驗證碼 -> 正式啟用帳號並核發 JWT，之後密碼登入立即放行
+        r_ok = client.post("/api/v1/auth/verify-email", json={"email": target_email, "code": otp_code})
+        assert r_ok.status_code == 200, r_ok.text
+        ok_j = r_ok.json()
+        assert ok_j["access_token"]
+        assert ok_j["user"]["email"] == target_email
+        assert ok_j["user"]["email_verified"] is True
+
+        r_login_ok = client.post("/api/v1/auth/login", json={"email": target_email, "password": "Password123"})
+        assert r_login_ok.status_code == 200 and r_login_ok.json()["access_token"]
+
+        # 7. Google 帳號登入免驗證碼直接啟用
+        monkeypatch.setenv("CHIP_GOOGLE_CLIENT_ID", "test-google-client-id.apps.googleusercontent.com")
+        cfg_mod.get_settings.cache_clear()
+
+        class _FakeResp:
+            status_code = 200
+
+            def json(self):
+                return {
+                    "aud": "test-google-client-id.apps.googleusercontent.com",
+                    "sub": "google-sub-otp-bypass",
+                    "email": "google.direct@gmail.com",
+                    "email_verified": "true",
+                    "name": "Google直登測試",
+                    "picture": "",
+                }
+
+        orig_client_get = auth_svc.httpx.Client.get
+
+        def _selective_get(self, url, *a, **kw):
+            if "googleapis.com" in str(url):
+                return _FakeResp()
+            return orig_client_get(self, url, *a, **kw)
+
+        monkeypatch.setattr(auth_svc.httpx.Client, "get", _selective_get)
+        r_google = client.post(
+            "/api/v1/auth/google",
+            json={"id_token": "fake.google.jwt.token.for.testing.123456", "accepted_disclaimer": True},
+        )
+        assert r_google.status_code == 200, r_google.text
+        assert r_google.json()["access_token"]
+        assert r_google.json()["user"]["email_verified"] is True
+
+        # 8. 前端 app.js 檢核與驗證碼流程檢查
+        app_js = client.get("/app/app.js").text
+        assert "validateClientEmail" in app_js
+        assert "/auth/verify-email" in app_js and "/auth/resend-verification" in app_js
+        assert "EMAIL_NOT_VERIFIED:" in app_js
+    finally:
+        monkeypatch.setenv("CHIP_EMAIL_VERIFICATION_REQUIRED", "false")
+        cfg_mod.get_settings.cache_clear()
 
 
 

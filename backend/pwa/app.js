@@ -99,7 +99,7 @@
   let lastLiveTradeDate = "";
   let tabRenderSeq = 0; // 全域分頁切換序號，徹底杜絕慢回應覆蓋新分頁
 
-  const PWA_VERSION = "v27";
+  const PWA_VERSION = "v29";
   const parsePwaVerNum = (v) => {
     const m = String(v || "").match(/(\d+)/);
     return m ? Number(m[1]) : 0;
@@ -197,7 +197,7 @@
     watchlistSort: { key: null, dir: "desc" },
     thresholds: auth.user?.preferences?.thresholds || loadJSON(thrKeyFor(), { "2330": { major: 1000, minor: 10 } }),
     kline: { interval: "1d", minutePick: "60m", adjusted: false },
-    majorChart: { fixedScale: false, days: 240 },
+    majorChart: { fixedScale: false, days: 240, tableTab: "ratio", excludeOddLots: true },
     brokerDaily: { days: 1 },
     brokerMF: { topN: 3 },
     fundUI: { revMode: "month", revYear: null, earnMode: "quarter", earnMetric: "eps", divTab: "yield" },
@@ -520,12 +520,233 @@
     }
   }
 
+  const CLIENT_EMAIL_TYPOS = {
+    "gamil.com": "gmail.com",
+    "gnail.com": "gmail.com",
+    "gmial.com": "gmail.com",
+    "gmal.com": "gmail.com",
+    "gmail.con": "gmail.com",
+    "gmail.co": "gmail.com",
+    "yaho.com": "yahoo.com",
+    "yaho.com.tw": "yahoo.com.tw",
+    "yahoo.con": "yahoo.com",
+    "hotmial.com": "hotmail.com",
+    "outlok.com": "outlook.com",
+    "iclod.com": "icloud.com"
+  };
+
+  const CLIENT_DISPOSABLE_DOMAINS = new Set([
+    "mailinator.com", "guerrillamail.com", "10minutemail.com", "tempmail.com",
+    "temp-mail.org", "yopmail.com", "sharklasers.com", "trashmail.com",
+    "throwawaymail.com", "getnada.com", "dispostable.com", "maildrop.cc",
+    "fakeinbox.com", "example.com", "example.org", "example.net", "test.com"
+  ]);
+
+  function validateClientEmail(raw) {
+    const email = String(raw || "").trim().toLowerCase();
+    if (!email) return { ok: false, message: "請輸入電子信箱" };
+    if (/\s/.test(email)) return { ok: false, message: "電子信箱不可包含空白字元" };
+    if (email.length > 254 || (email.match(/@/g) || []).length !== 1) {
+      return { ok: false, message: "電子信箱格式不正確，請確認包含單一「@」符號" };
+    }
+    const [local, domain] = email.split("@");
+    if (!local || local.length > 64 || local.startsWith(".") || local.endsWith(".") || local.includes("..")) {
+      return { ok: false, message: "信箱帳號名稱不合法（不可開頭/結尾或連續為點號）" };
+    }
+    if (!/^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+$/i.test(local)) {
+      return { ok: false, message: "信箱帳號包含不合法字元，請重新輸入" };
+    }
+    if (!domain || !domain.includes(".") || domain.startsWith(".") || domain.endsWith(".") || domain.includes("..")) {
+      return { ok: false, message: "信箱網域名稱不完整（例如需為 name@gmail.com）" };
+    }
+    const labels = domain.split(".");
+    const tld = labels[labels.length - 1];
+    if (tld.length < 2 || !/^[a-z]{2,24}$/i.test(tld)) {
+      return { ok: false, message: `信箱網域結尾（.${tld}）不合法，請檢查是否拼錯` };
+    }
+    for (const lb of labels) {
+      if (!lb || lb.length > 63 || lb.startsWith("-") || lb.endsWith("-") || !/^[a-z0-9-]+$/i.test(lb)) {
+        return { ok: false, message: "信箱網域名稱包含不合法字元，請重新確認" };
+      }
+    }
+    if (CLIENT_EMAIL_TYPOS[domain]) {
+      return { ok: false, message: `信箱網域「${domain}」疑似拼錯，請問是否要輸入「${local}@${CLIENT_EMAIL_TYPOS[domain]}」？` };
+    }
+    if (CLIENT_DISPOSABLE_DOMAINS.has(domain)) {
+      return { ok: false, message: "不支援臨時／拋棄式信箱，請改用常用真實電子信箱註冊" };
+    }
+    return { ok: true, email };
+  }
+
   function openAuthModal(defaultMode = "login") {
     let mode = defaultMode;
     let agreed = Boolean(loadJSON(DISCLAIMER_KEY, "") === DISCLAIMER_VERSION && mode === "login");
+    let pendingEmail = "";
+    let verifyBanner = "";
+    let resendRemain = 0;
+    let resendTimer = null;
+
+    const stopResendTimer = () => {
+      if (resendTimer) {
+        clearInterval(resendTimer);
+        resendTimer = null;
+      }
+    };
+
+    const startResendCooldown = (sec = 60) => {
+      stopResendTimer();
+      resendRemain = Math.max(0, Number(sec) || 0);
+      const syncResendBtn = () => {
+        const btn = $("#btn-auth-resend");
+        if (!btn) {
+          stopResendTimer();
+          return;
+        }
+        if (resendRemain > 0) {
+          btn.disabled = true;
+          btn.style.opacity = "0.55";
+          btn.textContent = `重新寄送驗證碼（${resendRemain}s）`;
+        } else {
+          btn.disabled = false;
+          btn.style.opacity = "1";
+          btn.textContent = "重新寄送 6 位數驗證碼";
+          stopResendTimer();
+        }
+      };
+      syncResendBtn();
+      if (resendRemain > 0) {
+        resendTimer = setInterval(() => {
+          resendRemain -= 1;
+          syncResendBtn();
+        }, 1000);
+      }
+    };
 
     const draw = () => {
       clearTimeout(gsiRetryTimer);
+      stopResendTimer();
+
+      if (mode === "verify") {
+        openModal("信箱驗證｜啟用帳號", `
+          <div style="display:grid;gap:12px">
+            <div style="background:rgba(223,186,118,0.12);border:1px solid rgba(223,186,118,0.4);border-radius:10px;padding:12px;font-size:13px;line-height:1.55">
+              <div style="font-weight:700;color:var(--gold);margin-bottom:4px">✉️ 請至電子信箱收取 6 位數驗證碼</div>
+              <div>驗證信已寄送至：<strong class="mono" style="color:var(--text)">${esc(pendingEmail)}</strong></div>
+              <div class="sub" style="font-size:12px;margin-top:4px">${esc(verifyBanner || "請於 10 分鐘內輸入信中 6 位數驗證碼，完成驗證後即可正式登入使用。（若未看到請檢查垃圾郵件／促銷匣）")}</div>
+            </div>
+
+            <div style="display:grid;gap:6px">
+              <label for="auth-otp-code" style="font-size:12px;color:var(--text-sub)">6 位數數字驗證碼</label>
+              <input id="auth-otp-code" class="input mono" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="請輸入 6 位數驗證碼" style="text-align:center;font-size:24px;letter-spacing:8px;font-weight:700;padding:12px" />
+            </div>
+
+            <div id="auth-verify-err" class="up" style="font-size:12px;display:none;line-height:1.45"></div>
+            <button id="btn-auth-verify-submit" class="btn-primary" style="padding:12px;font-size:15px;font-weight:700">確認驗證碼並啟用帳號</button>
+
+            <div style="display:flex;gap:8px">
+              <button id="btn-auth-resend" type="button" class="btn-ghost" style="flex:1;padding:10px;font-size:13px">重新寄送 6 位數驗證碼</button>
+              <button id="btn-auth-back-reg" type="button" class="btn-ghost" style="padding:10px 12px;font-size:13px">更改信箱</button>
+            </div>
+
+            <div class="sub" style="font-size:11px;text-align:center">提示：改用 Google 帳號登入可免收驗證碼立即使用</div>
+          </div>
+        `);
+
+        const otpInput = $("#auth-otp-code");
+        const verifyErr = $("#auth-verify-err");
+        const verifyBtn = $("#btn-auth-verify-submit");
+        const resendBtn = $("#btn-auth-resend");
+        const backBtn = $("#btn-auth-back-reg");
+
+        if (otpInput) {
+          otpInput.oninput = () => {
+            otpInput.value = otpInput.value.replace(/\D/g, "").slice(0, 6);
+            if (verifyErr) verifyErr.style.display = "none";
+          };
+          setTimeout(() => otpInput.focus(), 80);
+        }
+
+        const submitOtp = async () => {
+          const code = (otpInput?.value || "").replace(/\D/g, "").trim();
+          if (verifyErr) verifyErr.style.display = "none";
+          if (!/^\d{6}$/.test(code)) {
+            if (verifyErr) {
+              verifyErr.textContent = "請輸入信箱收到的完整 6 位數數字驗證碼";
+              verifyErr.style.display = "block";
+            }
+            showToast("請輸入 6 位數驗證碼");
+            return;
+          }
+          if (verifyBtn) {
+            verifyBtn.disabled = true;
+            verifyBtn.textContent = "驗證中...";
+          }
+          try {
+            const res = await apiFetch("/auth/verify-email", {
+              method: "POST",
+              body: JSON.stringify({ email: pendingEmail, code })
+            });
+            stopResendTimer();
+            setAuthSession(res.access_token, res.user);
+            closeModal();
+            showToast(`✅ 信箱驗證成功！歡迎 ${res.user.display_name}（免費版已啟用）`);
+            switchTab(state.tab);
+          } catch (err) {
+            if (verifyErr) {
+              verifyErr.textContent = err.message || "驗證失敗，請確認驗證碼是否正確";
+              verifyErr.style.display = "block";
+            }
+          } finally {
+            if (verifyBtn && document.body.contains(verifyBtn)) {
+              verifyBtn.disabled = false;
+              verifyBtn.textContent = "確認驗證碼並啟用帳號";
+            }
+          }
+        };
+
+        if (verifyBtn) verifyBtn.onclick = submitOtp;
+        if (otpInput) {
+          otpInput.onkeydown = (ev) => {
+            if (ev.key === "Enter") submitOtp();
+          };
+        }
+
+        if (resendBtn) {
+          resendBtn.onclick = async () => {
+            if (resendRemain > 0) return;
+            if (verifyErr) verifyErr.style.display = "none";
+            resendBtn.disabled = true;
+            resendBtn.textContent = "寄送中...";
+            try {
+              const res = await apiFetch("/auth/resend-verification", {
+                method: "POST",
+                body: JSON.stringify({ email: pendingEmail })
+              });
+              showToast(res.message || "已重新寄送驗證碼至您的信箱");
+              startResendCooldown(res.resend_cooldown_seconds || 60);
+            } catch (err) {
+              if (verifyErr) {
+                verifyErr.textContent = err.message || "重新寄送失敗";
+                verifyErr.style.display = "block";
+              }
+              resendBtn.disabled = false;
+              resendBtn.textContent = "重新寄送 6 位數驗證碼";
+            }
+          };
+        }
+
+        if (backBtn) {
+          backBtn.onclick = () => {
+            stopResendTimer();
+            mode = "register";
+            draw();
+          };
+        }
+
+        if (resendRemain > 0) startResendCooldown(resendRemain);
+        return;
+      }
+
       const requireConsent = mode === "register" || !agreed;
       openModal(mode === "register" ? "首次註冊《籌碼追追追》" : "登入《籌碼追追追》", `
         <div style="display:grid;gap:10px">
@@ -534,7 +755,7 @@
             <button class="seg-btn ${mode === "register" ? "active" : ""}" data-auth-m="register">第一次註冊</button>
           </div>
           <div style="background:rgba(245,181,46,0.1);border:1px solid rgba(245,181,46,0.3);border-radius:10px;padding:8px 10px;font-size:11px;line-height:1.45">
-            🎁 免費註冊即享：5 檔台股權值股看盤、個人專屬到價通知、即時分時／K 線與 16 項挖寶排行。<span class="sub">（自建自選股與進階策略為 VIP 專屬功能）</span>
+            🎁 免費註冊即享：5 檔台股權值股看盤、個人專屬到價通知、即時分時／K 線與 16 項挖寶排行。<span class="sub">（Email 註冊需收信箱驗證碼才可啟用；Google 登入免驗證碼）</span>
           </div>
 
           <div id="auth-disclaimer-box" style="background:var(--bg-elevated);border:1px solid var(--border);border-radius:10px;padding:10px;max-height:140px;overflow-y:auto;-webkit-overflow-scrolling:touch">
@@ -547,7 +768,7 @@
 
           <div style="display:flex;align-items:center;gap:8px;margin:2px 0">
             <div style="flex:1;height:1px;background:var(--border)"></div>
-            <span class="sub" style="font-size:11px">使用 Google 帳號快速登入</span>
+            <span class="sub" style="font-size:11px">使用 Google 帳號快速登入（免收驗證碼）</span>
             <div style="flex:1;height:1px;background:var(--border)"></div>
           </div>
 
@@ -562,15 +783,16 @@
 
           <div style="display:flex;align-items:center;gap:8px;margin:2px 0">
             <div style="flex:1;height:1px;background:var(--border)"></div>
-            <span class="sub" style="font-size:11px">或使用 Email 帳號${mode === "register" ? "註冊" : "登入"}</span>
+            <span class="sub" style="font-size:11px">或使用 Email 帳號${mode === "register" ? "註冊（需收驗證碼）" : "登入"}</span>
             <div style="flex:1;height:1px;background:var(--border)"></div>
           </div>
 
           ${mode === "register" ? `<input id="auth-name" class="input" placeholder="顯示暱稱（選填）" />` : ""}
-          <input id="auth-email" class="input" type="email" autocomplete="email" placeholder="電子信箱（Email）" />
+          <input id="auth-email" class="input" type="email" autocomplete="email" value="${esc(pendingEmail)}" placeholder="電子信箱（例如 name@gmail.com）" />
+          <div id="auth-email-hint" class="up" style="font-size:11px;display:none;margin-top:-6px;line-height:1.4"></div>
           <input id="auth-pass" class="input" type="password" autocomplete="${mode === "register" ? "new-password" : "current-password"}" placeholder="密碼（至少 6 碼）" />
-          <div id="auth-err" class="up" style="font-size:12px;display:none"></div>
-          <button id="auth-submit" class="btn-primary" style="${mode === "register" && !agreed ? "opacity:0.55" : ""}">${mode === "register" ? "同意條款並建立免費帳號" : "登入帳號"}</button>
+          <div id="auth-err" class="up" style="font-size:12px;display:none;line-height:1.45"></div>
+          <button id="auth-submit" class="btn-primary" style="${mode === "register" && !agreed ? "opacity:0.55" : ""}">${mode === "register" ? "同意條款並寄送驗證碼" : "登入帳號"}</button>
 
           <button id="btn-guest-continue" class="gold-link" style="padding:4px 0;font-size:12px;color:var(--text-sub)">先以免費訪客身分體驗</button>
         </div>
@@ -581,9 +803,38 @@
       });
       $("#btn-guest-continue").onclick = () => {
         clearTimeout(gsiRetryTimer);
+        stopResendTimer();
         sessionStorage.setItem("chip_guest_ok", "1");
         closeModal();
       };
+
+      const emailInput = $("#auth-email");
+      const emailHint = $("#auth-email-hint");
+      const checkEmailLive = (showWhenEmpty = false) => {
+        if (!emailInput || !emailHint) return { ok: true };
+        const raw = emailInput.value.trim();
+        if (!raw && !showWhenEmpty) {
+          emailHint.style.display = "none";
+          emailInput.style.borderColor = "";
+          return { ok: false, message: "請輸入電子信箱" };
+        }
+        const v = validateClientEmail(raw);
+        if (!v.ok) {
+          emailHint.textContent = `⚠️ ${v.message}`;
+          emailHint.style.display = "block";
+          emailInput.style.borderColor = "var(--up)";
+        } else {
+          emailHint.style.display = "none";
+          emailInput.style.borderColor = "rgba(34,197,94,0.6)";
+        }
+        return v;
+      };
+      if (emailInput) {
+        emailInput.onblur = () => checkEmailLive(false);
+        emailInput.oninput = () => {
+          if (emailHint && emailHint.style.display === "block") checkEmailLive(false);
+        };
+      }
 
       const syncConsentVisual = () => {
         const wrap = $("#auth-agree-wrap");
@@ -688,16 +939,40 @@
       }
 
       $("#auth-submit").onclick = async () => {
-        const email = ($("#auth-email")?.value || "").trim();
+        const rawEmail = ($("#auth-email")?.value || "").trim();
         const password = $("#auth-pass")?.value || "";
         const display_name = ($("#auth-name")?.value || "").trim();
         const errEl = $("#auth-err");
+        const submitBtn = $("#auth-submit");
         errEl.style.display = "none";
+
+        const ev = checkEmailLive(true);
+        if (!ev.ok) {
+          errEl.textContent = ev.message;
+          errEl.style.display = "block";
+          showToast(ev.message);
+          $("#auth-email")?.focus();
+          return;
+        }
+        const email = ev.email;
+
+        if (password.length < 6) {
+          errEl.textContent = "密碼長度至少需要 6 個字元";
+          errEl.style.display = "block";
+          showToast("密碼至少 6 碼");
+          return;
+        }
         if ((mode === "register" || requireConsent) && !agreed) {
           errEl.textContent = "請先詳閱並勾選同意《使用者服務條款暨投資風險免責同意書》";
           errEl.style.display = "block";
           showToast("請先勾選同意免責同意書");
           return;
+        }
+
+        const origLabel = submitBtn?.textContent || "";
+        if (submitBtn) {
+          submitBtn.disabled = true;
+          submitBtn.textContent = mode === "register" ? "驗證信寄送中..." : "登入中...";
         }
         try {
           if (agreed) saveJSON(DISCLAIMER_KEY, DISCLAIMER_VERSION);
@@ -706,13 +981,37 @@
             method: "POST",
             body: JSON.stringify({ email, password, display_name, accepted_disclaimer: agreed })
           });
+          if (res.requires_email_verification) {
+            pendingEmail = res.email || email;
+            verifyBanner = res.message || `已寄送 6 位數驗證碼至 ${pendingEmail}，請至信箱查收並於 10 分鐘內完成驗證`;
+            resendRemain = Number(res.resend_cooldown_seconds || 60);
+            mode = "verify";
+            showToast("✉️ 驗證碼已寄出，請至信箱查收");
+            draw();
+            return;
+          }
           setAuthSession(res.access_token, res.user);
           closeModal();
           showToast(`歡迎 ${res.user.display_name}！（免費版已啟用）`);
           switchTab(state.tab);
         } catch (err) {
-          errEl.textContent = err.message || "登入失敗";
+          const msg = String(err?.message || "登入失敗");
+          if (msg.startsWith("EMAIL_NOT_VERIFIED:")) {
+            pendingEmail = email;
+            verifyBanner = msg.replace(/^EMAIL_NOT_VERIFIED:/, "").trim() || "此信箱尚未完成驗證，請輸入信箱收到的 6 位數驗證碼或點「重新寄送驗證碼」";
+            resendRemain = 0;
+            mode = "verify";
+            showToast("請先完成信箱 6 位數驗證碼驗證");
+            draw();
+            return;
+          }
+          errEl.textContent = msg;
           errEl.style.display = "block";
+        } finally {
+          if (submitBtn && document.body.contains(submitBtn)) {
+            submitBtn.disabled = false;
+            submitBtn.textContent = origLabel;
+          }
         }
       };
 
@@ -3409,30 +3708,102 @@
     ChipCharts.mountLinkedKLineChart($("#kl-canvas"), res.bars, subPanels, $("#kl-header"));
   }
 
-  // ---- 4-3. 大股東週報（6x6 彈性張數選擇＋近 1 年官方完整 51 週雙圖同步十字線） ----
+  // ---- 4-3. 大股東週報（6x6 彈性張數選擇＋雙圖同步十字線＋近 10 週大小股東持股明細＆VIP 持股人數） ----
   async function renderSubMajorWeekly(body, sid) {
     const thr = getThr(sid);
     const majorOpts = [100, 200, 400, 600, 800, 1000];
     const minorOpts = [10, 20, 30, 40, 50, 100];
     const reqDays = state.majorChart.days || 240;
+    const exclOdd = state.majorChart.excludeOddLots !== false;
+    const isVipUser = Boolean(state.isVIP || auth.user?.is_super_admin);
+    if (state.majorChart.tableTab === "holders" && !isVipUser) {
+      state.majorChart.tableTab = "ratio";
+    }
+    const activeTab = state.majorChart.tableTab || "ratio";
 
-    body.innerHTML = `<div class="loading-box"><div class="spinner"></div>載入近 1 年官方集保大股東週報（1～15 級距）...</div>`;
+    body.innerHTML = `<div class="loading-box"><div class="spinner"></div>載入近 1 年官方集保大股東週報...</div>`;
 
     // 併發同時拉取 aligned 與 chips（冷門股由後端 0ms 背景補齊 52 週 TDCC，前端先秒顯既有歷史並在 4.5 秒後靜默刷新！）
     const [aligned, chips] = await Promise.all([
-      apiFetch(`/stocks/${sid}/charts/aligned?major_threshold_lots=${thr.major}&minor_threshold_lots=${thr.minor}&days=${reqDays}`),
-      apiFetch(`/stocks/${sid}/chips?major_threshold_lots=${thr.major}&minor_threshold_lots=${thr.minor}`)
+      apiFetch(`/stocks/${sid}/charts/aligned?major_threshold_lots=${thr.major}&minor_threshold_lots=${thr.minor}&days=${reqDays}&exclude_odd_lots=${exclOdd}`),
+      apiFetch(`/stocks/${sid}/chips?major_threshold_lots=${thr.major}&minor_threshold_lots=${thr.minor}&exclude_odd_lots=${exclOdd}`)
     ]);
     const isBackfilling = Boolean(aligned._backfilling || chips._backfilling);
 
-    const sum = chips.summary;
-    const levelsHtml = (chips.levels || []).slice().reverse().map((l) => `
-      <div class="level-row">
-        <span style="width:74px" class="sub">${esc(l.label)}</span>
-        <div class="level-track"><div class="level-fill" style="width:${Math.min(100, l.ratio_pct)}%;background:${l.is_major ? "var(--gold)" : (l.is_minor ? "var(--blue)" : "#64748b")}"></div></div>
-        <span class="mono" style="width:42px;text-align:right">${l.ratio_pct.toFixed(1)}%</span>
-      </div>
-    `).join("");
+    // 整理近 10 週（最新週在最上方）並計算與前一週之比例／人數增減
+    const histAll = chips.history || [];
+    const recent10 = [];
+    for (let i = histAll.length - 1; i >= 0 && recent10.length < 10; i--) {
+      const cur = histAll[i];
+      const prev = i > 0 ? histAll[i - 1] : null;
+      recent10.push({
+        dateLabel: String(cur.data_date || "").slice(5).replace("-", "/"),
+        majorRatio: Number(cur.major_ratio_pct || 0),
+        majorRatioWow: prev ? Number((cur.major_ratio_pct - prev.major_ratio_pct).toFixed(2)) : 0,
+        majorHolders: Number(cur.major_holders || 0),
+        majorHoldersWow: prev ? (cur.major_holders - prev.major_holders) : 0,
+        minorRatio: Number(cur.minor_ratio_pct || 0),
+        minorRatioWow: prev ? Number((cur.minor_ratio_pct - prev.minor_ratio_pct).toFixed(2)) : 0,
+        minorHolders: Number(cur.minor_holders || 0),
+        minorHoldersWow: prev ? (cur.minor_holders - prev.minor_holders) : 0,
+        totalHolders: Number(cur.total_holders || 0),
+        totalHoldersWow: prev ? (cur.total_holders - prev.total_holders) : 0
+      });
+    }
+
+    const fmtWowInt = (v) => (v > 0 ? `+${v.toLocaleString()}` : (v < 0 ? v.toLocaleString() : "+0"));
+    const wowCls = (v) => (v > 0.0001 ? "up" : (v < -0.0001 ? "down" : "flat"));
+
+    const buildTableHtml = () => {
+      if (!recent10.length) {
+        return '<div class="frameless-block sub" style="text-align:center;padding:24px">該股尚無集保週報紀錄（週五盤後自動更新全市場集保資料）</div>';
+      }
+      if (state.majorChart.tableTab === "holders") {
+        return `
+          <div class="data-table-head" style="grid-template-columns:22% 24% 27% 27%;text-align:right;line-height:1.35">
+            <span style="text-align:left">日期</span>
+            <span>大股東<br/>持股人數</span>
+            <span>小股東<br/>持股人數</span>
+            <span>股東<br/>總人數</span>
+          </div>
+          ${recent10.map((r) => `
+            <div class="data-table-row mono" style="grid-template-columns:22% 24% 27% 27%;padding:12px 14px">
+              <span style="font-size:16px;color:var(--text)">${esc(r.dateLabel)}</span>
+              <div style="text-align:right;line-height:1.3">
+                <div style="font-size:18px;font-weight:700" class="${r.majorHoldersWow === 0 ? "" : wowCls(r.majorHoldersWow)}">${r.majorHolders.toLocaleString()}</div>
+                <div style="font-size:13px;margin-top:2px" class="${wowCls(r.majorHoldersWow)}">${fmtWowInt(r.majorHoldersWow)}</div>
+              </div>
+              <div style="text-align:right;line-height:1.3">
+                <div style="font-size:18px;font-weight:700" class="${r.minorHoldersWow === 0 ? "" : wowCls(r.minorHoldersWow)}">${r.minorHolders.toLocaleString()}</div>
+                <div style="font-size:13px;margin-top:2px" class="${wowCls(r.minorHoldersWow)}">${fmtWowInt(r.minorHoldersWow)}</div>
+              </div>
+              <div style="text-align:right;line-height:1.3">
+                <div style="font-size:18px;font-weight:700" class="${r.totalHoldersWow === 0 ? "" : wowCls(r.totalHoldersWow)}">${r.totalHolders.toLocaleString()}</div>
+                <div style="font-size:13px;margin-top:2px" class="${wowCls(r.totalHoldersWow)}">${fmtWowInt(r.totalHoldersWow)}</div>
+              </div>
+            </div>
+          `).join("")}
+        `;
+      }
+      return `
+        <div class="data-table-head" style="grid-template-columns:18% 22% 22% 18% 20%;text-align:right;line-height:1.35">
+          <span style="text-align:left">日期</span>
+          <span>大股東<br/>持股比例(%)</span>
+          <span>大股東<br/>持股變動(%)</span>
+          <span>大股東<br/>持股人數</span>
+          <span>小股東<br/>持股比例(%)</span>
+        </div>
+        ${recent10.map((r) => `
+          <div class="data-table-row mono" style="grid-template-columns:18% 22% 22% 18% 20%;padding:13px 14px;font-size:16.5px">
+            <span style="color:var(--text)">${esc(r.dateLabel)}</span>
+            <span style="text-align:right;font-weight:700" class="${r.majorRatioWow === 0 ? "" : wowCls(r.majorRatioWow)}">${r.majorRatio.toFixed(2)}</span>
+            <span style="text-align:right;font-weight:700" class="${wowCls(r.majorRatioWow)}">${fmtSigned(r.majorRatioWow, 2)}</span>
+            <span style="text-align:right;font-weight:700" class="${wowCls(r.majorHoldersWow)}">${r.majorHolders.toLocaleString()}</span>
+            <span style="text-align:right;font-weight:700" class="${r.minorRatioWow === 0 ? "" : wowCls(r.minorRatioWow)}">${r.minorRatio.toFixed(2)}</span>
+          </div>
+        `).join("")}
+      `;
+    };
 
     body.innerHTML = `
       <div class="thr-bar">
@@ -3456,26 +3827,20 @@
         <div id="dual-chip-canvas"></div>
       </div>
 
-      ${sum ? `
-        <div class="frameless-block">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
-            <strong style="font-size:16.5px">最新集保 15 級距分佈</strong>
-            <span class="mono" style="font-size:13px;color:var(--gold)">週更 ${sum.data_date}</span>
+      <div style="padding:16px 14px 10px">
+        <div style="text-align:center;font-size:16.5px;font-weight:700;color:var(--text-sub);margin-bottom:12px">近 10 週大小股東持股明細</div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px">
+          <div class="seg-bar" style="flex:1;max-width:280px">
+            <button class="seg-btn ${activeTab === "ratio" ? "active" : ""}" data-maj-tbl="ratio">持股比例</button>
+            <button class="seg-btn ${activeTab === "holders" ? "active" : ""}" data-maj-tbl="holders">持股人數 <sup class="gold" style="font-size:10px;font-style:italic;font-weight:800">VIP</sup></button>
           </div>
-          <div class="grid-2" style="margin-bottom:14px">
-            <div style="background:var(--bg-card);padding:11px 12px;border-radius:10px;border:1px solid var(--border)">
-              <div class="sub" style="font-size:13px">&gt;${sum.major_threshold_lots}張大股東</div>
-              <div class="mono" style="font-size:21px;font-weight:800;margin:2px 0">${sum.major_ratio_pct.toFixed(2)}%</div>
-              <div class="mono ${colorCls(sum.major_ratio_wow)}" style="font-size:13px">週變動 ${fmtSigned(sum.major_ratio_wow, 2, "%")}・${sum.major_holders.toLocaleString()}人</div>
-            </div>
-            <div style="background:var(--bg-card);padding:11px 12px;border-radius:10px;border:1px solid var(--border)">
-              <div class="sub" style="font-size:13px">&lt;${sum.minor_threshold_lots}張小股東</div>
-              <div class="mono" style="font-size:21px;font-weight:800;margin:2px 0">${sum.minor_ratio_pct.toFixed(2)}%</div>
-              <div class="mono ${colorCls(sum.minor_ratio_wow)}" style="font-size:13px">週變動 ${fmtSigned(sum.minor_ratio_wow, 2, "%")}・${sum.minor_holders.toLocaleString()}人</div>
-            </div>
-          </div>
-          ${levelsHtml}
-        </div>` : '<div class="frameless-block sub">該股尚無集保分散表紀錄（可於週五盤後執行 TDCC 排程更新全市場 1,700+ 檔）。</div>'}
+          <label class="ios-switch" style="flex-direction:column;align-items:center;gap:4px;font-size:12px">
+            <span>剔除零股</span>
+            <input id="chk-excl-odd" type="checkbox" ${exclOdd ? "checked" : ""} />
+          </label>
+        </div>
+      </div>
+      <div id="major-10w-table">${buildTableHtml()}</div>
     `;
 
     body.querySelectorAll("[data-set-maj]").forEach((b) => {
@@ -3485,6 +3850,33 @@
       b.onclick = () => { setThr(sid, { minor: Number(b.dataset.setMin) }); renderSubMajorWeekly(body, sid); };
     });
     $("#chk-fixed-scale").onchange = (e) => { state.majorChart.fixedScale = e.target.checked; renderSubMajorWeekly(body, sid); };
+    $("#chk-excl-odd").onchange = (e) => {
+      state.majorChart.excludeOddLots = e.target.checked;
+      renderSubMajorWeekly(body, sid);
+    };
+    body.querySelectorAll("[data-maj-tbl]").forEach((b) => {
+      b.onclick = () => {
+        const nextTab = b.dataset.majTbl;
+        if (nextTab === "holders" && !(state.isVIP || auth.user?.is_super_admin)) {
+          openModal("🔒 持股人數週變動明細（VIP 專屬）", `
+            <div style="display:grid;gap:12px;font-size:13.5px;line-height:1.6">
+              <div class="card" style="background:var(--gold-soft);border-color:rgba(223,186,118,0.45)">
+                <div class="gold" style="font-weight:800;margin-bottom:4px">大股東／小股東／總股東人數追蹤</div>
+                <div>升級 <strong>VIP 會員</strong> 即可切換檢視近 10 週大股東人數、小股東人數與股東總人數的每週增減變化（支援一鍵剔除零股），精準掌握籌碼集中度！</div>
+              </div>
+              <button id="btn-vip-holders-ok" type="button" class="btn-primary">我知道了</button>
+            </div>
+          `);
+          const okB = $("#btn-vip-holders-ok");
+          if (okB) okB.onclick = closeModal;
+          return;
+        }
+        state.majorChart.tableTab = nextTab;
+        body.querySelectorAll("[data-maj-tbl]").forEach((btn) => btn.classList.toggle("active", btn.dataset.majTbl === nextTab));
+        const tblBox = $("#major-10w-table");
+        if (tblBox) tblBox.innerHTML = buildTableHtml();
+      };
+    });
 
     ChipCharts.mountDualChipChart($("#dual-chip-canvas"), aligned.points, thr.major, thr.minor, state.majorChart.fixedScale);
     if (isBackfilling && !body.dataset.bfRetryMajor) {

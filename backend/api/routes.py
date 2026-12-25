@@ -73,8 +73,10 @@ from services.auth_service import (
     login_with_google_id_token,
     register_local_user,
     require_super_admin,
+    resend_local_email_code,
     serialize_user,
     update_free_permissions,
+    verify_local_email_code,
 )
 from services.auto_sync import maybe_trigger_daily_catchup, warm_ranking_cache
 from services.cache import cache_service
@@ -122,7 +124,7 @@ router = APIRouter()
 
 _PWA_VERSION_CACHE: dict[str, object] | None = None
 _PWA_RELEASE_NOTES = (
-    "開盤 09:00 即時走勢自動推進、盤中進行中日 K 棒、獨立行情四大分頁、護眼暖黑大字介面與新版本自動升級提醒"
+    "信箱註冊驗證碼安全防護、大股東週報近 10 週明細（支援剔除零股與 VIP 持股人數）與開盤即時走勢推進"
 )
 
 
@@ -208,6 +210,8 @@ def get_auth_config(db: Session = Depends(get_db)):
     return {
         "google_enabled": bool(settings.google_client_id),
         "google_client_id": settings.google_client_id,
+        "email_verification_required": bool(settings.email_verification_required),
+        "email_delivery_configured": bool(settings.resend_api_key or (settings.smtp_host and settings.smtp_user and settings.smtp_password)),
         "default_plan": "free",
         "vip_commerce_enabled": False,
         "free_permissions": get_free_permissions(db),
@@ -223,6 +227,23 @@ def auth_register(payload: dict, db: Session = Depends(get_db)):
         email=str(payload.get("email") or ""),
         password=str(payload.get("password") or ""),
         display_name=str(payload.get("display_name") or ""),
+    )
+
+
+@router.post("/auth/verify-email", tags=["Auth"])
+def auth_verify_email(payload: dict, db: Session = Depends(get_db)):
+    return verify_local_email_code(
+        db,
+        email=str(payload.get("email") or ""),
+        code=str(payload.get("code") or ""),
+    )
+
+
+@router.post("/auth/resend-verification", tags=["Auth"])
+def auth_resend_verification(payload: dict, db: Session = Depends(get_db)):
+    return resend_local_email_code(
+        db,
+        email=str(payload.get("email") or ""),
     )
 
 
@@ -831,6 +852,7 @@ def get_stock_aligned_chart(
     major_threshold_lots: int = Query(1000, ge=10, le=1000),
     minor_threshold_lots: int = Query(10, ge=1, le=100),
     days: int = Query(245, ge=10, le=260),
+    exclude_odd_lots: bool = Query(False),
     db: Session = Depends(get_db),
 ):
     if not db.query(Stock).filter_by(stock_id=stock_id).first():
@@ -843,7 +865,9 @@ def get_stock_aligned_chart(
             response.headers["X-History-Backfilling"] = "1"
     else:
         ensure_real_stock_history(db, stock_id, min_days=max(245, days), chips_scope="tdcc")
-    return compute_aligned_chart(db, stock_id, major_threshold_lots, minor_threshold_lots, days=days)
+    return compute_aligned_chart(
+        db, stock_id, major_threshold_lots, minor_threshold_lots, days=days, exclude_odd_lots=exclude_odd_lots
+    )
 
 
 @router.get("/stocks/{stock_id}/chips", response_model=StockChipDetailDTO, tags=["Chips"])
@@ -852,6 +876,7 @@ def get_stock_chips(
     response: Response,
     major_threshold_lots: int = Query(1000, ge=10, le=1000),
     minor_threshold_lots: int = Query(10, ge=1, le=100),
+    exclude_odd_lots: bool = Query(False),
     db: Session = Depends(get_db),
 ):
     if not db.query(Stock).filter_by(stock_id=stock_id).first():
@@ -861,7 +886,9 @@ def get_stock_chips(
             response.headers["X-History-Backfilling"] = "1"
     else:
         ensure_real_stock_history(db, stock_id, min_days=245, chips_scope="tdcc")
-    return compute_chip_detail(db, stock_id, major_threshold_lots, minor_threshold_lots)
+    return compute_chip_detail(
+        db, stock_id, major_threshold_lots, minor_threshold_lots, exclude_odd_lots=exclude_odd_lots
+    )
 
 
 @router.get("/stocks/{stock_id}/institutional", response_model=list[DailyInstitutionalDTO], tags=["Chips"])

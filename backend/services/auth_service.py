@@ -7,8 +7,12 @@ import json
 import logging
 import os
 import re
+import secrets
+import smtplib
+import socket
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
 from typing import Any
 import httpx
 from fastapi import HTTPException
@@ -20,8 +24,171 @@ from models.entities import SystemConfig, User
 logger = logging.getLogger(__name__)
 
 TOKEN_TTL_SECONDS = 30 * 24 * 3600  # 30 天有效
-EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+EMAIL_LOCAL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._%+-]{0,62}[A-Za-z0-9])?$")
+EMAIL_DOMAIN_RE = re.compile(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24}$")
+COMMON_DOMAIN_TYPOS: dict[str, str] = {
+    "gamil.com": "gmail.com",
+    "gnail.com": "gmail.com",
+    "gmial.com": "gmail.com",
+    "gmal.com": "gmail.com",
+    "gmaill.com": "gmail.com",
+    "gmail.co": "gmail.com",
+    "gmail.con": "gmail.com",
+    "gmail.cm": "gmail.com",
+    "yaho.com": "yahoo.com",
+    "yahoo.com.tw.": "yahoo.com.tw",
+    "yahoo.con": "yahoo.com",
+    "hotmial.com": "hotmail.com",
+    "hotmal.com": "hotmail.com",
+    "outlok.com": "outlook.com",
+    "iclod.com": "icloud.com",
+}
+BLOCKED_DISPOSABLE_DOMAINS: set[str] = {
+    "mailinator.com",
+    "tempmail.com",
+    "temp-mail.org",
+    "guerrillamail.com",
+    "10minutemail.com",
+    "yopmail.com",
+    "trashmail.com",
+    "sharklasers.com",
+    "throwawaymail.com",
+    "getnada.com",
+    "test.test",
+    "example.invalid",
+    "invalid.com",
+}
+OTP_EXPIRE_SECONDS = 600          # 驗證碼 10 分鐘有效
+OTP_RESEND_COOLDOWN_SECONDS = 60  # 重寄冷卻 60 秒
+OTP_MAX_ATTEMPTS = 5              # 單組驗證碼最多試錯 5 次
 GOOGLE_TOKENINFO_URL = "https://oauth2.googleapis.com/tokeninfo"
+RESEND_API_URL = "https://api.resend.com/emails"
+
+
+def validate_registration_email(email: str, *, check_dns: bool = False) -> str:
+    """嚴格檢核信箱格式、常見拼字錯誤、免洗信箱與網域有效性"""
+    raw = str(email or "").strip()
+    if not raw:
+        raise HTTPException(status_code=400, detail="請輸入電子信箱（Email）")
+    if any(ch.isspace() for ch in raw):
+        raise HTTPException(status_code=400, detail="信箱不可包含空白字元，請重新檢查")
+    if len(raw) > 254 or raw.count("@") != 1:
+        raise HTTPException(status_code=400, detail="信箱格式不正確，請輸入完整 Email（例如 name@gmail.com）")
+    local, domain = raw.split("@", 1)
+    domain_l = domain.lower()
+    if ".." in local or ".." in domain_l or not EMAIL_LOCAL_RE.match(local):
+        raise HTTPException(status_code=400, detail="信箱帳號名稱不合規定（不可含連續點號或特殊字元）")
+    if not EMAIL_DOMAIN_RE.match(domain_l):
+        raise HTTPException(status_code=400, detail="信箱網域格式不合規定（例如需為 @gmail.com、@yahoo.com.tw 等有效網域）")
+    if domain_l in COMMON_DOMAIN_TYPOS:
+        suggested = COMMON_DOMAIN_TYPOS[domain_l]
+        raise HTTPException(status_code=400, detail=f"信箱網域「{domain_l}」疑似拼字錯誤，請確認是否應為「{suggested}」")
+    if domain_l in BLOCKED_DISPOSABLE_DOMAINS:
+        raise HTTPException(status_code=400, detail="不支援使用臨時／免洗信箱註冊，請改用常用正式信箱或 Google 帳號登入")
+    if check_dns and domain_l not in ("example.com", "gmail.com", "yahoo.com", "yahoo.com.tw", "hotmail.com", "outlook.com", "icloud.com"):
+        try:
+            socket.getaddrinfo(domain_l, None)
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=f"查無信箱網域「{domain_l}」，請確認信箱是否輸入正確") from exc
+    return f"{local.lower()}@{domain_l}"
+
+
+def _hash_otp(email: str, code: str) -> str:
+    msg = f"otp::{email.strip().lower()}::{code.strip()}".encode("utf-8")
+    return hmac.new(_jwt_secret(), msg, hashlib.sha256).hexdigest()
+
+
+def send_verification_email(to_email: str, code: str, display_name: str = "") -> str:
+    """發送 6 位數信箱驗證碼（優先 Resend HTTPS API，其次 Gmail／一般 SMTP）"""
+    settings = get_settings()
+    subject = f"《籌碼追追追》會員註冊驗證碼：{code}"
+    greeting = f"{display_name} 您好，" if display_name else "您好，"
+    text_body = (
+        f"{greeting}\n\n"
+        f"歡迎註冊《籌碼追追追》台股籌碼看盤平台！\n"
+        f"您的 6 位數信箱驗證碼為：{code}\n\n"
+        f"請於 10 分鐘內回到 App 輸入驗證碼即可完成驗證並啟用帳號。\n"
+        f"若非您本人操作，請忽略此信件。\n"
+    )
+    html_body = f"""
+    <div style="font-family:-apple-system,BlinkMacSystemFont,'PingFang TC','Microsoft JhengHei',sans-serif;max-width:480px;margin:0 auto;background:#141413;color:#f5f4f0;padding:24px;border-radius:14px;border:1px solid #2e2c28">
+      <div style="color:#dfba76;font-size:18px;font-weight:800;margin-bottom:10px">《籌碼追追追》信箱驗證碼</div>
+      <p style="font-size:14px;line-height:1.6;color:#d6d3cd">{greeting}感謝註冊《籌碼追追追》！請於 <strong>10 分鐘內</strong> 在 App 畫面輸入以下 6 位數驗證碼完成驗證：</p>
+      <div style="margin:18px 0;padding:16px;text-align:center;background:#1f1e1b;border:1px solid #dfba76;border-radius:10px;font-size:32px;font-weight:900;letter-spacing:8px;color:#dfba76;font-family:monospace">{code}</div>
+      <p style="font-size:12px;color:#8f8c86;line-height:1.5">若非您本人申請註冊，請直接忽略本信件。</p>
+    </div>
+    """
+
+    # 1. Resend HTTPS API（最適合雲端 Render，443 埠永不被擋，免費額度 3,000 封/月）
+    if settings.resend_api_key:
+        from_addr = (settings.email_from or "籌碼追追追 <onboarding@resend.dev>").strip()
+        try:
+            with httpx.Client(timeout=12.0) as client:
+                r = client.post(
+                    RESEND_API_URL,
+                    headers={
+                        "Authorization": f"Bearer {settings.resend_api_key.strip()}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "from": from_addr,
+                        "to": [to_email],
+                        "subject": subject,
+                        "text": text_body,
+                        "html": html_body,
+                    },
+                )
+                if r.status_code in (200, 201):
+                    return "resend"
+                logger.warning("Resend email API returned %s: %s", r.status_code, r.text[:240])
+                raise HTTPException(status_code=502, detail="驗證信發送失敗（寄信服務回應異常），請稍後重試或改用 Google 帳號登入")
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.exception("Resend email send error: %s", exc)
+            raise HTTPException(status_code=502, detail="無法連線至寄信服務，請稍後重試或改用 Google 帳號登入") from exc
+
+    # 2. 標準 SMTP（支援 Gmail 應用程式密碼 smtp.gmail.com:465 SSL 或 587 STARTTLS）
+    if settings.smtp_host and settings.smtp_user and settings.smtp_password:
+        from_addr = (settings.email_from or settings.smtp_user).strip()
+        msg = EmailMessage()
+        msg["Subject"] = subject
+        msg["From"] = from_addr
+        msg["To"] = to_email
+        msg.set_content(text_body)
+        msg.add_alternative(html_body, subtype="html")
+        try:
+            if settings.smtp_use_tls or settings.smtp_port == 587:
+                with smtplib.SMTP(settings.smtp_host.strip(), int(settings.smtp_port), timeout=12) as srv:
+                    srv.ehlo()
+                    srv.starttls()
+                    srv.login(settings.smtp_user.strip(), settings.smtp_password.strip())
+                    srv.send_message(msg)
+            else:
+                with smtplib.SMTP_SSL(settings.smtp_host.strip(), int(settings.smtp_port), timeout=12) as srv:
+                    srv.login(settings.smtp_user.strip(), settings.smtp_password.strip())
+                    srv.send_message(msg)
+            return "smtp"
+        except Exception as exc:
+            logger.exception("SMTP email send error: %s", exc)
+            raise HTTPException(status_code=502, detail="驗證信寄送失敗（SMTP 連線異常），請確認信箱或改用 Google 帳號登入") from exc
+
+    raise HTTPException(
+        status_code=503,
+        detail="系統尚未設定信箱寄信服務（需設定 CHIP_RESEND_API_KEY 或 Gmail SMTP），請先使用上方「Google 帳號快速登入」",
+    )
+
+
+def _issue_and_send_otp(db: Session, user: User) -> str:
+    now = _utcnow_naive()
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    delivery = send_verification_email(user.email, code, user.display_name)
+    user.email_verify_code_hash = _hash_otp(user.email, code)
+    user.email_verify_expires_at = now + timedelta(seconds=OTP_EXPIRE_SECONDS)
+    user.email_verify_sent_at = now
+    user.email_verify_attempts = 0
+    db.commit()
+    return delivery
 
 
 def _utcnow_naive() -> datetime:
@@ -138,6 +305,7 @@ def serialize_user(user: User, include_admin_fields: bool = False) -> dict[str, 
         "plan": effective_plan,
         "is_vip": (effective_plan == "vip"),
         "is_super_admin": super_admin,
+        "email_verified": bool(super_admin or user.auth_provider == "google" or getattr(user, "email_verified", True)),
         "approval_status": "approved" if super_admin else (user.approval_status or "pending"),
         "vip_source": "super_admin" if super_admin else (user.vip_source or ""),
         "watchlist_groups": groups,
@@ -158,17 +326,35 @@ def serialize_user(user: User, include_admin_fields: bool = False) -> dict[str, 
 
 
 def register_local_user(db: Session, email: str, password: str, display_name: str = "") -> dict[str, Any]:
-    clean_email = email.strip().lower()
-    if not EMAIL_RE.match(clean_email):
-        raise HTTPException(status_code=400, detail="請輸入有效的 Email 格式")
+    settings = get_settings()
+    is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
+    clean_email = validate_registration_email(email, check_dns=is_pg)
     if len(password) < 6:
         raise HTTPException(status_code=400, detail="密碼長度至少需要 6 個字元")
 
-    if db.query(User).filter_by(email=clean_email).first():
-        raise HTTPException(status_code=409, detail="此 Email 已經註冊過，請直接登入或使用 Google 登入")
+    super_admin = is_super_admin_email(clean_email)
+    need_verify = bool(settings.email_verification_required and not super_admin)
+
+    existing = db.query(User).filter_by(email=clean_email).first()
+    if existing:
+        if existing.auth_provider == "google" or getattr(existing, "email_verified", True) or not need_verify:
+            raise HTTPException(status_code=409, detail="此 Email 已經註冊過，請直接登入或使用 Google 登入")
+        # 尚未完成信箱驗證的半完成帳號：允許重設密碼並重新發送 6 位數驗證碼
+        existing.password_hash = hash_password(password)
+        if display_name.strip():
+            existing.display_name = display_name.strip()[:100]
+        delivery = _issue_and_send_otp(db, existing)
+        return {
+            "status": "verification_required",
+            "requires_email_verification": True,
+            "email": existing.email,
+            "expires_in_seconds": OTP_EXPIRE_SECONDS,
+            "resend_cooldown_seconds": OTP_RESEND_COOLDOWN_SECONDS,
+            "delivery": delivery,
+            "message": f"已重新發送 6 位數驗證碼至 {existing.email}，請於 10 分鐘內至信箱查收並完成驗證",
+        }
 
     name = display_name.strip() or clean_email.split("@")[0]
-    super_admin = is_super_admin_email(clean_email)
     user = User(
         email=clean_email,
         display_name=name[:100],
@@ -177,15 +363,95 @@ def register_local_user(db: Session, email: str, password: str, display_name: st
         plan="vip" if super_admin else "free",  # 一般會員預設免費版；超級總管自動具備完整權限
         approval_status="approved" if super_admin else "pending",
         vip_source="super_admin" if super_admin else "",
+        email_verified=(not need_verify),
     )
     db.add(user)
+    db.flush()
+
+    if need_verify:
+        try:
+            delivery = _issue_and_send_otp(db, user)
+        except Exception:
+            db.rollback()
+            raise
+        return {
+            "status": "verification_required",
+            "requires_email_verification": True,
+            "email": user.email,
+            "expires_in_seconds": OTP_EXPIRE_SECONDS,
+            "resend_cooldown_seconds": OTP_RESEND_COOLDOWN_SECONDS,
+            "delivery": delivery,
+            "message": f"驗證碼已寄送至 {user.email}，請至信箱收取 6 位數驗證碼後即可啟用登入",
+        }
+
     db.commit()
     db.refresh(user)
     return {"access_token": create_access_token(user), "token_type": "bearer", "user": serialize_user(user)}
 
 
+def verify_local_email_code(db: Session, email: str, code: str) -> dict[str, Any]:
+    clean_email = validate_registration_email(email, check_dns=False)
+    clean_code = re.sub(r"\s+", "", str(code or ""))
+    if not re.fullmatch(r"\d{6}", clean_code):
+        raise HTTPException(status_code=400, detail="請輸入信箱收到的 6 位數數字驗證碼")
+
+    user = db.query(User).filter_by(email=clean_email).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="找不到此註冊信箱，請先完成註冊")
+    if user.email_verified:
+        return {"access_token": create_access_token(user), "token_type": "bearer", "user": serialize_user(user)}
+
+    now = _utcnow_naive()
+    if not user.email_verify_code_hash or not user.email_verify_expires_at or user.email_verify_expires_at < now:
+        raise HTTPException(status_code=400, detail="驗證碼已過期，請點擊「重新寄送驗證碼」")
+    if int(user.email_verify_attempts or 0) >= OTP_MAX_ATTEMPTS:
+        raise HTTPException(status_code=429, detail="驗證碼錯誤次數過多，請點擊「重新寄送驗證碼」取得新驗證碼")
+
+    expected = _hash_otp(clean_email, clean_code)
+    if not hmac.compare_digest(expected, user.email_verify_code_hash):
+        user.email_verify_attempts = int(user.email_verify_attempts or 0) + 1
+        db.commit()
+        left = max(0, OTP_MAX_ATTEMPTS - user.email_verify_attempts)
+        raise HTTPException(status_code=400, detail=f"驗證碼不正確，尚餘 {left} 次嘗試機會")
+
+    user.email_verified = True
+    user.email_verify_code_hash = ""
+    user.email_verify_expires_at = None
+    user.email_verify_attempts = 0
+    user.last_login_at = now
+    db.commit()
+    db.refresh(user)
+    return {"access_token": create_access_token(user), "token_type": "bearer", "user": serialize_user(user)}
+
+
+def resend_local_email_code(db: Session, email: str) -> dict[str, Any]:
+    clean_email = validate_registration_email(email, check_dns=False)
+    user = db.query(User).filter_by(email=clean_email).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="找不到此註冊信箱，請先註冊帳號")
+    if user.email_verified:
+        raise HTTPException(status_code=400, detail="此信箱已完成驗證，請直接登入")
+
+    now = _utcnow_naive()
+    if user.email_verify_sent_at:
+        elapsed = (now - user.email_verify_sent_at).total_seconds()
+        if elapsed < OTP_RESEND_COOLDOWN_SECONDS:
+            wait_s = int(OTP_RESEND_COOLDOWN_SECONDS - elapsed) + 1
+            raise HTTPException(status_code=429, detail=f"請稍候 {wait_s} 秒後再重新寄送驗證碼")
+
+    delivery = _issue_and_send_otp(db, user)
+    return {
+        "status": "sent",
+        "email": user.email,
+        "expires_in_seconds": OTP_EXPIRE_SECONDS,
+        "resend_cooldown_seconds": OTP_RESEND_COOLDOWN_SECONDS,
+        "delivery": delivery,
+        "message": f"已重新寄送 6 位數驗證碼至 {user.email}，請查收信箱（含垃圾郵件匣）",
+    }
+
+
 def login_local_user(db: Session, email: str, password: str) -> dict[str, Any]:
-    clean_email = email.strip().lower()
+    clean_email = validate_registration_email(email, check_dns=False)
     user = db.query(User).filter_by(email=clean_email).first()
     if not user:
         raise HTTPException(status_code=401, detail="帳號或密碼錯誤")
@@ -195,6 +461,13 @@ def login_local_user(db: Session, email: str, password: str) -> dict[str, Any]:
         raise HTTPException(status_code=401, detail="帳號或密碼錯誤")
     if not user.is_active:
         raise HTTPException(status_code=403, detail="此帳號已停用")
+
+    settings = get_settings()
+    if settings.email_verification_required and not is_super_admin_email(user.email) and not getattr(user, "email_verified", True):
+        raise HTTPException(
+            status_code=403,
+            detail="EMAIL_NOT_VERIFIED:此信箱尚未完成驗證，請先輸入信箱收到的 6 位數驗證碼後再登入",
+        )
 
     user.last_login_at = _utcnow_naive()
     db.commit()
@@ -247,6 +520,7 @@ def login_with_google_id_token(
             user.google_sub = sub
         if avatar:
             user.avatar_url = avatar
+        user.email_verified = True
         user.last_login_at = _utcnow_naive()
     else:
         super_admin = is_super_admin_email(email)
@@ -260,6 +534,7 @@ def login_with_google_id_token(
             plan="vip" if super_admin else "free",  # 首次 Google 登入一般會員一律預設免費版
             approval_status="approved" if super_admin else "pending",
             vip_source="super_admin" if super_admin else "",
+            email_verified=True,
         )
         db.add(user)
 

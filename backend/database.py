@@ -57,6 +57,11 @@ def init_db() -> None:
         ("users", "vip_approved_at", "TIMESTAMP"),
         ("users", "admin_note", "VARCHAR(255) DEFAULT ''"),
         ("users", "preferences_json", "TEXT DEFAULT ''"),
+        ("users", "email_verified", "BOOLEAN DEFAULT TRUE"),
+        ("users", "email_verify_code_hash", "VARCHAR(128) DEFAULT ''"),
+        ("users", "email_verify_expires_at", "TIMESTAMP"),
+        ("users", "email_verify_sent_at", "TIMESTAMP"),
+        ("users", "email_verify_attempts", "INTEGER DEFAULT 0"),
         ("alert_rules", "user_id", "INTEGER"),
         ("tracked_brokers", "user_id", "INTEGER"),
     ]

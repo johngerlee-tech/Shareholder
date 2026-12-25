@@ -44,10 +44,14 @@ def levels_for_major(threshold_lots: int) -> set[int]:
     return matched or {15}
 
 
-def levels_for_minor(threshold_lots: int) -> set[int]:
-    """依使用者自訂小股東張數門檻（如 10 / 50 張）切分對應 TDCC 級距"""
-    matched = {lvl for lvl, min_lots in TDCC_LEVEL_MIN_LOTS.items() if min_lots < threshold_lots}
-    return matched or {1, 2, 3}
+def levels_for_minor(threshold_lots: int, exclude_odd_lots: bool = False) -> set[int]:
+    """依使用者自訂小股東張數門檻（如 10 / 50 張）切分對應 TDCC 級距（可選擇剔除 1-999 股零股級距 1）"""
+    matched = {
+        lvl
+        for lvl, min_lots in TDCC_LEVEL_MIN_LOTS.items()
+        if min_lots < threshold_lots and (not exclude_odd_lots or lvl != 1)
+    }
+    return matched or ({2, 3} if exclude_odd_lots else {1, 2, 3})
 
 
 def get_latest_dates(db: Session) -> tuple[date | None, date | None]:
@@ -61,8 +65,9 @@ def compute_chip_detail(
     stock_id: str,
     major_threshold_lots: int = 1000,
     minor_threshold_lots: int = 10,
+    exclude_odd_lots: bool = False,
 ) -> StockChipDetailDTO:
-    """動態門檻切分演算法：即時重算大／小股東持股比例、人數、週增減與連買／連賣週數"""
+    """動態門檻切分演算法：即時重算大／小股東持股比例、人數、週增減與連買／連賣週數（支援剔除零股）"""
     rows = (
         db.query(WeeklyTDCCChip)
         .filter(WeeklyTDCCChip.stock_id == stock_id)
@@ -80,7 +85,7 @@ def compute_chip_detail(
         )
 
     major_lvls = levels_for_major(major_threshold_lots)
-    minor_lvls = levels_for_minor(minor_threshold_lots)
+    minor_lvls = levels_for_minor(minor_threshold_lots, exclude_odd_lots=exclude_odd_lots)
 
     by_date: dict[date, list[WeeklyTDCCChip]] = defaultdict(list)
     for r in rows:
@@ -101,7 +106,7 @@ def compute_chip_detail(
         maj_holders = sum(r.holders for r in day_rows if r.level in major_lvls)
         min_ratio = round(sum(r.ratio_pct for r in day_rows if r.level in minor_lvls), 2)
         min_holders = sum(r.holders for r in day_rows if r.level in minor_lvls)
-        tot_holders = sum(r.holders for r in day_rows)
+        tot_holders = sum(r.holders for r in day_rows if (not exclude_odd_lots or r.level != 1))
         history.append(
             WeeklyChipHistoryPointDTO(
                 data_date=d,
@@ -176,6 +181,7 @@ def compute_aligned_chart(
     major_threshold_lots: int = 1000,
     minor_threshold_lots: int = 10,
     days: int = 60,
+    exclude_odd_lots: bool = False,
 ) -> AlignedChartResponseDTO:
     """
     量價與籌碼時間軸對齊（Time-series Alignment）：
@@ -202,7 +208,13 @@ def compute_aligned_chart(
         inst_q = inst_q.filter(DailyInstitutional.trade_date >= min_vis_date)
     inst_map = {r.trade_date: r for r in inst_q.all()}
 
-    chip_detail = compute_chip_detail(db, stock_id, major_threshold_lots, minor_threshold_lots)
+    chip_detail = compute_chip_detail(
+        db,
+        stock_id,
+        major_threshold_lots,
+        minor_threshold_lots,
+        exclude_odd_lots=exclude_odd_lots,
+    )
     chip_history = chip_detail.history
 
     closes: list[float] = []
