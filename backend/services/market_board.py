@@ -219,7 +219,7 @@ def compute_taiex_contributions(db: Session, limit: int = 20) -> dict:
         "top_up": _serialize(pos_sorted),
         "top_down": _serialize(neg_sorted),
     }
-    cache_service.set_json(cache_key, result, ttl_seconds=25 if is_open else 300)
+    cache_service.set_json(cache_key, result, ttl_seconds=25 if is_open else 1800)
     return result
 
 
@@ -347,7 +347,7 @@ def compute_sector_performance(db: Session, market: str = "TWSE") -> dict:
         "total_sectors": len(sectors),
         "sectors": sectors,
     }
-    cache_service.set_json(cache_key, result, ttl_seconds=30 if is_open else 300)
+    cache_service.set_json(cache_key, result, ttl_seconds=30 if is_open else 1800)
     return result
 
 
@@ -496,5 +496,5 @@ def compute_hot_stocks(
         "total_count": len(items),
         "items": items,
     }
-    cache_service.set_json(cache_key, result, ttl_seconds=25 if is_open else 300)
+    cache_service.set_json(cache_key, result, ttl_seconds=25 if is_open else 1800)
     return result

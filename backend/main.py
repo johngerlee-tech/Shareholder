@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -67,6 +68,7 @@ def create_app() -> FastAPI:
         description="《籌碼大股東》iOS App 後端 RESTful API（TDCC 集保股權分散、TWSE/TPEx 法人行情、多因子策略選股與 APNs 推播）",
         lifespan=lifespan,
     )
+    app.add_middleware(GZipMiddleware, minimum_size=500)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],

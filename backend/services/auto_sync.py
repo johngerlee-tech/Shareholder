@@ -52,6 +52,11 @@ from scrapers.twse_tpex_scraper import (
 from services.cache import cache_service
 from services.chip_engine import compute_rankings, get_latest_dates, list_strategy_presets
 from services.history_sync import backfill_institutional_20d, backfill_prev_week_tdcc_top_stocks
+from services.market_board import (
+    compute_hot_stocks,
+    compute_sector_performance,
+    compute_taiex_contributions,
+)
 
 logger = logging.getLogger(__name__)
 TAIPEI_TZ = timezone(timedelta(hours=8))
@@ -118,8 +123,25 @@ def warm_ranking_cache() -> int:
                 time.sleep(0.05)  # 禮讓 GIL / 事件迴圈，確保 Render 5 秒健康檢查零逾時
         list_strategy_presets(db)
         warmed += 1
+        # 一併預熱獨立「行情」分頁四大端點（貢獻點數、上市/上櫃類股熱力圖、熱門股 5 大排行）
+        for fn, args in (
+            (compute_taiex_contributions, (db, 20)),
+            (compute_sector_performance, (db, "TWSE")),
+            (compute_sector_performance, (db, "TPEx")),
+            (compute_hot_stocks, (db, "gain", "LISTED", 50)),
+            (compute_hot_stocks, (db, "loss", "LISTED", 50)),
+            (compute_hot_stocks, (db, "turnover", "LISTED", 50)),
+            (compute_hot_stocks, (db, "volume", "LISTED", 50)),
+            (compute_hot_stocks, (db, "turnover_rate", "LISTED", 50)),
+        ):
+            try:
+                fn(*args)
+                warmed += 1
+            except Exception:
+                logger.debug("Warm market board skipped: %s", fn.__name__)
+            time.sleep(0.05)
         refresh_health_meta_cache(db)
-        logger.info("Warmed %d ranking & strategy cache snapshots (all 16 dims)", warmed)
+        logger.info("Warmed %d ranking, strategy & market board cache snapshots", warmed)
     except Exception:
         logger.exception("Failed warming ranking cache")
     finally:

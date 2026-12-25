@@ -1892,10 +1892,19 @@ def test_phase_abc_market_board_news_and_warm_obsidian_ui(client: TestClient):
     for tab_lbl in ("<span>自選</span>", "<span>行情</span>", "<span>挖寶</span>", "<span>新聞</span>", "<span>設定</span>"):
         assert tab_lbl in idx_html
     assert "#141413" in css_text and "#dfba76" in css_text and "detail-price-big" in css_text
-    assert 'PWA_VERSION = "v24"' in app_js and "chip-chaser-pwa-v24" in sw_js and "styles.css?v=24" in idx_html
+    assert 'PWA_VERSION = "v25"' in app_js and "chip-chaser-pwa-v25" in sw_js and "styles.css?v=25" in idx_html
     assert "renderMarket" in app_js and "layoutSquarifiedTreemap" in app_js and "renderNews" in app_js
     assert "data-swipe-watch" in app_js and "data-quick-star" not in app_js
     assert "btn-det-back" in app_js and "btn-det-alert" in app_js and "btn-det-star" in app_js
+    # 6. 驗證 Phase 1 4合1 極速優化（GZip、單股縮圖快取、可視區懶載入、FinMind 403 熔斷與非同步背景補齊）
+    assert "IntersectionObserver" in app_js and "activeSparkController" in app_js and "X-History-Backfilling" in app_js
+    gz = client.get("/api/v1/stocks/2330/kline?interval=1d&limit=120", headers={"Accept-Encoding": "gzip"})
+    assert gz.status_code == 200 and gz.headers.get("content-encoding") == "gzip"
+    from services.cache import cache_service
+    cache_service.set_json("spark:1m:2330", {"pts": [1080.0, 1085.0], "meta": {"open": 1080.0, "high": 1086.0, "low": 1079.0, "close": 1085.0, "date": "2026-12-18"}}, ttl_seconds=60)
+    sp = client.get("/api/v1/quotes/sparklines?ids=2330")
+    assert sp.status_code == 200 and sp.json()["sparklines"]["2330"] == [1080.0, 1085.0]
+    cache_service.delete("spark:1m:2330")
 
 
 

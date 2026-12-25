@@ -97,7 +97,7 @@
   let lastMarketOpen = false;
   let tabRenderSeq = 0; // 全域分頁切換序號，徹底杜絕慢回應覆蓋新分頁
 
-  const PWA_VERSION = "v24";
+  const PWA_VERSION = "v25";
   const AUTH_TOKEN_KEY = "chip_auth_token_v1";
   const AUTH_USER_KEY = "chip_auth_user_v1";
   const DEFAULT_PERMS = {
@@ -268,6 +268,9 @@
       throw new Error(msg);
     }
     const data = await res.json();
+    if (res.headers.get("X-History-Backfilling") === "1" && data && typeof data === "object" && !Array.isArray(data)) {
+      Object.defineProperty(data, "_backfilling", { value: true, enumerable: false, configurable: true });
+    }
     if (!options.method || options.method === "GET") {
       swrWrite(path, data);
     }
@@ -1180,39 +1183,107 @@
       </svg>`;
   }
 
-  async function loadLiveSparklines(items, forceRefresh = false) {
-    if (!items || !items.length) return;
-    const targets = items
-      .filter((it) => forceRefresh || !liveSparklines[it.stock_id]?.length)
-      .map((it) => it.stock_id);
-    const uniq = Array.from(new Set(targets)).slice(0, 50);
-    if (!uniq.length) return;
+  let activeSparkController = null;
+  let sparkBatchTimer = null;
+  let sparkObserver = null;
+  let sparkQueuedIds = new Set();
+
+  function applySparklinesMap(map, metaMap, itemsRef = []) {
+    Object.entries(metaMap || {}).forEach(([sid, m]) => { liveSparkMeta[sid] = m; });
+    Object.entries(map || {}).forEach(([sid, pts]) => {
+      if (!Array.isArray(pts) || pts.length < 2) return;
+      liveSparklines[sid] = pts;
+      const item = itemsRef.find((x) => x.stock_id === sid) || stocksMap[sid];
+      const lq = liveQuotes[sid];
+      const m = liveSparkMeta[sid];
+      const prevC = lq?.prev_close || item?.prev_close || (item ? (item.price - item.change) : pts[0]);
+      const isUp = (lq ? lq.change : (item?.change ?? (pts[pts.length - 1] - prevC))) >= 0;
+      document.querySelectorAll(`[data-live-spark="${sid}"]`).forEach((el) => {
+        const sw = Number(el.dataset.sw || 78), sh = Number(el.dataset.sh || 36);
+        el.innerHTML = renderSparklineSVG(pts, isUp, prevC, sw, sh);
+      });
+      if (m) {
+        document.querySelectorAll(`[data-live-kbar="${sid}"]`).forEach((el) => {
+          el.innerHTML = renderMiniKBarSVG(lq?.open || m.open, lq?.high || m.high, lq?.low || m.low, lq?.price || m.close, prevC);
+        });
+      }
+    });
+  }
+
+  async function fetchSparklineChunk(ids, itemsRef = []) {
+    const chunk = Array.from(new Set(ids)).slice(0, 10);
+    if (!chunk.length) return;
+    if (activeSparkController) {
+      try { activeSparkController.abort(); } catch { }
+    }
+    const ctrl = new AbortController();
+    activeSparkController = ctrl;
     try {
-      const res = await fetch(`${API}/quotes/sparklines?ids=${encodeURIComponent(uniq.join(","))}&_t=${Date.now()}`, { cache: "no-store" });
+      const res = await fetch(`${API}/quotes/sparklines?ids=${encodeURIComponent(chunk.join(","))}`, {
+        cache: "no-store",
+        signal: ctrl.signal
+      });
       if (!res.ok) return;
       const body = await res.json();
-      const map = body.sparklines || {};
-      const metaMap = body.meta || {};
-      Object.entries(metaMap).forEach(([sid, m]) => { liveSparkMeta[sid] = m; });
-      Object.entries(map).forEach(([sid, pts]) => {
-        if (!Array.isArray(pts) || pts.length < 2) return;
-        liveSparklines[sid] = pts;
-        const item = items.find((x) => x.stock_id === sid) || stocksMap[sid];
-        const lq = liveQuotes[sid];
-        const m = liveSparkMeta[sid];
-        const prevC = lq?.prev_close || item?.prev_close || (item ? (item.price - item.change) : pts[0]);
-        const isUp = (lq ? lq.change : (item?.change ?? (pts[pts.length - 1] - prevC))) >= 0;
-        document.querySelectorAll(`[data-live-spark="${sid}"]`).forEach((el) => {
-          const sw = Number(el.dataset.sw || 66), sh = Number(el.dataset.sh || 34);
-          el.innerHTML = renderSparklineSVG(pts, isUp, prevC, sw, sh);
+      applySparklinesMap(body.sparklines || {}, body.meta || {}, itemsRef);
+    } catch { }
+  }
+
+  /**
+   * 可視區優先懶載入即時走勢縮圖（徹底杜絕一次轟炸 50 檔塞爆 0.1 CPU 伺服器 20 秒！）：
+   * 1) 延遲 180ms 讓主清單與即時報價優先完成，先僅抓取首屏前 10 檔
+   * 2) 其餘標的透過 IntersectionObserver 在使用者捲動到可視區域時才分批補抓（每次 <= 10 檔）
+   */
+  function loadLiveSparklines(items, forceRefresh = false) {
+    if (sparkObserver) {
+      try { sparkObserver.disconnect(); } catch { }
+      sparkObserver = null;
+    }
+    clearTimeout(sparkBatchTimer);
+    sparkQueuedIds.clear();
+    if (!items || !items.length) return;
+
+    const needed = Array.from(new Set(
+      items
+        .filter((it) => it?.stock_id && (forceRefresh || !liveSparklines[it.stock_id]?.length))
+        .map((it) => it.stock_id)
+    ));
+    if (!needed.length) return;
+
+    const firstBatch = needed.slice(0, 10);
+    sparkBatchTimer = setTimeout(() => {
+      fetchSparklineChunk(firstBatch, items);
+    }, 180);
+
+    // 捲動可視區懶載入其餘縮圖
+    const restSet = new Set(needed.slice(10));
+    if (restSet.size && "IntersectionObserver" in window) {
+      let lazyTimer = null;
+      sparkObserver = new IntersectionObserver((entries) => {
+        entries.forEach((en) => {
+          if (!en.isIntersecting) return;
+          const sid = en.target?.dataset?.liveSpark;
+          if (sid && restSet.has(sid) && !liveSparklines[sid]?.length) {
+            sparkQueuedIds.add(sid);
+            restSet.delete(sid);
+            sparkObserver?.unobserve(en.target);
+          }
         });
-        if (m) {
-          document.querySelectorAll(`[data-live-kbar="${sid}"]`).forEach((el) => {
-            el.innerHTML = renderMiniKBarSVG(lq?.open || m.open, lq?.high || m.high, lq?.low || m.low, lq?.price || m.close, prevC);
-          });
+        if (sparkQueuedIds.size) {
+          clearTimeout(lazyTimer);
+          lazyTimer = setTimeout(() => {
+            const batch = Array.from(sparkQueuedIds).slice(0, 10);
+            batch.forEach((id) => sparkQueuedIds.delete(id));
+            if (batch.length) fetchSparklineChunk(batch, items);
+          }, 220);
         }
+      }, { rootMargin: "160px 0px" });
+
+      document.querySelectorAll("[data-live-spark]").forEach((el) => {
+        const sid = el.dataset.liveSpark;
+        if (sid && restSet.has(sid)) sparkObserver.observe(el);
       });
-    } catch {}
+    }
   }
 
   // 更新頂部常駐大盤膠囊（優先使用即時鉅亨網／TWSE MIS，不被盤後舊快取覆蓋）
@@ -2064,12 +2135,11 @@
       return;
     }
 
-    // ---- 行情 2：貢獻點數（上漲/下跌 Top10 對稱比較表 ＋ 加權指數貢獻 Top20） ----
+    // ---- 行情 2：貢獻點數（SWR 秒顯 ＋ 上漲/下跌 Top10 對稱比較表 ＋ 加權指數貢獻 Top20） ----
     if (mk.subtab === "contrib") {
-      try {
-        const res = await apiFetch("/market/contributions?limit=20");
+      const contribPath = "/market/contributions?limit=20";
+      const renderContrib = (res) => {
         if (mySeq !== tabRenderSeq || myMkSeq !== marketFetchSeq || state.tab !== "market") return;
-
         const topUp = res.top_up || [];
         const topDn = res.top_down || [];
         const maxUpPt = Math.max(1, ...topUp.slice(0, 10).map((x) => Math.abs(x.points)));
@@ -2187,15 +2257,21 @@
 
         $("#btn-contrib-taiex").onclick = () => showMarketDetailModal("TAIEX");
         body.querySelectorAll("[data-cdir]").forEach((b) => {
-          b.onclick = () => { mk.contribDir = b.dataset.cdir; renderMarket(mySeq); };
+          b.onclick = () => { mk.contribDir = b.dataset.cdir; renderContrib(res); };
         });
         bindBoardSwipeRows($("#contrib-list-box"));
         body.querySelectorAll("[data-open-stock]").forEach((el) => {
           el.onclick = () => openStock(el.dataset.openStock, "intraday", stockOrder);
         });
         loadLiveSparklines(activeList);
+      };
+      const cachedContrib = swrRead(contribPath);
+      if (cachedContrib) renderContrib(cachedContrib);
+      try {
+        const res = await apiFetch(contribPath);
+        renderContrib(res);
       } catch (e) {
-        body.innerHTML = `<div class="loading-box">無法載入貢獻點數（${esc(e.message)}）</div>`;
+        if (!cachedContrib) body.innerHTML = `<div class="loading-box">無法載入貢獻點數（${esc(e.message)}）</div>`;
       }
       return;
     }
@@ -2337,13 +2413,12 @@
       return;
     }
 
-    // ---- 行情 4：熱門股（漲幅｜跌幅｜成交值｜成交量｜週轉率 ＋ 上市櫃／興櫃） ----
-    try {
-      const showScope = mk.hotKind === "gain" || mk.hotKind === "loss";
-      const useScope = showScope ? mk.hotScope : "LISTED";
-      const res = await apiFetch(`/market/hot?kind=${mk.hotKind}&scope=${useScope}&limit=50`);
+    // ---- 行情 4：熱門股（SWR 秒顯 ＋ 漲幅｜跌幅｜成交值｜成交量｜週轉率 ＋ 上市櫃／興櫃） ----
+    const showScope = mk.hotKind === "gain" || mk.hotKind === "loss";
+    const useScope = showScope ? mk.hotScope : "LISTED";
+    const hotPath = `/market/hot?kind=${mk.hotKind}&scope=${useScope}&limit=50`;
+    const renderHot = (res, triggerLive = true) => {
       if (mySeq !== tabRenderSeq || myMkSeq !== marketFetchSeq || state.tab !== "market") return;
-
       const items = res.items || [];
       const stockOrder = items.map((x) => x.stock_id);
       const HOT_KINDS = [
@@ -2427,10 +2502,18 @@
       body.querySelectorAll("[data-open-stock]").forEach((el) => {
         el.onclick = () => openStock(el.dataset.openStock, "intraday", stockOrder);
       });
-      pollLiveQuotes();
-      loadLiveSparklines(items);
+      if (triggerLive) {
+        pollLiveQuotes();
+        loadLiveSparklines(items);
+      }
+    };
+    const cachedHot = swrRead(hotPath);
+    if (cachedHot) renderHot(cachedHot, false);
+    try {
+      const res = await apiFetch(hotPath);
+      renderHot(res, true);
     } catch (e) {
-      body.innerHTML = `<div class="loading-box">無法載入熱門股排行（${esc(e.message)}）</div>`;
+      if (!cachedHot) body.innerHTML = `<div class="loading-box">無法載入熱門股排行（${esc(e.message)}）</div>`;
     }
   }
 
@@ -2438,6 +2521,7 @@
 
   let rankingFetchSeq = 0;
   let activeRankingController = null;
+  let siblingPrefetchTimer = null;
 
   async function renderRanking(mySeq = tabRenderSeq) {
     $("#nav-title").textContent = "挖寶";
@@ -2631,14 +2715,18 @@
       pollLiveQuotes();
       loadLiveSparklines(rank.items || []);
 
-      // 背景靜默預載同大分類其他子分類（每次只預載未命中快取者，讓下一次切換 0ms 秒開）
-      const siblingDims = activeCat.dims.filter((d) => d !== r.dimension).slice(0, 2);
-      siblingDims.forEach((sibDim) => {
-        const sibPath = `/rankings?market=ALL&dimension=${sibDim}&period_days=${r.periodDays}&sort_order=${r.sortOrder}&exclude_low_volume=${r.excludeLowVolume}&limit=50`;
-        if (!swrRead(sibPath)) {
-          apiFetch(sibPath).catch(() => { });
-        }
-      });
+      // 延遲 2.5 秒後才背景輕量預載最多 1 個相鄰子分類，絕不與使用者點擊或縮圖搶佔 0.1 CPU 連線
+      clearTimeout(siblingPrefetchTimer);
+      const siblingDims = activeCat.dims.filter((d) => d !== r.dimension).slice(0, 1);
+      siblingPrefetchTimer = setTimeout(() => {
+        if (mySeq !== tabRenderSeq || myRankSeq !== rankingFetchSeq || state.tab !== "ranking") return;
+        siblingDims.forEach((sibDim) => {
+          const sibPath = `/rankings?market=ALL&dimension=${sibDim}&period_days=${r.periodDays}&sort_order=${r.sortOrder}&exclude_low_volume=${r.excludeLowVolume}&limit=50`;
+          if (!swrRead(sibPath)) {
+            apiFetch(sibPath).catch(() => { });
+          }
+        });
+      }, 2500);
     } catch (e) {
       if (e && e.name === "AbortError") return;
       if (!cachedRank && mySeq === tabRenderSeq && myRankSeq === rankingFetchSeq && state.tab === "ranking") {
@@ -3187,9 +3275,12 @@
 
     body.innerHTML = `<div class="loading-box"><div class="spinner"></div>載入近 1 年官方集保大股東週報（1～15 級距）...</div>`;
 
-    // 先查 aligned 完成 1 年 51 週官方集保補齊，再查 chips 直接秒讀已寫入之完整資料（徹底避免併發競態 500）
-    const aligned = await apiFetch(`/stocks/${sid}/charts/aligned?major_threshold_lots=${thr.major}&minor_threshold_lots=${thr.minor}&days=${reqDays}`);
-    const chips = await apiFetch(`/stocks/${sid}/chips?major_threshold_lots=${thr.major}&minor_threshold_lots=${thr.minor}`);
+    // 併發同時拉取 aligned 與 chips（冷門股由後端 0ms 背景補齊 52 週 TDCC，前端先秒顯既有歷史並在 4.5 秒後靜默刷新！）
+    const [aligned, chips] = await Promise.all([
+      apiFetch(`/stocks/${sid}/charts/aligned?major_threshold_lots=${thr.major}&minor_threshold_lots=${thr.minor}&days=${reqDays}`),
+      apiFetch(`/stocks/${sid}/chips?major_threshold_lots=${thr.major}&minor_threshold_lots=${thr.minor}`)
+    ]);
+    const isBackfilling = Boolean(aligned._backfilling || chips._backfilling);
 
     const sum = chips.summary;
     const levelsHtml = (chips.levels || []).slice().reverse().map((l) => `
@@ -3211,6 +3302,7 @@
       </div>
 
       <div class="chart-bleed">
+        ${isBackfilling ? `<div style="padding:5px 14px;font-size:12px;color:var(--gold);background:var(--gold-soft);border-bottom:1px solid var(--border)">⏳ 正在背景補齊近 1 年官方集保 52 週完整明細，數秒後將自動更新...</div>` : ""}
         <div style="display:flex;justify-content:space-between;align-items:center;padding:6px 14px 4px;font-size:13px">
           <span><span class="up">■ 股價</span>　<span class="gold">■ 大股東持股%</span></span>
           <label class="ios-switch" style="font-size:12.5px">
@@ -3252,6 +3344,14 @@
     $("#chk-fixed-scale").onchange = (e) => { state.majorChart.fixedScale = e.target.checked; renderSubMajorWeekly(body, sid); };
 
     ChipCharts.mountDualChipChart($("#dual-chip-canvas"), aligned.points, thr.major, thr.minor, state.majorChart.fixedScale);
+    if (isBackfilling && !body.dataset.bfRetryMajor) {
+      body.dataset.bfRetryMajor = sid;
+      setTimeout(() => {
+        if (state.tab === "detail" && state.activeStockId === sid && state.detailSection === "major" && document.body.contains(body)) {
+          renderSubMajorWeekly(body, sid);
+        }
+      }, 4800);
+    }
   }
 
   // ---- 4-4. 分點日報（天數 1/3/5/10/20/60/120 日 + 買賣 Top10 對稱表） ----
@@ -4267,6 +4367,11 @@
 
   function switchTab(tab) {
     const mySeq = ++tabRenderSeq;
+    // 切換分頁立即中止背景縮圖與預載，把 100% 網路與伺服器連線讓給新頁面！
+    clearTimeout(sparkBatchTimer);
+    clearTimeout(siblingPrefetchTimer);
+    if (activeSparkController) { try { activeSparkController.abort(); } catch { } }
+    if (sparkObserver) { try { sparkObserver.disconnect(); } catch { } sparkObserver = null; }
     state.tab = tab;
     document.body.classList.toggle("in-detail-view", tab === "detail");
     const activeNavTab = tab === "strategy" ? "ranking" : tab;

@@ -10,6 +10,7 @@ from models.entities import (
     AlertRule,
     BrokerBranchTrade,
     DailyInstitutional,
+    DailyPrice,
     DeviceToken,
     MarketOverview,
     Stock,
@@ -96,7 +97,11 @@ from services.fundamentals_service import (
     fetch_earnings_series,
     fetch_revenue_series,
 )
-from services.history_sync import ensure_real_stock_history, purge_demo_seed_data
+from services.history_sync import (
+    ensure_real_stock_history,
+    purge_demo_seed_data,
+    trigger_background_stock_history,
+)
 from services.market_board import (
     compute_hot_stocks,
     compute_sector_performance,
@@ -777,6 +782,7 @@ def get_stock_detail(
 @router.get("/stocks/{stock_id}/charts/aligned", response_model=AlignedChartResponseDTO, tags=["Charts"])
 def get_stock_aligned_chart(
     stock_id: str,
+    response: Response,
     major_threshold_lots: int = Query(1000, ge=10, le=1000),
     minor_threshold_lots: int = Query(10, ge=1, le=100),
     days: int = Query(245, ge=10, le=260),
@@ -784,21 +790,32 @@ def get_stock_aligned_chart(
 ):
     if not db.query(Stock).filter_by(stock_id=stock_id).first():
         raise HTTPException(status_code=404, detail=f"找不到股票代號 {stock_id}")
-    # 專為「大股東週報」極速路徑：只併發補齊近 1 年股價＋官方 51 週全 1~15 級距集保（~1.8 秒，不浪費時間等其他 4 支外部 API）
-    ensure_real_stock_history(db, stock_id, min_days=max(245, days), chips_scope="tdcc")
+    if engine.dialect.name == "postgresql":
+        # 若無歷史日 K 先 180ms 走鉅亨網秒補股價；52 週官方 TDCC 一律背景非同步補齊，絕不卡死使用者 5 秒！
+        if db.query(DailyPrice).filter_by(stock_id=stock_id).count() < 15:
+            ensure_real_stock_history(db, stock_id, min_days=max(245, days), chips_scope="prices")
+        if trigger_background_stock_history(db, stock_id, min_days=max(245, days), chips_scope="tdcc"):
+            response.headers["X-History-Backfilling"] = "1"
+    else:
+        ensure_real_stock_history(db, stock_id, min_days=max(245, days), chips_scope="tdcc")
     return compute_aligned_chart(db, stock_id, major_threshold_lots, minor_threshold_lots, days=days)
 
 
 @router.get("/stocks/{stock_id}/chips", response_model=StockChipDetailDTO, tags=["Chips"])
 def get_stock_chips(
     stock_id: str,
+    response: Response,
     major_threshold_lots: int = Query(1000, ge=10, le=1000),
     minor_threshold_lots: int = Query(10, ge=1, le=100),
     db: Session = Depends(get_db),
 ):
     if not db.query(Stock).filter_by(stock_id=stock_id).first():
         raise HTTPException(status_code=404, detail=f"找不到股票代號 {stock_id}")
-    ensure_real_stock_history(db, stock_id, min_days=245, chips_scope="tdcc")
+    if engine.dialect.name == "postgresql":
+        if trigger_background_stock_history(db, stock_id, min_days=245, chips_scope="tdcc"):
+            response.headers["X-History-Backfilling"] = "1"
+    else:
+        ensure_real_stock_history(db, stock_id, min_days=245, chips_scope="tdcc")
     return compute_chip_detail(db, stock_id, major_threshold_lots, minor_threshold_lots)
 
 
@@ -910,10 +927,17 @@ def get_broker_main_force(
 @router.get("/stocks/{stock_id}/chips-series", tags=["Chips"])
 def get_stock_inst_and_margin_series(
     stock_id: str,
+    response: Response,
     days: int = Query(120, ge=20, le=180),
     db: Session = Depends(get_db),
 ):
-    ensure_real_stock_history(db, stock_id, min_days=max(160, days), include_full_chips=True)
+    if engine.dialect.name == "postgresql":
+        if db.query(DailyPrice).filter_by(stock_id=stock_id).count() < 15:
+            ensure_real_stock_history(db, stock_id, min_days=max(160, days), chips_scope="prices")
+        if trigger_background_stock_history(db, stock_id, min_days=max(160, days), chips_scope="all"):
+            response.headers["X-History-Backfilling"] = "1"
+    else:
+        ensure_real_stock_history(db, stock_id, min_days=max(160, days), include_full_chips=True)
     kline = fetch_multi_interval_kline(db, stock_id, interval="1d", adjusted=False, limit=days)
     return compute_inst_and_margin_series(db, stock_id, kline["bars"])
 

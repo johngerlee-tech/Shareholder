@@ -1,8 +1,8 @@
-const CACHE_NAME = "chip-chaser-pwa-v24";
+const CACHE_NAME = "chip-chaser-pwa-v25";
 const SHELL_ASSETS = [
-  "/app/styles.css?v=24",
-  "/app/charts.js?v=24",
-  "/app/app.js?v=24",
+  "/app/styles.css?v=25",
+  "/app/charts.js?v=25",
+  "/app/app.js?v=25",
   "/app/manifest.webmanifest",
   "/app/icons/apple-touch-icon.png",
   "/app/icons/icon-192.png"

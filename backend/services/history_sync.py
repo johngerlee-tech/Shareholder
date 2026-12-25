@@ -44,6 +44,9 @@ _HISTORY_COOLDOWN_OK_SEC = 6 * 3600
 _HISTORY_COOLDOWN_FAIL_SEC = 15
 _STOCK_LOCKS_GUARD = threading.Lock()
 _STOCK_SYNC_LOCKS: dict[str, threading.Lock] = {}
+_BG_SYNC_INFLIGHT: set[tuple[str, str]] = set()
+_FINMIND_403_UNTIL: float = 0.0
+_FINMIND_403_COOLDOWN_SEC = 600  # 偵測機房 IP 遭 FinMind 403 後，10 分鐘內 0ms 直接熔斷跳過
 
 
 def _get_stock_sync_lock(stock_id: str) -> threading.Lock:
@@ -231,6 +234,9 @@ def fetch_twse_stock_day_fallback(
 
 
 def _finmind_query(dataset: str, stock_id: str, start_date: str) -> list[dict]:
+    global _FINMIND_403_UNTIL
+    if time.time() < _FINMIND_403_UNTIL:
+        return []
     settings = get_settings()
     token = (settings.finmind_token or "").strip().strip('"').strip("'")
     if token.lower().startswith("bearer "):
@@ -240,14 +246,21 @@ def _finmind_query(dataset: str, stock_id: str, start_date: str) -> list[dict]:
         req_headers = dict(HTTP_HEADERS)
         if token:
             req_headers["Authorization"] = f"Bearer {token}"
-        with httpx.Client(timeout=12.0, headers=req_headers) as client:
+        with httpx.Client(timeout=8.0, headers=req_headers) as client:
             r = client.get(FINMIND_URL, params=base_params)
+            if r.status_code == 403:
+                _FINMIND_403_UNTIL = time.time() + _FINMIND_403_COOLDOWN_SEC
+                logger.info("FinMind 403 circuit-breaker tripped for %ds", _FINMIND_403_COOLDOWN_SEC)
+                return []
             if r.status_code == 200:
                 body = r.json()
                 if body.get("status") == 200:
                     return body.get("data") or []
             if token and r.status_code != 403:
                 r2 = client.get(FINMIND_URL, params=base_params, headers=HTTP_HEADERS)
+                if r2.status_code == 403:
+                    _FINMIND_403_UNTIL = time.time() + _FINMIND_403_COOLDOWN_SEC
+                    return []
                 if r2.status_code == 200:
                     body2 = r2.json()
                     if body2.get("status") == 200:
@@ -319,6 +332,84 @@ def purge_demo_seed_data(db: Session, only_if_detected: bool = True) -> dict[str
         "news_deleted": news_del,
         "brokers_deleted": broker_del,
     }
+
+
+def trigger_background_stock_history(
+    db: Session,
+    stock_id: str,
+    min_days: int = 245,
+    chips_scope: str = "all",
+) -> bool:
+    """
+    非同步背景回補冷門股歷史資料（0ms 不阻塞使用者看盤 HTTP 請求！）：
+    - 若該股在資料庫已補齊或已在 6 小時冷卻期內，直接回傳 False
+    - 若需補齊（例如 52 週官方 TDCC 或歷史日 K／法人），立即在背景執行緒開獨立 DB Session 回補，回傳 True 讓前端秒顯既有資料並在背景刷新
+    """
+    now = time.time()
+    cache_key = (stock_id, chips_scope)
+    prev_entry = _HISTORY_SYNCED_AT.get(cache_key)
+    if prev_entry:
+        prev_ts, prev_ok = prev_entry
+        cd = _HISTORY_COOLDOWN_OK_SEC if prev_ok else _HISTORY_COOLDOWN_FAIL_SEC
+        if (now - prev_ts) < cd:
+            return False
+
+    existing_prices = db.query(DailyPrice).filter_by(stock_id=stock_id).count()
+    need_work = existing_prices < min_days
+    if not need_work and chips_scope in ("all", "tdcc"):
+        complete_weeks = (
+            db.query(WeeklyTDCCChip.data_date)
+            .filter_by(stock_id=stock_id)
+            .group_by(WeeklyTDCCChip.data_date)
+            .having(func.count(WeeklyTDCCChip.level) >= 10)
+            .count()
+        )
+        if complete_weeks < 48:
+            need_work = True
+    if not need_work and chips_scope == "all" and time.time() >= _FINMIND_403_UNTIL:
+        inst_cnt = (
+            db.query(DailyInstitutional)
+            .filter(
+                DailyInstitutional.stock_id == stock_id,
+                (DailyInstitutional.foreign_net != 0)
+                | (DailyInstitutional.trust_net != 0)
+                | (DailyInstitutional.dealer_net != 0),
+            )
+            .count()
+        )
+        if inst_cnt < 50:
+            need_work = True
+
+    if not need_work:
+        _HISTORY_SYNCED_AT[cache_key] = (now, True)
+        return False
+
+    with _STOCK_LOCKS_GUARD:
+        if cache_key in _BG_SYNC_INFLIGHT:
+            return True
+        _BG_SYNC_INFLIGHT.add(cache_key)
+
+    def _worker() -> None:
+        from database import SessionLocal
+        from services.cache import cache_service
+
+        bg_db = SessionLocal()
+        try:
+            ensure_real_stock_history(bg_db, stock_id, min_days=min_days, chips_scope=chips_scope)
+            # 補完後清除該股 K 線快取讓下次讀取立刻拿到完整序列
+            for interval in ("1d", "1wk", "1mo"):
+                for adj in (0, 1):
+                    for lim in (120, 180):
+                        cache_service.delete(f"kline:{stock_id}:{interval}:{adj}:{lim}")
+        except Exception as exc:
+            logger.debug("Background stock history sync failed for %s (%s): %s", stock_id, chips_scope, exc)
+        finally:
+            bg_db.close()
+            with _STOCK_LOCKS_GUARD:
+                _BG_SYNC_INFLIGHT.discard(cache_key)
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return True
 
 
 def ensure_real_stock_history(
@@ -451,15 +542,16 @@ def _ensure_real_stock_history_locked(
     } if need_tdcc else set()
 
     def _fetch_prices() -> list[dict]:
-        rows = _finmind_query("TaiwanStockPrice", stock_id, price_start)
-        if len(rows) < min_days:
-            cnyes_rows = fetch_cnyes_chart_bars(stock_id, resolution="D", span_seconds=86400 * 600)
-            if len(cnyes_rows) > len(rows):
-                rows = cnyes_rows
+        # 優先直連鉅亨網 Cnyes（單次 GET ~180ms 拿滿近 2 年上市櫃日 K，免 Token、雲端不 403！）
+        rows = fetch_cnyes_chart_bars(stock_id, resolution="D", span_seconds=86400 * 600)
         if len(rows) < min_days:
             twse_rows = fetch_twse_stock_day_fallback(stock_id, months=9)
             if len(twse_rows) > len(rows):
                 rows = twse_rows
+        if len(rows) < min_days:
+            fm_rows = _finmind_query("TaiwanStockPrice", stock_id, price_start)
+            if len(fm_rows) > len(rows):
+                rows = fm_rows
         return rows
 
     from scrapers.tdcc_scraper import fetch_tdcc_stock_history_official
