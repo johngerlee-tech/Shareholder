@@ -285,6 +285,7 @@
                   <strong style="font-size:15px">${esc(u.display_name)}</strong>
                   ${planBadge}
                   ${stBadge}
+                  ${u.email_verified === false ? '<span class="badge b-pend">未驗證信箱</span>' : ""}
                   ${!u.is_active ? '<span class="badge b-rej">已停用</span>' : ""}
                 </div>
                 <div class="sub" style="font-size:12px;margin-top:4px;font-family:monospace">${esc(u.email)} ・ ${prov}</div>
@@ -299,6 +300,7 @@
                   ${u.approval_status === "pending" ? `<button class="btn btn-green" data-act="approve_free" data-id="${u.id}">✓ 核准（免費）</button>` : ""}
                   <button class="btn" data-act="note" data-id="${u.id}" data-cur-note="${esc(u.admin_note)}">✎ 備註</button>
                   <button class="btn" data-act="toggle_active" data-id="${u.id}" data-active="${u.is_active ? "1" : "0"}">${u.is_active ? "停用" : "啟用"}</button>
+                  <button class="btn btn-red" data-act="delete" data-id="${u.id}" data-email="${esc(u.email)}">🗑️ 刪除</button>
                 `}
               </div>
             </div>
@@ -328,6 +330,14 @@
                 const cur = btn.dataset.active === "1";
                 await api(`/admin/users/${id}`, { method: "PATCH", body: JSON.stringify({ is_active: !cur }) });
                 showToast(cur ? "已停用該帳號" : "已重新啟用該帳號");
+              } else if (act === "delete") {
+                const targetEmail = btn.dataset.email || `ID:${id}`;
+                const ok = confirm(
+                  `確定要永久刪除會員「${targetEmail}」嗎？\n\n此操作將一併清除該會員的自選股、到價通知與追蹤分點，且刪除後無法復原。`
+                );
+                if (!ok) return;
+                await api(`/admin/users/${id}`, { method: "DELETE" });
+                showToast(`🗑️ 已永久刪除帳號：${targetEmail}`);
               }
               await loadMembers();
             } catch (err) {

@@ -19,7 +19,7 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from config import get_settings
-from models.entities import SystemConfig, User
+from models.entities import AlertRule, SystemConfig, TrackedBroker, User
 
 logger = logging.getLogger(__name__)
 
@@ -613,6 +613,38 @@ def admin_update_member(
     db.commit()
     db.refresh(target)
     return serialize_user(target, include_admin_fields=True)
+
+
+def admin_delete_member(db: Session, admin_user: User, target_user_id: int) -> dict[str, Any]:
+    """超級總管永久刪除一般會員帳號，並一併清除該會員的到價通知與追蹤分點，避免關聯外鍵殘留。"""
+    target = db.query(User).filter_by(id=target_user_id).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="找不到該會員帳號")
+
+    if target.id == admin_user.id or is_super_admin_email(target.email):
+        raise HTTPException(status_code=400, detail="無法刪除超級總管帳號")
+
+    deleted_id = target.id
+    deleted_email = target.email
+    deleted_alerts = (
+        db.query(AlertRule)
+        .filter(AlertRule.user_id == deleted_id)
+        .delete(synchronize_session=False)
+    )
+    deleted_brokers = (
+        db.query(TrackedBroker)
+        .filter(TrackedBroker.user_id == deleted_id)
+        .delete(synchronize_session=False)
+    )
+    db.delete(target)
+    db.commit()
+    return {
+        "status": "deleted",
+        "deleted_user_id": deleted_id,
+        "deleted_email": deleted_email,
+        "deleted_alerts": int(deleted_alerts or 0),
+        "deleted_brokers": int(deleted_brokers or 0),
+    }
 
 
 # 預設免費會員開放權限（即時分時／K 線等基本功能預設全面開放，總管可於後台即時調整）

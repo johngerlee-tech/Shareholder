@@ -65,6 +65,7 @@ from scrapers.twse_tpex_scraper import (
 from seed_data import seed_sample_database
 from services.apns_service import apns_service
 from services.auth_service import (
+    admin_delete_member,
     admin_update_member,
     get_free_permissions,
     get_user_from_bearer,
@@ -427,6 +428,17 @@ def admin_revoke_vip(
         admin_note=note,
     )
     return {"status": "revoked_vip", "user": updated}
+
+
+@router.delete("/admin/users/{user_id}", tags=["Admin"])
+def admin_delete_user(
+    user_id: int,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    db: Session = Depends(get_db),
+):
+    """超級總管永久刪除指定一般會員帳號（含關聯之到價通知與追蹤分點；禁止刪除超級總管）"""
+    admin_user = require_super_admin(db, authorization)
+    return admin_delete_member(db, admin_user, user_id)
 
 
 @router.get("/admin/permissions", tags=["Admin"])

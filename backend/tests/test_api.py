@@ -2173,6 +2173,55 @@ def test_email_otp_verification_and_strict_validation(client: TestClient, monkey
         assert "validateClientEmail" in app_js
         assert "/auth/verify-email" in app_js and "/auth/resend-verification" in app_js
         assert "EMAIL_NOT_VERIFIED:" in app_js
+
+        # 9. 超級總管後台「刪除帳號」：連動清除到價通知與追蹤分點、禁止刪除超級總管、一般會員禁止呼叫
+        from database import SessionLocal
+        from models.entities import User as _User
+
+        with SessionLocal() as _db:
+            _adm = _db.query(_User).filter_by(email="johngerlee@gmail.com").first()
+            assert _adm is not None
+            admin_token = auth_svc.create_access_token(_adm)
+            admin_id = _adm.id
+        target_id = ok_j["user"]["id"]
+        target_token = ok_j["access_token"]
+
+        # 先替目標會員建立一筆到價通知與追蹤分點，確保刪除帳號時一併級聯清除不觸發外鍵錯誤
+        assert client.post(
+            "/api/v1/alerts",
+            headers={"Authorization": f"Bearer {target_token}"},
+            json={"stock_id": "2330", "alert_type": "price_above", "threshold_value": 2500.0},
+        ).status_code == 200
+        assert client.post(
+            "/api/v1/tracked-brokers",
+            headers={"Authorization": f"Bearer {target_token}"},
+            json={"broker_code": "9268", "broker_name": "凱基台北", "note": "測試分點"},
+        ).status_code == 200
+
+        # 一般會員呼叫刪除 -> 403
+        assert client.delete(
+            f"/api/v1/admin/users/{target_id}",
+            headers={"Authorization": f"Bearer {target_token}"},
+        ).status_code == 403
+
+        # 超級總管刪除自己 -> 400
+        assert client.delete(
+            f"/api/v1/admin/users/{admin_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        ).status_code == 400
+
+        # 超級總管永久刪除一般會員 -> 200 且級聯清除通知與分點，之後該帳號無法再登入
+        r_del = client.delete(
+            f"/api/v1/admin/users/{target_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert r_del.status_code == 200, r_del.text
+        del_j = r_del.json()
+        assert del_j["status"] == "deleted" and del_j["deleted_email"] == target_email
+        assert del_j["deleted_alerts"] >= 1 and del_j["deleted_brokers"] >= 1
+        assert client.post("/api/v1/auth/login", json={"email": target_email, "password": "Password123"}).status_code == 401
+        admin_html = client.get("/admin").text
+        assert 'data-act="delete"' in admin_html and "刪除" in admin_html
     finally:
         monkeypatch.setenv("CHIP_EMAIL_VERIFICATION_REQUIRED", "false")
         cfg_mod.get_settings.cache_clear()
