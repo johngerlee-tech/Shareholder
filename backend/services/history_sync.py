@@ -49,12 +49,13 @@ _FINMIND_403_UNTIL: float = 0.0
 _FINMIND_403_COOLDOWN_SEC = 600  # 偵測機房 IP 遭 FinMind 403 後，10 分鐘內 0ms 直接熔斷跳過
 
 
-def _get_stock_sync_lock(stock_id: str) -> threading.Lock:
+def _get_stock_sync_lock(stock_id: str, scope: str = "all") -> threading.Lock:
+    key = f"{stock_id}:{scope}"
     with _STOCK_LOCKS_GUARD:
-        lk = _STOCK_SYNC_LOCKS.get(stock_id)
+        lk = _STOCK_SYNC_LOCKS.get(key)
         if lk is None:
             lk = threading.Lock()
-            _STOCK_SYNC_LOCKS[stock_id] = lk
+            _STOCK_SYNC_LOCKS[key] = lk
         return lk
 
 
@@ -428,7 +429,7 @@ def ensure_real_stock_history(
     全程加上個股併發鎖＋IntegrityError 容錯，徹底根絕 HTTP 500 唯一鍵衝突！
     """
     scope = chips_scope or ("all" if include_full_chips else "prices")
-    with _get_stock_sync_lock(stock_id):
+    with _get_stock_sync_lock(stock_id, scope):
         return _ensure_real_stock_history_locked(
             db=db,
             stock_id=stock_id,

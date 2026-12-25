@@ -1892,7 +1892,7 @@ def test_phase_abc_market_board_news_and_warm_obsidian_ui(client: TestClient):
     for tab_lbl in ("<span>自選</span>", "<span>行情</span>", "<span>挖寶</span>", "<span>新聞</span>", "<span>設定</span>"):
         assert tab_lbl in idx_html
     assert "#141413" in css_text and "#dfba76" in css_text and "detail-price-big" in css_text
-    assert 'PWA_VERSION = "v25"' in app_js and "chip-chaser-pwa-v25" in sw_js and "styles.css?v=25" in idx_html
+    assert 'PWA_VERSION = "v27"' in app_js and "chip-chaser-pwa-v27" in sw_js and "styles.css?v=27" in idx_html
     assert "renderMarket" in app_js and "layoutSquarifiedTreemap" in app_js and "renderNews" in app_js
     assert "data-swipe-watch" in app_js and "data-quick-star" not in app_js
     assert "btn-det-back" in app_js and "btn-det-alert" in app_js and "btn-det-star" in app_js
@@ -1900,11 +1900,138 @@ def test_phase_abc_market_board_news_and_warm_obsidian_ui(client: TestClient):
     assert "IntersectionObserver" in app_js and "activeSparkController" in app_js and "X-History-Backfilling" in app_js
     gz = client.get("/api/v1/stocks/2330/kline?interval=1d&limit=120", headers={"Accept-Encoding": "gzip"})
     assert gz.status_code == 200 and gz.headers.get("content-encoding") == "gzip"
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
     from services.cache import cache_service
-    cache_service.set_json("spark:1m:2330", {"pts": [1080.0, 1085.0], "meta": {"open": 1080.0, "high": 1086.0, "low": 1079.0, "close": 1085.0, "date": "2026-12-18"}}, ttl_seconds=60)
+    from services.realtime_and_news import is_taiwan_market_open as _is_open
+    _now_tw = _dt.now(_tz(_td(hours=8)))
+    _sp_key = f"spark:1m:{'live' if _is_open(_now_tw) else 'eod'}:{_now_tw.strftime('%Y-%m-%d')}:2330"
+    cache_service.set_json(_sp_key, {"pts": [1080.0, 1085.0], "meta": {"open": 1080.0, "high": 1086.0, "low": 1079.0, "close": 1085.0, "date": "2026-12-18"}}, ttl_seconds=60)
     sp = client.get("/api/v1/quotes/sparklines?ids=2330")
     assert sp.status_code == 200 and sp.json()["sparklines"]["2330"] == [1080.0, 1085.0]
-    cache_service.delete("spark:1m:2330")
+    cache_service.delete(_sp_key)
+
+
+def test_monday_0905_realtime_opening_simulation(client: TestClient, monkeypatch):
+    """
+    模擬下週一（2026-12-28）08:55 盤前 -> 09:05 開盤後完整即時行情與走勢切換驗證：
+    1. 08:55 盤前先寫入上週五（2026-12-25）縮圖與盤後快取
+    2. 時鐘跳轉至 09:05 盤中：所有盤前快取 100% 自動失效切換至 live 通道
+    3. 驗證即使 Cnyes 1m 剛開盤僅有昨日資料，盤中分時圖與縮圖也絕不誤秀昨日 266 點，而是即時推進今日 09:00→09:05
+    4. 驗證日 K 線（1d）在盤中自動於最右側補上「今日進行中的即時 K 棒」
+    5. 驗證前端具備可見DOM自動收錄、跨日／開盤清快取與 15 秒分時圖自動重繪機制
+    """
+    from datetime import datetime, timedelta, timezone
+    from services.cache import cache_service
+    import services.realtime_and_news as rtn
+
+    tw_tz = timezone(timedelta(hours=8))
+    mon_0855 = datetime(2026, 12, 28, 8, 55, 0, tzinfo=tw_tz)
+    mon_0905 = datetime(2026, 12, 28, 9, 5, 0, tzinfo=tw_tz)
+    fake_clock = {"now": mon_0855}
+
+    class _FakeDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fake_clock["now"] if tz is None else fake_clock["now"].astimezone(tz)
+
+    cache_service.clear()
+    rtn._LIVE_INTRADAY_TICKS.clear()
+    monkeypatch.setattr(rtn, "datetime", _FakeDateTime)
+
+    friday_bars = [
+        {"date": "2026-12-25", "time": f"09:{m:02d}", "open": 2100.0, "high": 2125.0, "low": 2095.0, "close": 2100.0 + m, "volume": 100}
+        for m in range(1, 21)
+    ]
+    monday_live_batch = {
+        "taiex": {
+            "stock_id": "t00", "name": "加權指數", "price": 38250.0, "prev_close": 38040.02,
+            "change": 209.98, "change_pct": 0.55, "volume": 1200000, "volume_billion": 85.4,
+            "open": 38120.0, "high": 38280.0, "low": 38100.0,
+            "trade_date": "2026-12-28", "updated_time": "20261228 09:05:00", "source": "cnyes_realtime",
+        },
+        "tpex": {
+            "stock_id": "o00", "name": "櫃買指數", "price": 292.10, "prev_close": 290.22,
+            "change": 1.88, "change_pct": 0.65, "volume": 280000, "volume_billion": 22.1,
+            "open": 291.0, "high": 292.5, "low": 290.8,
+            "trade_date": "2026-12-28", "updated_time": "20261228 09:05:00", "source": "cnyes_realtime",
+        },
+        "quotes": {
+            "2330": {
+                "stock_id": "2330", "name": "台積電", "price": 2145.0, "prev_close": 2120.0,
+                "change": 25.0, "change_pct": 1.18, "volume": 4820, "volume_billion": 0.0,
+                "open": 2135.0, "high": 2150.0, "low": 2130.0, "limit_up": 2330.0, "limit_down": 1910.0,
+                "trade_date": "2026-12-28", "updated_time": "20261228 09:05:00", "source": "cnyes_realtime",
+            }
+        },
+    }
+
+    # --- 階段 A：08:55 盤前先載入昨日（2026-12-25）縮圖，建立 6 小時盤後快取 ---
+    monkeypatch.setattr(rtn, "fetch_cnyes_chart_bars", lambda sid, resolution="1", span_seconds=432000: friday_bars)
+    sp_pre = client.get("/api/v1/quotes/sparklines?ids=2330")
+    assert sp_pre.status_code == 200
+    assert sp_pre.json()["meta"]["2330"]["date"] == "2026-12-25"
+    assert sp_pre.json()["sparklines"]["2330"][-1] == 2120.0
+
+    # --- 階段 B：時鐘推進至下週一 09:05 開盤中！---
+    fake_clock["now"] = mon_0905
+    assert rtn.is_taiwan_market_open() is True
+    monkeypatch.setattr(rtn, "fetch_cnyes_batch_quotes", lambda ids: monday_live_batch)
+    # 模擬剛開盤最嚴苛情境：Cnyes 1m 歷史圖表還只回傳上週五（尚未出今日第 1 根 1m），只靠即時報價 tick
+    monkeypatch.setattr(rtn, "fetch_cnyes_chart_bars", lambda sid, resolution="1", span_seconds=432000: friday_bars)
+
+    # 1. /quotes/batch 立即回傳週一 09:05 即時價與 is_market_open=True（同時寫入 _LIVE_INTRADAY_TICKS）
+    qb = client.get("/api/v1/quotes/batch?ids=2330")
+    assert qb.status_code == 200
+    qb_j = qb.json()
+    assert qb_j["is_market_open"] is True
+    assert qb_j["taiex"]["price"] == 38250.0 and qb_j["taiex"]["trade_date"] == "2026-12-28"
+    assert qb_j["quotes"]["2330"]["price"] == 2145.0
+
+    # 2. /quotes/sparklines 絕不可回傳 08:55 快取的上週五 2120.0！須回傳週一今日即時價 2145.0
+    sp_live = client.get("/api/v1/quotes/sparklines?ids=2330")
+    assert sp_live.status_code == 200
+    assert sp_live.json()["meta"]["2330"]["date"] == "2026-12-28"
+    assert sp_live.json()["sparklines"]["2330"][-1] == 2145.0
+
+    # 3. /stocks/2330/intraday：絕不可誤秀上週五 20 筆！須即時建立今日 09:00 -> 09:05（2135 -> 2145）
+    id_res = client.get("/api/v1/stocks/2330/intraday")
+    assert id_res.status_code == 200
+    id_j = id_res.json()
+    assert id_j["is_market_open"] is True
+    assert id_j["quote"]["price"] == 2145.0
+    assert len(id_j["points"]) == 2
+    assert id_j["points"][0]["time"] == "09:00" and id_j["points"][-1]["time"] == "09:05"
+    assert id_j["points"][-1]["price"] == 2145.0
+
+    # 4. /market/intraday：大盤即時分時走勢圖同樣不得誤秀上週五，須從今日 09:00 -> 09:05（38120 -> 38250）
+    mkt_id = client.get("/api/v1/market/intraday?index=TAIEX")
+    assert mkt_id.status_code == 200
+    mkt_j = mkt_id.json()
+    assert mkt_j["is_market_open"] is True
+    assert mkt_j["quote"]["price"] == 38250.0
+    assert mkt_j["points"][-1]["time"] == "09:05" and mkt_j["points"][-1]["price"] == 38250.0
+
+    # 5. /stocks/2330/kline?interval=1d：最右側自動加上今日 2026-12-28 進行中即時日 K 棒（收 2145）
+    kl_res = client.get("/api/v1/stocks/2330/kline?interval=1d&limit=120")
+    assert kl_res.status_code == 200
+    last_bar = kl_res.json()["bars"][-1]
+    assert last_bar["time"] == "2026-12-28" and last_bar["close"] == 2145.0 and last_bar["open"] == 2135.0
+
+    # 6. 前端即時機制檢查（DOM 可見股收錄、跨日／開盤清快取、15 秒分時圖自動重繪）
+    app_js = client.get("/app/app.js").text
+    assert 'querySelectorAll("[data-live-price]")' in app_js
+    assert "lastLiveTradeDate" in app_js and "intradayChartTimer" in app_js and "drawMarketIntradayLoop" in app_js
+
+    # 7. 驗證自動版本偵測 API (/api/v1/app/version) 與前端「升級至最新版本」開機提醒彈窗
+    ver_resp = client.get("/api/v1/app/version")
+    assert ver_resp.status_code == 200
+    ver_body = ver_resp.json()
+    assert ver_body["pwa_version"] == "v27" and ver_body["pwa_version_num"] == 27
+    assert "no-store" in ver_resp.headers.get("cache-control", "")
+    assert client.get("/api/v1/health").json()["pwa_version"] == "v27"
+    assert "checkAppVersionUpdate" in app_js and "openAppUpdateModal" in app_js and "升級至最新版本" in app_js
+    cache_service.clear()
+
 
 
 

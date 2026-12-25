@@ -195,7 +195,13 @@ def fetch_batch_realtime_quotes(db: Session, stock_ids: list[str]) -> dict:
         result["taiex"] = cnyes_res["taiex"]
     if cnyes_res.get("tpex"):
         result["tpex"] = cnyes_res["tpex"]
-    result["quotes"].update(cnyes_res.get("quotes") or {})
+    for code, parsed in (cnyes_res.get("quotes") or {}).items():
+        result["quotes"][code] = parsed
+        d_part = parsed.get("updated_time", "").split(" ")[0] if parsed.get("updated_time") else parsed.get("trade_date", "")
+        t_part = parsed.get("updated_time", "").split(" ")[1] if " " in parsed.get("updated_time", "") else ""
+        if parsed.get("open", 0) > 0 and d_part and code not in _LIVE_INTRADAY_TICKS:
+            _record_live_tick(code, d_part, "09:00", parsed["open"], 0)
+        _record_live_tick(code, d_part, t_part or now_tw.strftime("%H:%M"), parsed["price"], parsed.get("volume", 0))
 
     # 2. 備援引擎：僅當大盤或部分個股未取到時，向官方 TWSE MIS 補齊
     missing_ids = [sid for sid in clean_ids if sid not in result["quotes"]]
@@ -271,8 +277,8 @@ def fetch_batch_realtime_quotes(db: Session, stock_ids: list[str]) -> dict:
 def fetch_batch_intraday_sparklines(db: Session, stock_ids: list[str]) -> dict:
     """
     單股獨立快取＋低併發溫和抓取「當日高精細即時分時走勢縮圖（90 點）與當日 OHLC」：
-    - 徹底改用單股快取鍵 `spark:1m:{sid}`（盤中 60s／盤後 6 小時），跨榜單命中率由 ~5% 提升至 95%+
-    - 單次請求最多即時補抓 12 檔未快取標的，徹底根絕 50 檔併發爬蟲塞爆 0.1 vCPU 導致全站卡頓 20 秒！
+    - 快取鍵嚴格區分 `live/eod` 與當日日期，確保 08:55 寫入的昨日盤後縮圖絕不會殘留到 09:00 開盤後！
+    - 盤中嚴格只採今日（today_iso）真實分時點，若開盤前 1 分鐘 Cnyes 1m 尚未出棒，自動銜接即時 tick，絕不誤畫昨日全天走勢！
     """
     from concurrent.futures import ThreadPoolExecutor
 
@@ -280,15 +286,18 @@ def fetch_batch_intraday_sparklines(db: Session, stock_ids: list[str]) -> dict:
     if not clean_ids:
         return {"sparklines": {}, "meta": {}}
 
-    market_open = is_taiwan_market_open()
-    ttl = 60 if market_open else 21600  # 盤後 6 小時全站共用，不重複爬同一支股票
+    now_tw = datetime.now(TAIPEI_TZ)
+    today_iso = now_tw.strftime("%Y-%m-%d")
+    market_open = is_taiwan_market_open(now_tw)
+    phase = "live" if market_open else "eod"
+    ttl = 45 if market_open else 21600  # 盤中 45 秒自動推進；盤後 6 小時共用且隔日開盤因 phase+date 自動失效
 
     spark_map: dict[str, list[float]] = {}
     meta_map: dict[str, dict] = {}
     missing_ids: list[str] = []
 
     for sid in clean_ids:
-        entry = cache_service.get_json(f"spark:1m:{sid}")
+        entry = cache_service.get_json(f"spark:1m:{phase}:{today_iso}:{sid}")
         if entry is not None:
             if entry.get("pts"):
                 spark_map[sid] = entry["pts"]
@@ -305,33 +314,56 @@ def fetch_batch_intraday_sparklines(db: Session, stock_ids: list[str]) -> dict:
                 bars = fetch_cnyes_chart_bars(sid, resolution="1", span_seconds=86400 * 5)
                 if not bars:
                     bars = fetch_cnyes_chart_bars(sid, resolution="5", span_seconds=86400 * 5)
-                if not bars:
-                    return sid, [], {}
-                latest_day = bars[-1]["date"]
-                day_bars = [b for b in bars if b["date"] == latest_day]
-                if len(day_bars) < 4:
-                    day_bars = bars[-36:]
-                closes = [round(float(b["close"]), 2) for b in day_bars]
-                if len(closes) > 90:
-                    step = (len(closes) - 1) / 89.0
-                    closes = [closes[min(len(closes) - 1, int(round(i * step)))] for i in range(90)]
-                meta = {
-                    "open": round(float(day_bars[0]["open"]), 2),
-                    "high": round(max(float(b["high"]) for b in day_bars), 2),
-                    "low": round(min(float(b["low"]) for b in day_bars), 2),
-                    "close": round(float(day_bars[-1]["close"]), 2),
-                    "date": latest_day,
-                }
-                return sid, closes, meta
+                day_bars: list[dict] = []
+                latest_day = ""
+                if bars:
+                    latest_day = bars[-1]["date"]
+                    if market_open:
+                        # 盤中嚴格只採今日 1m 點位，絕不拿昨日 266 點偽裝今日盤中！
+                        day_bars = [b for b in bars if b["date"] == today_iso]
+                    else:
+                        day_bars = [b for b in bars if b["date"] == latest_day]
+                        if len(day_bars) < 4:
+                            day_bars = bars[-36:]
+
+                if day_bars:
+                    closes = [round(float(b["close"]), 2) for b in day_bars]
+                    if len(closes) > 90:
+                        step = (len(closes) - 1) / 89.0
+                        closes = [closes[min(len(closes) - 1, int(round(i * step)))] for i in range(90)]
+                    meta = {
+                        "open": round(float(day_bars[0]["open"]), 2),
+                        "high": round(max(float(b["high"]) for b in day_bars), 2),
+                        "low": round(min(float(b["low"]) for b in day_bars), 2),
+                        "close": round(float(day_bars[-1]["close"]), 2),
+                        "date": day_bars[-1]["date"],
+                    }
+                    return sid, closes, meta
+
+                # 盤中開盤前 1~2 分鐘若 1m 尚無點位，改用當日即時採樣點（_LIVE_INTRADAY_TICKS）
+                if market_open:
+                    t_day, live_pts = _LIVE_INTRADAY_TICKS.get(sid, ("", []))
+                    if live_pts and t_day.replace("-", "") == today_iso.replace("-", ""):
+                        closes = [round(float(x["price"]), 2) for x in live_pts]
+                        if len(closes) == 1:
+                            closes = [closes[0], closes[0]]
+                        return sid, closes, {
+                            "open": closes[0],
+                            "high": max(closes),
+                            "low": min(closes),
+                            "close": closes[-1],
+                            "date": today_iso,
+                        }
+                return sid, [], {}
             except Exception:
                 return sid, [], {}
 
         with ThreadPoolExecutor(max_workers=6) as ex:
             for sid, pts, meta in ex.map(_fetch_one, fetch_batch):
                 cache_service.set_json(
-                    f"spark:1m:{sid}",
+                    f"spark:1m:{phase}:{today_iso}:{sid}",
                     {"pts": pts, "meta": meta},
-                    ttl_seconds=ttl if pts else 300,
+                    ttl_seconds=ttl if pts else (15 if market_open else 300),
                 )
                 if pts:
                     spark_map[sid] = pts
@@ -348,9 +380,11 @@ def fetch_market_intraday(db: Session, index_code: str = "TAIEX") -> dict:
     """
     code = "TPEx" if str(index_code).upper() in ("TPEX", "OTC", "O00") else "TAIEX"
     cnyes_sym = "TWS:OTC01:INDEX" if code == "TPEx" else "TWS:TSE01:INDEX"
-    market_open = is_taiwan_market_open()
+    now_tw = datetime.now(TAIPEI_TZ)
+    today_iso = now_tw.strftime("%Y-%m-%d")
+    market_open = is_taiwan_market_open(now_tw)
 
-    cache_key = f"market:intraday:{code}"
+    cache_key = f"market:intraday:{code}:{'live' if market_open else 'eod'}"
     cached = cache_service.get_json(cache_key)
     if cached:
         return cached
@@ -430,7 +464,11 @@ def fetch_market_intraday(db: Session, index_code: str = "TAIEX") -> dict:
                     pairs.sort(key=lambda x: x[0])
                     if pairs:
                         latest_day = pairs[-1][1]
-                        day_rows = [x for x in pairs if x[1] == latest_day]
+                        # 盤中嚴格只顯示今日（today_iso）大盤分時點，絕不把上週五全天走勢當作今日開盤！
+                        if market_open:
+                            day_rows = [x for x in pairs if x[1] == today_iso]
+                        else:
+                            day_rows = [x for x in pairs if x[1] == latest_day]
                         cum_p = 0.0
                         for idx_i, (_ts, _d, hm, px, vol) in enumerate(day_rows, 1):
                             cum_p += px
@@ -446,6 +484,21 @@ def fetch_market_intraday(db: Session, index_code: str = "TAIEX") -> dict:
                             quote["price"] = day_rows[-1][3]
     except Exception as exc:
         logger.debug("Market intraday chart fetch failed (%s): %s", code, exc)
+
+    # 盤中若即時指數已跳動至最新分鐘，即時補上／刷新末點（確保 09:01 剛開盤即有即時動態走勢）
+    if market_open and quote.get("price", 0) > 0 and quote.get("trade_date") == today_iso:
+        live_hm = now_tw.strftime("%H:%M")
+        live_px = round(float(quote["price"]), 2)
+        if not points:
+            open_px = round(float(quote.get("open") or quote.get("prev_close") or live_px), 2)
+            points.append({"time": "09:00", "price": open_px, "avg_price": open_px, "volume": 0})
+            if live_hm != "09:00":
+                points.append({"time": live_hm, "price": live_px, "avg_price": round((open_px + live_px) / 2, 2), "volume": 0})
+        elif points[-1]["time"] == live_hm:
+            points[-1]["price"] = live_px
+        elif live_hm > points[-1]["time"]:
+            avg_p = round((points[-1]["avg_price"] * len(points) + live_px) / (len(points) + 1), 2)
+            points.append({"time": live_hm, "price": live_px, "avg_price": avg_p, "volume": 0})
 
     # 零假數據原則：若無真實盤中 1 分鐘點位則誠實回傳空 points（絕不硬造 4 點折線）
     res = {
@@ -509,7 +562,10 @@ def fetch_intraday_data(db: Session, stock_id: str) -> dict:
     1) TWSE MIS（官方即時價量、開高低、漲停／跌停／昨收、五檔委買委賣）
     2) Yahoo Finance 1m（當日 09:00–13:30 逐分鐘走勢、分時量柱與即時均價線 VWAP）
     """
-    cache_key = f"intraday:{stock_id}"
+    now_tw = datetime.now(TAIPEI_TZ)
+    today_iso = now_tw.strftime("%Y-%m-%d")
+    market_open = is_taiwan_market_open(now_tw)
+    cache_key = f"intraday:{stock_id}:{'live' if market_open else 'eod'}"
     cached = cache_service.get_json(cache_key)
     if cached:
         return cached
@@ -642,7 +698,8 @@ def fetch_intraday_data(db: Session, stock_id: str) -> dict:
         cnyes_1m = fetch_cnyes_chart_bars(stock_id, resolution="1", span_seconds=86400 * 5)
         if cnyes_1m:
             latest_day = cnyes_1m[-1]["date"]
-            day_bars = [b for b in cnyes_1m if b["date"] == latest_day]
+            # 盤中嚴格只採今日 1m 走勢，避免 09:01 剛開盤誤秀昨日全天 266 點！
+            day_bars = [b for b in cnyes_1m if b["date"] == today_iso] if market_open else [b for b in cnyes_1m if b["date"] == latest_day]
             cum_pv = 0.0
             cum_v = 0.0
             for b in day_bars:
@@ -669,18 +726,36 @@ def fetch_intraday_data(db: Session, stock_id: str) -> dict:
     except Exception as exc:
         logger.debug("Cnyes 1m intraday fetch failed for %s: %s", stock_id, exc)
 
-    # 備援：僅使用真實即時 MIS 採樣點（零假數據原則：無真實分時點位時誠實回傳空陣列）
+    # 備援：僅使用當日真實即時採樣點（零假數據原則：不把昨日資料當今日）
     if not points:
-        _, live_pts = _LIVE_INTRADAY_TICKS.get(stock_id, ("", []))
-        if len(live_pts) >= 2:
+        t_day, live_pts = _LIVE_INTRADAY_TICKS.get(stock_id, ("", []))
+        if len(live_pts) >= 2 and (not market_open or t_day.replace("-", "") == today_iso.replace("-", "")):
             points = [{"time": x["time"], "price": x["price"], "avg_price": x["avg_price"], "volume": x["volume"]} for x in live_pts]
+
+    # 盤中即時末點推進：確保 09:01 剛開盤與每次 15 秒刷新都即時貼合最新成交價
+    if market_open and quote_info.get("price", 0) > 0:
+        upd_str = str(quote_info.get("updated_time") or "")
+        is_today_quote = today_iso.replace("-", "") in upd_str.replace("-", "")
+        if is_today_quote:
+            live_hm = now_tw.strftime("%H:%M")
+            live_px = round(float(quote_info["price"]), 2)
+            if not points:
+                open_px = round(float(quote_info.get("open") or quote_info.get("prev_close") or live_px), 2)
+                points.append({"time": "09:00", "price": open_px, "avg_price": open_px, "volume": 0})
+                if live_hm != "09:00":
+                    points.append({"time": live_hm, "price": live_px, "avg_price": round((open_px + live_px) / 2, 2), "volume": 0})
+            elif points[-1]["time"] == live_hm:
+                points[-1]["price"] = live_px
+            elif live_hm > points[-1]["time"]:
+                avg_p = round((points[-1]["avg_price"] * len(points) + live_px) / (len(points) + 1), 2)
+                points.append({"time": live_hm, "price": live_px, "avg_price": avg_p, "volume": 0})
 
     quote_info["source"] = intraday_source
     if quote_info["amplitude_pct"] == 0.0 and quote_info["prev_close"] > 0 and quote_info["high"] > 0:
         quote_info["amplitude_pct"] = round(((quote_info["high"] - quote_info["low"]) / quote_info["prev_close"]) * 100.0, 2)
 
-    result = {"quote": quote_info, "points": points, "is_market_open": is_taiwan_market_open()}
-    cache_service.set_json(cache_key, result, ttl_seconds=6)
+    result = {"quote": quote_info, "points": points, "is_market_open": market_open}
+    cache_service.set_json(cache_key, result, ttl_seconds=6 if market_open else 60)
     return result
 
 
@@ -791,12 +866,18 @@ def fetch_multi_interval_kline(
     if interval not in INTERVAL_TO_YAHOO:
         interval = "1d"
 
-    cache_key = f"kline:{stock_id}:{interval}:{int(adjusted)}:{limit}"
+    now_tw = datetime.now(TAIPEI_TZ)
+    today_iso = now_tw.strftime("%Y-%m-%d")
+    market_open = is_taiwan_market_open(now_tw)
+    phase = "live" if market_open else "eod"
+    cache_key = f"kline:{stock_id}:{interval}:{int(adjusted)}:{limit}:{phase}"
     cached = cache_service.get_json(cache_key)
     if cached:
         return cached
 
     _y_int, _y_range, ttl = INTERVAL_TO_YAHOO[interval]
+    if market_open and interval == "1d":
+        ttl = 15
     raw_bars: list[dict] = []
     source = "finmind_db"
     note = ""
@@ -814,6 +895,25 @@ def fetch_multi_interval_kline(
             {"time": r.trade_date.isoformat(), "open": r.open, "high": r.high, "low": r.low, "close": r.close, "volume": r.volume}
             for r in db_rows
         ]
+        # 盤中即時補上「今日進行中的即時日 K 棒」，確保週一 09:05 開盤打開日 K 線最右側即為今日即時 K 棒！
+        if market_open:
+            try:
+                live_q = (fetch_batch_realtime_quotes(db, [stock_id]).get("quotes") or {}).get(stock_id)
+                if live_q and live_q.get("price", 0) > 0 and live_q.get("trade_date") == today_iso:
+                    live_bar = {
+                        "time": today_iso,
+                        "open": round(float(live_q.get("open") or live_q["price"]), 2),
+                        "high": round(float(live_q.get("high") or live_q["price"]), 2),
+                        "low": round(float(live_q.get("low") or live_q["price"]), 2),
+                        "close": round(float(live_q["price"]), 2),
+                        "volume": int(live_q.get("volume") or 0),
+                    }
+                    if raw_bars and raw_bars[-1]["time"] == today_iso:
+                        raw_bars[-1] = live_bar
+                    else:
+                        raw_bars.append(live_bar)
+            except Exception:
+                pass
     elif interval in ("1wk", "1mo"):
         c_res = "W" if interval == "1wk" else "M"
         span = 86400 * 2200 if interval == "1wk" else 86400 * 4500

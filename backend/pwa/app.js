@@ -93,11 +93,19 @@
   const liveSparkMeta = {}; // stock_id -> { open, high, low, close, date }（供迷你日 K 棒使用）
   const liveMarket = { taiex: null, tpex: null, updatedTime: "" };
   let liveTickerTimer = null;
+  let intradayChartTimer = null;
   let lastSparkRefreshAt = 0;
   let lastMarketOpen = false;
+  let lastLiveTradeDate = "";
   let tabRenderSeq = 0; // 全域分頁切換序號，徹底杜絕慢回應覆蓋新分頁
 
-  const PWA_VERSION = "v25";
+  const PWA_VERSION = "v27";
+  const parsePwaVerNum = (v) => {
+    const m = String(v || "").match(/(\d+)/);
+    return m ? Number(m[1]) : 0;
+  };
+  const PWA_VERSION_NUM = parsePwaVerNum(PWA_VERSION);
+  let lastVersionCheckAt = 0;
   const AUTH_TOKEN_KEY = "chip_auth_token_v1";
   const AUTH_USER_KEY = "chip_auth_user_v1";
   const DEFAULT_PERMS = {
@@ -219,7 +227,14 @@
       },
       result: null
     },
-    settings: { alerts: [], brokers: [], health: null }
+    settings: { alerts: [], brokers: [], health: null },
+    appUpdate: {
+      latestVersion: PWA_VERSION,
+      latestNum: PWA_VERSION_NUM,
+      hasUpdate: false,
+      releaseNotes: "",
+      checkedAt: 0
+    }
   };
 
   const $ = (sel) => document.querySelector(sel);
@@ -254,6 +269,93 @@
     el.classList.remove("hidden");
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => el.classList.add("hidden"), 2400);
+  }
+
+  async function performAppUpgrade(targetVersion = "") {
+    showToast(`正在升級至最新版本${targetVersion ? ` (${targetVersion})` : ""}...`);
+    try {
+      // 僅清除系統頁面與 SWR 快取，完整保留會員登入憑證、自選清單與個人偏好
+      try { localStorage.removeItem(SWR_KEY); } catch { }
+      if ("caches" in window) {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((k) => caches.delete(k)));
+      }
+      if ("serviceWorker" in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map((r) => r.unregister()));
+      }
+    } catch { }
+    const vTag = encodeURIComponent(targetVersion || "latest");
+    window.location.replace(`/app?v=${vTag}&reload=${Date.now()}`);
+  }
+
+  function openAppUpdateModal(upd) {
+    if (!upd || !upd.hasUpdate) return;
+    openModal(`🚀 發現新版本（${upd.latestVersion}）`, `
+      <div style="display:grid;gap:12px">
+        <div style="display:flex;align-items:center;justify-content:center;gap:10px;padding:12px;border-radius:12px;background:var(--bg-elevated);border:1px solid rgba(223,186,118,0.4)">
+          <div style="text-align:center">
+            <div class="sub" style="font-size:11.5px">目前版本</div>
+            <div class="mono" style="font-size:18px;font-weight:700;margin-top:2px">${esc(PWA_VERSION)}</div>
+          </div>
+          <span class="gold" style="font-size:20px;font-weight:800">→</span>
+          <div style="text-align:center">
+            <div class="gold" style="font-size:11.5px;font-weight:700">最新版本</div>
+            <div class="mono gold" style="font-size:20px;font-weight:800;margin-top:2px">${esc(upd.latestVersion)}</div>
+          </div>
+        </div>
+        ${upd.releaseNotes ? `
+          <div style="font-size:13.5px;line-height:1.55;color:var(--text-sub);background:var(--bg);padding:10px 12px;border-radius:10px;border:1px solid var(--border)">
+            <div style="font-weight:700;color:var(--text);margin-bottom:4px">✨ 本次更新重點</div>
+            <div>${esc(upd.releaseNotes)}</div>
+          </div>
+        ` : ""}
+        <div class="sub" style="font-size:12px;line-height:1.45">升級僅需 2 秒且會完整保留您的會員登入狀態、自選清單與通知設定。</div>
+        <button id="btn-modal-do-upgrade" class="btn-primary">🚀 立即升級至最新版本（${esc(upd.latestVersion)}）</button>
+        <button id="btn-modal-later-upgrade" class="gold-link" style="padding:6px 0;font-size:13px;color:var(--text-sub)">稍後再說（可隨時於「設定」升級）</button>
+      </div>
+    `);
+    $("#btn-modal-do-upgrade").onclick = () => performAppUpgrade(upd.latestVersion);
+    $("#btn-modal-later-upgrade").onclick = () => {
+      try { sessionStorage.setItem("chip_upd_dismissed_ver", upd.latestVersion); } catch { }
+      closeModal();
+    };
+  }
+
+  async function checkAppVersionUpdate({ showPrompt = true, manual = false } = {}) {
+    const now = Date.now();
+    if (!manual && now - lastVersionCheckAt < 180000) return state.appUpdate;
+    lastVersionCheckAt = now;
+    try {
+      const res = await fetch(`${API}/app/version?_t=${now}`, { cache: "no-store" });
+      if (!res.ok) return state.appUpdate;
+      const info = await res.json();
+      const latestVer = String(info.pwa_version || PWA_VERSION);
+      const latestNum = Number(info.pwa_version_num || parsePwaVerNum(latestVer));
+      const hasUpdate = latestNum > PWA_VERSION_NUM;
+      state.appUpdate = {
+        latestVersion: latestVer,
+        latestNum,
+        hasUpdate,
+        releaseNotes: String(info.release_notes || ""),
+        checkedAt: now
+      };
+      const dot = $("#settings-update-dot");
+      if (dot) dot.classList.toggle("hidden", !hasUpdate);
+
+      if (hasUpdate && showPrompt) {
+        const dismissed = sessionStorage.getItem("chip_upd_dismissed_ver");
+        const modalOpen = !$("#modal-backdrop")?.classList.contains("hidden");
+        if ((manual || dismissed !== latestVer) && (!modalOpen || manual)) {
+          openAppUpdateModal(state.appUpdate);
+        }
+      } else if (manual && !hasUpdate) {
+        showToast(`✅ 目前已是最新版本（PWA ${PWA_VERSION}）`);
+      }
+      return state.appUpdate;
+    } catch {
+      return state.appUpdate;
+    }
   }
 
   async function apiFetch(path, options = {}) {
@@ -631,6 +733,11 @@
     }
     const ids = new Set();
     if (state.activeStockId) ids.add(state.activeStockId);
+    // 優先收集目前畫面上所有可見的 [data-live-price] 個股（完整涵蓋自選、行情貢獻點數、熱門股、挖寶、個股！）
+    document.querySelectorAll("[data-live-price]").forEach((el) => {
+      const sid = el.dataset.livePrice;
+      if (sid) ids.add(sid);
+    });
     const activeGrp = state.groups[Math.min(state.selectedGroupIdx, state.groups.length - 1)];
     if (activeGrp) activeGrp.stockIds.forEach((s) => ids.add(s));
     if (state.ranking.data?.items) {
@@ -644,7 +751,21 @@
       const res = await fetch(`${API}/quotes/batch?ids=${encodeURIComponent(idParam)}&_t=${Date.now()}`, { cache: "no-store" });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const batch = await res.json();
+      const prevOpen = lastMarketOpen;
       lastMarketOpen = Boolean(batch.is_market_open);
+      const liveDate = batch.taiex?.trade_date || "";
+
+      // 偵測「剛開盤 (08:59→09:00)」或「跨新交易日」：立即清除昨日殘留縮圖與盤後快取，絕不顯示昨日舊線圖！
+      if ((!prevOpen && lastMarketOpen) || (liveDate && lastLiveTradeDate && liveDate !== lastLiveTradeDate)) {
+        Object.keys(liveSparklines).forEach((k) => delete liveSparklines[k]);
+        Object.keys(liveSparkMeta).forEach((k) => delete liveSparkMeta[k]);
+        Object.keys(swrMem).forEach((k) => {
+          if (k.startsWith("/market/") || k.startsWith("/rankings") || k.startsWith("/stocks")) delete swrMem[k];
+        });
+        saveJSON(SWR_KEY, swrMem);
+        lastSparkRefreshAt = 0;
+      }
+      if (liveDate) lastLiveTradeDate = liveDate;
 
       // 1. 更新頂部大盤膠囊、首頁大盤卡片（含即時成交額億元）與記憶體大盤總覽
       if (batch.taiex && batch.taiex.price > 0) {
@@ -675,14 +796,14 @@
         }
         const txVol = $("#live-taiex-vol");
         if (txVol && tx.volume_billion > 0) {
-          txVol.textContent = `量 ${tx.volume_billion.toFixed(0)}億`;
+          txVol.textContent = `${tx.volume_billion.toFixed(1)}億`;
         }
         const dtTag = $("#live-market-date");
         if (dtTag) {
           const hm = (tx.updated_time || "").split(" ")[1]?.slice(0, 5) || "";
           dtTag.innerHTML = lastMarketOpen
             ? `<span class="live-dot"></span>盤中 ${hm}`
-            : (tx.trade_date ? tx.trade_date.slice(5) : "");
+            : (tx.trade_date || "");
         }
       }
       if (batch.tpex && batch.tpex.price > 0) {
@@ -703,6 +824,10 @@
         if (tpChg) {
           tpChg.textContent = `${fmtSigned(tp.change)} (${fmtSigned(tp.change_pct, 2, "%")})`;
           tpChg.className = `mono ${colorCls(tp.change)}`;
+        }
+        const tpVol = $("#live-tpex-vol");
+        if (tpVol && tp.volume_billion > 0) {
+          tpVol.textContent = `${tp.volume_billion.toFixed(1)}億`;
         }
       }
 
@@ -2060,7 +2185,7 @@
             <div>
               <div style="font-size:15px;font-weight:700;margin-bottom:4px">
                 ${mk.indexChart === "TPEx" ? "櫃買指數 (TPEx)" : "加權指數 (TAIEX)"}
-                <span class="sub mono" style="font-size:13px;font-weight:500;margin-left:6px">${esc(o.trade_date)}</span>
+                <span class="sub mono" style="font-size:13px;font-weight:600;margin-left:6px" id="live-market-date">${lastMarketOpen ? '<span class="live-dot"></span>盤中即時' : esc(o.trade_date)}</span>
               </div>
               <div style="display:flex;align-items:baseline;gap:10px">
                 <span class="mono ${colorCls(mk.indexChart === "TPEx" ? o.tpex_change : o.taiex_change)}" style="font-size:32px;font-weight:800" id="${mk.indexChart === "TPEx" ? "live-tpex-close" : "live-taiex-close"}">
@@ -2073,7 +2198,7 @@
             </div>
             <div style="text-align:right">
               <div class="sub" style="font-size:12px">成交金額</div>
-              <div class="mono gold" style="font-size:17px;font-weight:800" id="live-taiex-vol">${Number(mk.indexChart === "TPEx" ? o.tpex_volume_billion : o.taiex_volume_billion).toFixed(1)}億</div>
+              <div class="mono gold" style="font-size:17px;font-weight:800" id="${mk.indexChart === "TPEx" ? "live-tpex-vol" : "live-taiex-vol"}">${Number(mk.indexChart === "TPEx" ? o.tpex_volume_billion : o.taiex_volume_billion).toFixed(1)}億</div>
             </div>
           </div>
 
@@ -2117,18 +2242,27 @@
           b.onclick = () => { mk.indexChart = b.dataset.idxChart; renderMarket(mySeq); };
         });
 
-        fetch(`${API}/market/intraday?index=${encodeURIComponent(mk.indexChart)}&_t=${Date.now()}`, { cache: "no-store" })
-          .then((r) => r.json())
-          .then((data) => {
-            if (mySeq !== tabRenderSeq || myMkSeq !== marketFetchSeq) return;
-            const cEl = $("#mkt-tab-intraday-chart");
-            const iEl = $("#mkt-tab-intraday-info");
-            if (cEl && window.ChipCharts) window.ChipCharts.mountIntradayChart(cEl, data, iEl);
-          })
-          .catch(() => {
-            const cEl = $("#mkt-tab-intraday-chart");
-            if (cEl) cEl.innerHTML = '<div class="loading-box" style="padding:20px">暫無盤中走勢資料</div>';
-          });
+        const drawMarketIntradayLoop = () => {
+          if (mySeq !== tabRenderSeq || myMkSeq !== marketFetchSeq || state.tab !== "market" || mk.subtab !== "index") return;
+          fetch(`${API}/market/intraday?index=${encodeURIComponent(mk.indexChart)}&_t=${Date.now()}`, { cache: "no-store" })
+            .then((r) => r.json())
+            .then((data) => {
+              if (mySeq !== tabRenderSeq || myMkSeq !== marketFetchSeq || state.tab !== "market" || mk.subtab !== "index") return;
+              const cEl = $("#mkt-tab-intraday-chart");
+              const iEl = $("#mkt-tab-intraday-info");
+              if (cEl && window.ChipCharts) window.ChipCharts.mountIntradayChart(cEl, data, iEl);
+              if (data.is_market_open && !document.hidden) {
+                clearTimeout(intradayChartTimer);
+                intradayChartTimer = setTimeout(drawMarketIntradayLoop, 15000);
+              }
+            })
+            .catch(() => {
+              const cEl = $("#mkt-tab-intraday-chart");
+              if (cEl && !cEl.querySelector("canvas")) cEl.innerHTML = '<div class="loading-box" style="padding:20px">暫無盤中走勢資料</div>';
+            });
+        };
+        clearTimeout(intradayChartTimer);
+        drawMarketIntradayLoop();
       } catch (e) {
         body.innerHTML = `<div class="loading-box">無法載入大盤指數資料（${esc(e.message)}）</div>`;
       }
@@ -3210,6 +3344,15 @@
     `;
 
     ChipCharts.mountIntradayChart($("#intraday-chart-box"), data, $("#intraday-info"));
+    // 盤中每 15 秒自動靜默重繪即時分時走勢與五檔委買賣，零閃爍持續推進！
+    clearTimeout(intradayChartTimer);
+    if (data.is_market_open) {
+      intradayChartTimer = setTimeout(() => {
+        if (!document.hidden && state.tab === "detail" && state.activeStockId === sid && state.detailSection === "intraday" && document.body.contains(body)) {
+          renderSubIntraday(body, sid).catch(() => { });
+        }
+      }, 15000);
+    }
   }
 
   // ---- 4-2. K線（日/週/月/60/30/15/5/1分 + 還原 + KD + MACD + 手指十字標線） ----
@@ -3966,13 +4109,15 @@
       const [alerts, brokers, health] = await Promise.all([
         auth.token ? apiFetch("/alerts").catch(() => []) : Promise.resolve([]),
         auth.token ? apiFetch("/tracked-brokers").catch(() => []) : Promise.resolve([]),
-        apiFetch("/health")
+        apiFetch("/health"),
+        checkAppVersionUpdate({ showPrompt: false, manual: false })
       ]);
       state.settings = { alerts, brokers, health };
     } catch { }
     if (mySeq !== tabRenderSeq || state.tab !== "settings") return;
 
     const { alerts, brokers, health } = state.settings;
+    const upd = state.appUpdate || { latestVersion: PWA_VERSION, hasUpdate: false };
     const isStandalone = window.matchMedia("(display-mode: standalone)").matches || window.navigator.standalone;
     // 即時手機推播通道（Telegram/LINE/Web Push）：預設鎖定，僅系統總管可見；須總管於後台手動開啟後一般與 VIP 會員方可見
     const canSeePushChannels = Boolean(auth.user?.is_super_admin || auth.permissions?.enable_push_channels === true);
@@ -4079,13 +4224,23 @@
           `).join("") || '<div class="sub" style="font-size:12px">尚無追蹤分點</div>')}
         </div>
 
-        <div class="card" style="font-size:12px">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
-            <strong>☁️ 《籌碼追追追》雲端狀態（API v${esc(health?.version || "2.0.0")}・PWA ${PWA_VERSION}）</strong>
+        <div class="card" style="font-size:13px">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
+            <strong>☁️ 《籌碼追追追》系統版本與狀態</strong>
+            <span class="badge ${upd.hasUpdate ? "badge-warn" : "badge-twse"}">${upd.hasUpdate ? `🆕 可升級 ${esc(upd.latestVersion)}` : `✅ 已是最新`}</span>
           </div>
-          <div class="sub mono">狀態：${health?.status === "ok" ? "🟢 連線正常" : "🔴 離線"}・收錄檔數：${health?.stock_count || 0} 檔</div>
-          <div class="sub mono">行情基準：${health?.latest_trade_date || "-"}・集保基準：${health?.latest_tdcc_date || "-"}</div>
-          <button id="btn-force-update" class="btn-ghost" style="margin-top:10px;width:100%">🔄 清除快取並強制更新至最新版</button>
+          <div class="sub mono" style="font-size:12.5px;line-height:1.6">
+            <div>目前版本：<strong style="color:var(--text)">PWA ${PWA_VERSION}</strong>　｜　雲端最新：<strong class="${upd.hasUpdate ? "gold" : ""}" style="${upd.hasUpdate ? "" : "color:var(--text)"}">PWA ${esc(upd.latestVersion)}</strong></div>
+            <div>雲端連線：${health?.status === "ok" ? "🟢 正常" : "🔴 離線"}（API v${esc(health?.version || "2.0.0")}・${health?.stock_count || 0} 檔）</div>
+            <div>行情基準：${health?.latest_trade_date || "-"}　｜　集保基準：${health?.latest_tdcc_date || "-"}</div>
+          </div>
+          ${upd.hasUpdate && upd.releaseNotes ? `<div style="margin-top:8px;padding:8px 10px;border-radius:8px;background:var(--gold-soft);font-size:12px;line-height:1.45;color:var(--text)">✨ 新版亮點（${esc(upd.latestVersion)}）：${esc(upd.releaseNotes)}</div>` : ""}
+          <button id="btn-upgrade-latest" class="${upd.hasUpdate ? "btn-primary" : "btn-ghost"}" style="margin-top:12px;width:100%;font-weight:700">
+            ${upd.hasUpdate ? `🚀 升級至最新版本（${PWA_VERSION} → ${esc(upd.latestVersion)}）` : `🚀 升級至最新版本（目前 ${PWA_VERSION}・點擊檢查）`}
+          </button>
+          <div style="text-align:center;margin-top:8px">
+            <button id="btn-force-update" class="gold-link" style="font-size:11.5px;color:var(--text-sub)">若畫面異常可點此強制重新載入快取</button>
+          </div>
         </div>
       </div>
     `;
@@ -4097,22 +4252,23 @@
     const btnOpenReg = $("#btn-open-reg");
     if (btnOpenReg) btnOpenReg.onclick = () => openAuthModal("register");
     $("#chk-dark").onchange = (e) => { state.theme = e.target.checked ? "dark" : "light"; syncPreferencesToCloud(); applyThemeAndVIP(); };
+    const btnUpgradeLatest = $("#btn-upgrade-latest");
+    if (btnUpgradeLatest) {
+      btnUpgradeLatest.onclick = async () => {
+        if (state.appUpdate?.hasUpdate) {
+          await performAppUpgrade(state.appUpdate.latestVersion);
+          return;
+        }
+        showToast("正在檢查雲端最新版本...");
+        const latest = await checkAppVersionUpdate({ showPrompt: true, manual: true });
+        if (latest?.hasUpdate) {
+          renderSettings(mySeq);
+        }
+      };
+    }
     const btnForceUpdate = $("#btn-force-update");
     if (btnForceUpdate) {
-      btnForceUpdate.onclick = async () => {
-        showToast("正在清除快取並更新...");
-        try {
-          if ("caches" in window) {
-            const keys = await caches.keys();
-            await Promise.all(keys.map((k) => caches.delete(k)));
-          }
-          if ("serviceWorker" in navigator) {
-            const regs = await navigator.serviceWorker.getRegistrations();
-            await Promise.all(regs.map((r) => r.unregister()));
-          }
-        } catch { }
-        window.location.replace(`/app?reload=${Date.now()}`);
-      };
+      btnForceUpdate.onclick = () => performAppUpgrade(state.appUpdate?.latestVersion || PWA_VERSION);
     }
     main.querySelectorAll("[data-del-alert]").forEach((b) => { b.onclick = async () => { await apiFetch(`/alerts/${b.dataset.delAlert}`, { method: "DELETE" }); showToast("已刪除通知"); renderSettings(mySeq); }; });
     main.querySelectorAll("[data-del-broker]").forEach((b) => { b.onclick = async () => { await apiFetch(`/tracked-brokers/${b.dataset.delBroker}`, { method: "DELETE" }); showToast("已移除分點"); renderSettings(mySeq); }; });
@@ -4367,9 +4523,10 @@
 
   function switchTab(tab) {
     const mySeq = ++tabRenderSeq;
-    // 切換分頁立即中止背景縮圖與預載，把 100% 網路與伺服器連線讓給新頁面！
+    // 切換分頁立即中止背景縮圖、分時輪詢與預載，把 100% 網路與伺服器連線讓給新頁面！
     clearTimeout(sparkBatchTimer);
     clearTimeout(siblingPrefetchTimer);
+    clearTimeout(intradayChartTimer);
     if (activeSparkController) { try { activeSparkController.abort(); } catch { } }
     if (sparkObserver) { try { sparkObserver.disconnect(); } catch { } sparkObserver = null; }
     state.tab = tab;
@@ -4440,7 +4597,9 @@
     }
   }
 
-  initAuthAndBoot();
+  initAuthAndBoot().then(() => {
+    setTimeout(() => checkAppVersionUpdate({ showPrompt: true, manual: false }), 1200);
+  });
   refreshMarketPill();
   if (auth.token) {
     apiFetch("/alerts").then((a) => { state.settings.alerts = a; }).catch(() => { });
@@ -4450,6 +4609,7 @@
     if (!document.hidden) {
       refreshMarketPill();
       pollLiveQuotes();
+      checkAppVersionUpdate({ showPrompt: true, manual: false });
     }
   };
   document.addEventListener("visibilitychange", onResumeLive);
