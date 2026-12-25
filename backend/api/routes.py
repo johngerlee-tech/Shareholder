@@ -201,14 +201,47 @@ def auth_sync_watchlist(
     groups = payload.get("groups")
     if not isinstance(groups, list):
         raise HTTPException(status_code=400, detail="groups 必須為陣列")
-    # 依後台設定的免費版群組上限檢查；VIP 或超級總管解鎖無限組
+    # 權限檢核：免費版預設僅提供 5 檔權值股唯讀瀏覽，不允許自建或編修自選股；VIP 與超級總管完全開放
     perms = get_free_permissions(db)
-    free_max = int(perms.get("free_watchlist_max_groups", 2))
-    if user.plan != "vip" and not is_super_admin_email(user.email) and len(groups) > free_max:
-        raise HTTPException(status_code=403, detail=f"免費版自選群組上限為 {free_max} 組")
+    is_privileged = user.plan == "vip" or is_super_admin_email(user.email)
+    if not is_privileged:
+        if not perms.get("free_watchlist_editable", False):
+            raise HTTPException(
+                status_code=403,
+                detail="免費版僅提供預設 5 檔台股權值股瀏覽，不支援編輯或自建自選股；請升級 VIP 或待管理員核准解鎖",
+            )
+        free_max = int(perms.get("free_watchlist_max_groups", 2))
+        if len(groups) > free_max:
+            raise HTTPException(status_code=403, detail=f"免費版自選群組上限為 {free_max} 組")
     user.watchlist_json = json.dumps(groups, ensure_ascii=False)
     db.commit()
     return {"status": "saved", "count": len(groups)}
+
+
+@router.put("/auth/preferences", tags=["Auth"])
+def auth_sync_preferences(
+    payload: dict,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    db: Session = Depends(get_db),
+):
+    """個人化設定雲端同步（各股大股東門檻、深色主題等，嚴格依登入帳號隔離）"""
+    import json
+    user = get_user_from_bearer(db, authorization)
+    prefs = payload.get("preferences")
+    if not isinstance(prefs, dict):
+        raise HTTPException(status_code=400, detail="preferences 必須為物件")
+    clean_prefs: dict = {}
+    if isinstance(prefs.get("thresholds"), dict):
+        clean_prefs["thresholds"] = prefs["thresholds"]
+    if prefs.get("theme") in ("dark", "light"):
+        clean_prefs["theme"] = prefs["theme"]
+    if isinstance(prefs.get("major_days"), int):
+        clean_prefs["major_days"] = prefs["major_days"]
+    if isinstance(prefs.get("kline_interval"), str):
+        clean_prefs["kline_interval"] = prefs["kline_interval"][:12]
+    user.preferences_json = json.dumps(clean_prefs, ensure_ascii=False)
+    db.commit()
+    return {"status": "saved", "preferences": clean_prefs}
 
 
 # ==================== 超級總管專屬管理後台 API（僅限 johngerlee@gmail.com） ====================

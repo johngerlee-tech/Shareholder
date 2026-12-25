@@ -288,6 +288,7 @@ class User(Base):
     vip_approved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     admin_note: Mapped[str] = mapped_column(String(255), default="")
     watchlist_json: Mapped[str] = mapped_column(Text, default="")
+    preferences_json: Mapped[str] = mapped_column(Text, default="")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     last_login_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)

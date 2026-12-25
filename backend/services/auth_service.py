@@ -119,6 +119,14 @@ def serialize_user(user: User, include_admin_fields: bool = False) -> dict[str, 
             groups = json.loads(user.watchlist_json)
         except Exception:
             groups = None
+    preferences: dict[str, Any] = {}
+    if getattr(user, "preferences_json", None):
+        try:
+            parsed_pref = json.loads(user.preferences_json)
+            if isinstance(parsed_pref, dict):
+                preferences = parsed_pref
+        except Exception:
+            preferences = {}
     super_admin = is_super_admin_email(user.email)
     effective_plan = "vip" if (super_admin or user.plan == "vip") else "free"
     data = {
@@ -133,6 +141,7 @@ def serialize_user(user: User, include_admin_fields: bool = False) -> dict[str, 
         "approval_status": "approved" if super_admin else (user.approval_status or "pending"),
         "vip_source": "super_admin" if super_admin else (user.vip_source or ""),
         "watchlist_groups": groups,
+        "preferences": preferences,
         "created_at": user.created_at.isoformat() if user.created_at else None,
         "last_login_at": user.last_login_at.isoformat() if user.last_login_at else None,
     }
@@ -340,7 +349,8 @@ DEFAULT_FREE_PERMISSIONS: dict[str, Any] = {
     "free_broker_reports": True,       # 分點日報與分點主力
     "free_vip_strategies": False,      # 進階 VIP 策略（預設限 VIP，總管可隨時開放）
     "free_show_banner": True,          # 免費版底部方案橫幅
-    "free_watchlist_max_groups": 2,    # 免費會員自選群組數量上限
+    "free_watchlist_editable": False,  # 免費版是否允許編輯／自建自選股（預設關閉：僅唯讀 5 檔台股權值股，VIP 解鎖編修）
+    "free_watchlist_max_groups": 2,    # 開放免費編輯時之群組上限
     "enable_push_channels": False,     # 即時手機推播通道（Telegram/LINE/Web Push）：預設鎖定僅超級總管可見，須由總管手動開放
 }
 

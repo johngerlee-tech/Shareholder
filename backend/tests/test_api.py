@@ -846,20 +846,25 @@ def test_auth_register_login_google_free_plan_and_watchlist_sync(client: TestCli
     me = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {token}"})
     assert me.status_code == 200 and me.json()["user"]["email"] == "investor@example.com"
 
-    # 4. 雲端自選同步：免費版允許 2 組、超過 2 組回 403
-    ok_wl = client.put(
+    # 4. 雲端自選同步：免費版預設僅唯讀 5 檔台股權值股，嘗試編輯／自建自選股一律回 403
+    free_wl_denied = client.put(
         "/api/v1/auth/watchlist",
         headers={"Authorization": f"Bearer {token}"},
-        json={"groups": [{"id": "g1", "name": "核心", "stockIds": ["2330"]}, {"id": "g2", "name": "AI", "stockIds": ["2317"]}]},
+        json={"groups": [{"id": "g1", "name": "核心", "stockIds": ["2330"]}]},
     )
-    assert ok_wl.status_code == 200
+    assert free_wl_denied.status_code == 403
+    assert "權值股" in free_wl_denied.json()["detail"]
 
-    over_wl = client.put(
-        "/api/v1/auth/watchlist",
+    # 個人偏好設定（大股東門檻／主題）仍可獨立保存至該登入帳號
+    pref_ok = client.put(
+        "/api/v1/auth/preferences",
         headers={"Authorization": f"Bearer {token}"},
-        json={"groups": [{"id": "g1"}, {"id": "g2"}, {"id": "g3"}]},
+        json={"preferences": {"theme": "light", "thresholds": {"2330": {"major": 600, "minor": 10}}}},
     )
-    assert over_wl.status_code == 403
+    assert pref_ok.status_code == 200
+    me_after = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {token}"}).json()["user"]
+    assert me_after["preferences"]["theme"] == "light"
+    assert me_after["preferences"]["thresholds"]["2330"]["major"] == 600
 
     # 5. Google 帳號首次登入 -> 自動建立帳號且預設為免費版 (free)
     db = SessionLocal()
@@ -955,15 +960,17 @@ def test_super_admin_console_vip_approval_and_dynamic_permissions(client: TestCl
     p_put = client.put(
         "/api/v1/admin/permissions",
         headers={"Authorization": f"Bearer {admin_token}"},
-        json={"free_intraday_kline": True, "free_vip_strategies": True, "free_watchlist_max_groups": 4},
+        json={"free_intraday_kline": True, "free_vip_strategies": True, "free_watchlist_editable": True, "free_watchlist_max_groups": 4},
     )
     assert p_put.status_code == 200
+    assert p_put.json()["free_permissions"]["free_watchlist_editable"] is True
     assert p_put.json()["free_permissions"]["free_watchlist_max_groups"] == 4
     assert p_put.json()["free_permissions"]["free_vip_strategies"] is True
 
-    # 確認 /auth/config 即時同步後台權限，且免費會員現在可儲存 4 組自選群組
+    # 確認 /auth/config 即時同步後台權限，且總管開放後免費會員可儲存 4 組自選群組
     cfg = client.get("/api/v1/auth/config").json()
     assert cfg["free_permissions"]["free_intraday_kline"] is True
+    assert cfg["free_permissions"]["free_watchlist_editable"] is True
     assert cfg["free_permissions"]["free_watchlist_max_groups"] == 4
     wl4 = client.put(
         "/api/v1/auth/watchlist",
@@ -971,6 +978,13 @@ def test_super_admin_console_vip_approval_and_dynamic_permissions(client: TestCl
         json={"groups": [{"id": "g1"}, {"id": "g2"}, {"id": "g3"}, {"id": "g4"}]},
     )
     assert wl4.status_code == 200
+
+    # 恢復預設關閉免費版編輯自選股，確保後續測試維持預設唯讀五檔權值股政策
+    assert client.put(
+        "/api/v1/admin/permissions",
+        headers={"Authorization": f"Bearer {admin_token}"},
+        json={"free_watchlist_editable": False},
+    ).status_code == 200
 
     # 7. 驗證獨立 /admin 頁面可存取（帶 no-store）且主 App index.html 不含管理後台入口
     adm_page = client.get("/admin")
@@ -1742,6 +1756,75 @@ def test_official_dividends_persistence_and_fundamentals_schedule(client: TestCl
         assert by8069[2025]["cash_yield_pct"] == 3.24 and by8069[2024]["cash_yield_pct"] == 2.31
     finally:
         db.close()
+
+
+def test_multi_account_complete_isolation_and_free_bluechip_readonly(client: TestClient):
+    """
+    驗證多帳號 100% 完整隔離與免費版 5 檔權值股唯讀機制：
+    1. 超級總管 johngerlee@gmail.com 儲存之「庫存股／機會股」、個人偏好、到價通知、追蹤分點，其他新帳號完全看不到
+    2. 新註冊免費會員預設無法編修自選股（403），但可獨立建立自己的到價通知、追蹤分點與個人偏好設定
+    3. 升級為 VIP 後可建立自己的自選清單，且與總管及其他會員完全互不干擾
+    4. 前端 PWA v22 具備五檔權值股預設唯讀、編輯提示與帳號命名空間隔離儲存
+    """
+    # 1. 超級總管登入並寫入私人「庫存股／機會股」、偏好與到價通知
+    adm = client.post("/api/v1/auth/login", json={"email": "johngerlee@gmail.com", "password": "admin-password-123"}).json()
+    h_adm = {"Authorization": f"Bearer {adm['access_token']}"}
+    assert client.put(
+        "/api/v1/auth/watchlist",
+        headers=h_adm,
+        json={"groups": [{"id": "adm1", "name": "庫存股", "stockIds": ["6416"]}, {"id": "adm2", "name": "機會股", "stockIds": ["8069"]}]},
+    ).status_code == 200
+    assert client.post(
+        "/api/v1/alerts",
+        headers=h_adm,
+        json={"stock_id": "6416", "alert_type": "price_above", "threshold_value": 180.0},
+    ).status_code == 200
+
+    # 2. 兩位全新會員註冊登入 -> 皆不得看到總管的庫存股／機會股或到價通知
+    u1 = client.post(
+        "/api/v1/auth/register",
+        json={"email": "fresh1@example.com", "password": "password123", "display_name": "新戶一", "accepted_disclaimer": True},
+    ).json()
+    u2 = client.post(
+        "/api/v1/auth/register",
+        json={"email": "fresh2@example.com", "password": "password123", "display_name": "新戶二", "accepted_disclaimer": True},
+    ).json()
+    h1 = {"Authorization": f"Bearer {u1['access_token']}"}
+    h2 = {"Authorization": f"Bearer {u2['access_token']}"}
+
+    assert u1["user"]["watchlist_groups"] is None and u2["user"]["watchlist_groups"] is None
+    assert client.get("/api/v1/alerts", headers=h1).json() == []
+    assert client.get("/api/v1/alerts", headers=h2).json() == []
+    assert client.get("/api/v1/tracked-brokers", headers=h1).json() == []
+
+    # 3. 免費會員禁止自建／編修自選股 (403)，但可建立彼此完全隔離的個人到價通知與偏好
+    assert client.put("/api/v1/auth/watchlist", headers=h1, json={"groups": [{"id": "x", "name": "自建", "stockIds": ["2330"]}]}).status_code == 403
+    a1 = client.post("/api/v1/alerts", headers=h1, json={"stock_id": "2330", "alert_type": "price_above", "threshold_value": 1200.0})
+    assert a1.status_code == 200
+    assert len(client.get("/api/v1/alerts", headers=h1).json()) == 1
+    assert client.get("/api/v1/alerts", headers=h2).json() == []
+    assert client.put("/api/v1/auth/preferences", headers=h1, json={"preferences": {"theme": "light", "thresholds": {"2330": {"major": 400, "minor": 10}}}}).status_code == 200
+    assert client.get("/api/v1/auth/me", headers=h2).json()["user"]["preferences"] == {}
+
+    # 4. 總管核准 u1 升級 VIP -> u1 可建立自己的自選清單，且與總管、u2 100% 隔離
+    assert client.post(f"/api/v1/admin/users/{u1['user']['id']}/approve-vip", headers=h_adm, json={}).status_code == 200
+    assert client.put(
+        "/api/v1/auth/watchlist",
+        headers=h1,
+        json={"groups": [{"id": "u1g", "name": "新戶一專屬清單", "stockIds": ["2330", "2454"]}]},
+    ).status_code == 200
+    assert client.get("/api/v1/auth/me", headers=h1).json()["user"]["watchlist_groups"][0]["name"] == "新戶一專屬清單"
+    assert client.get("/api/v1/auth/me", headers=h_adm).json()["user"]["watchlist_groups"][0]["name"] == "庫存股"
+    assert client.get("/api/v1/auth/me", headers=h2).json()["user"]["watchlist_groups"] is None
+
+    # 5. 前端五檔著名權值股唯讀、帳號命名空間隔離與後台開關檢查
+    app_js = client.get("/app/app.js").text
+    admin_html = client.get("/admin").text
+    assert 'stockIds: ["2330", "2317", "2454", "2308", "2881"]' in app_js
+    assert "loadUserScopedState" in app_js and "canEditWatchlist" in app_js and "promptWatchlistUpgrade" in app_js
+    assert "isPersonalApiPath" in app_js and "/auth/preferences" in app_js
+    assert "p-wl-editable" in admin_html and "free_watchlist_editable" in admin_html
+
 
 
 

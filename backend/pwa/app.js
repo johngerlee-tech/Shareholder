@@ -2,10 +2,11 @@
 (() => {
   const API = "/api/v1";
 
-  const DEFAULT_GROUPS = [
-    { id: "g1", name: "核心半導體", category: "產業", stockIds: ["2330", "2454", "3661", "3529", "5274"] },
-    { id: "g2", name: "AI 波段觀察", category: "波段策略", stockIds: ["2317", "2382", "3017", "6669", "2345"] }
+  // 免費版預設五檔台股經典權值股（唯讀不可編修：台積電、鴻海、聯發科、台達電、富邦金）
+  const FREE_BLUECHIP_GROUPS = () => [
+    { id: "free_bluechips", name: "台股五大權值股", category: "權值精選", stockIds: ["2330", "2317", "2454", "2308", "2881"] }
   ];
+  const DEFAULT_GROUPS = FREE_BLUECHIP_GROUPS();
 
   const DETAIL_TABS = [
     ["intraday", "走勢"],
@@ -63,20 +64,27 @@
     try { localStorage.setItem(k, JSON.stringify(v)); } catch { }
   };
 
-  // SWR 秒開本地快取引擎（升版 v7 清除舊版快取，切分頁 0.05 秒秒顯上次數據）
-  const SWR_KEY = "chip_swr_cache_v7";
+  // SWR 秒開本地快取引擎（升版 v8 清除舊版快取；嚴禁快取個人敏感 API 如 /alerts、/tracked-brokers、/auth/）
+  const SWR_KEY = "chip_swr_cache_v8";
   const swrMem = loadJSON(SWR_KEY, {});
+  const isPersonalApiPath = (path) => /^\/(alerts|tracked-brokers|auth|admin)\b/.test(String(path || ""));
   function swrRead(path) {
+    if (isPersonalApiPath(path)) return null;
     const entry = swrMem[path];
     return entry ? entry.d : null;
   }
   function swrWrite(path, data) {
+    if (isPersonalApiPath(path)) return;
     swrMem[path] = { t: Date.now(), d: data };
     const keys = Object.keys(swrMem);
     if (keys.length > 32) {
       keys.sort((a, b) => (swrMem[a]?.t || 0) - (swrMem[b]?.t || 0));
       for (let i = 0; i < keys.length - 28; i++) delete swrMem[keys[i]];
     }
+    saveJSON(SWR_KEY, swrMem);
+  }
+  function clearPersonalSwrCache() {
+    Object.keys(swrMem).forEach((k) => { if (isPersonalApiPath(k)) delete swrMem[k]; });
     saveJSON(SWR_KEY, swrMem);
   }
   const stocksMap = {}; // stock_id -> StockSummaryDTO（供自選股即時查找，修正 ReferenceError）
@@ -89,7 +97,7 @@
   let lastMarketOpen = false;
   let tabRenderSeq = 0; // 全域分頁切換序號，徹底杜絕慢回應覆蓋新分頁
 
-  const PWA_VERSION = "v21";
+  const PWA_VERSION = "v22";
   const AUTH_TOKEN_KEY = "chip_auth_token_v1";
   const AUTH_USER_KEY = "chip_auth_user_v1";
   const DEFAULT_PERMS = {
@@ -100,6 +108,7 @@
     free_broker_reports: true,
     free_vip_strategies: false,
     free_show_banner: true,
+    free_watchlist_editable: false,
     free_watchlist_max_groups: 2,
     enable_push_channels: false
   };
@@ -110,6 +119,18 @@
     googleClientId: "",
     permissions: { ...DEFAULT_PERMS, ...loadJSON("chip_free_perms_v1", {}) }
   };
+  // 立即清除舊版未依帳號隔離之全域鍵，杜絕其他會員看到系統總管或前一位登入者留下的庫存股／機會股／設定
+  ["chip_groups_v1", "chip_thresholds_v2", "chip_push_cfg_v1"].forEach((oldK) => {
+    try { localStorage.removeItem(oldK); } catch { }
+  });
+  const userScope = () => (auth.user?.id ? `u_${auth.user.id}` : "guest");
+  const groupsKeyFor = (scope = userScope()) => `chip_groups_v2_${scope}`;
+  const thrKeyFor = (scope = userScope()) => `chip_thresholds_v3_${scope}`;
+  const pushKeyFor = (scope = userScope()) => `chip_push_cfg_v2_${scope}`;
+  const themeKeyFor = (scope = userScope()) => `chip_theme_v2_${scope}`;
+  const canEditWatchlist = () => Boolean(
+    auth.user && (auth.user.is_vip || auth.user.is_super_admin || auth.permissions?.free_watchlist_editable === true)
+  );
   const defaultPushConfig = () => ({
     telegram_bot_token: "",
     telegram_chat_id: "",
@@ -118,11 +139,11 @@
     webhook_url: "",
     web_push_enabled: false
   });
-  let pushConfig = { ...defaultPushConfig(), ...loadJSON("chip_push_cfg_v1", {}) };
+  let pushConfig = { ...defaultPushConfig(), ...loadJSON(pushKeyFor(), {}) };
   const triggeredAlertsToday = new Set();
 
   const normalizeGroups = (raw) => {
-    if (!Array.isArray(raw) || !raw.length) return DEFAULT_GROUPS.map((g) => ({ ...g, stockIds: [...g.stockIds] }));
+    if (!Array.isArray(raw) || !raw.length) return FREE_BLUECHIP_GROUPS();
     const cleaned = raw
       .filter((g) => g && typeof g === "object" && g.name)
       .map((g, i) => ({
@@ -131,21 +152,29 @@
         category: String(g.category || "自訂"),
         stockIds: Array.isArray(g.stockIds) ? g.stockIds.map((x) => String(x).trim()).filter(Boolean) : []
       }));
-    return cleaned.length ? cleaned : DEFAULT_GROUPS.map((g) => ({ ...g, stockIds: [...g.stockIds] }));
+    return cleaned.length ? cleaned : FREE_BLUECHIP_GROUPS();
+  };
+
+  const resolveInitialGroups = () => {
+    if (!canEditWatchlist()) return FREE_BLUECHIP_GROUPS();
+    if (Array.isArray(auth.user?.watchlist_groups) && auth.user.watchlist_groups.length) {
+      return normalizeGroups(auth.user.watchlist_groups);
+    }
+    return normalizeGroups(loadJSON(groupsKeyFor(), FREE_BLUECHIP_GROUPS()));
   };
 
   const state = {
     tab: "ranking",
     activeStockId: "2330",
-    navStockList: ["2330", "2317", "2454", "3017", "8069"], // 供 ◀ ▶ 單手切換上下檔
+    navStockList: ["2330", "2317", "2454", "2308", "2881"], // 供 ◀ ▶ 單手切換上下檔
     detailSection: "kline",
-    isVIP: Boolean(auth.user?.is_vip),
-    theme: loadJSON("chip_theme", "dark"),
-    groups: normalizeGroups(loadJSON("chip_groups_v1", DEFAULT_GROUPS)),
+    isVIP: Boolean(auth.user?.is_vip || auth.user?.is_super_admin),
+    theme: auth.user?.preferences?.theme || loadJSON(themeKeyFor(), loadJSON("chip_theme", "dark")),
+    groups: resolveInitialGroups(),
     selectedGroupIdx: 0,
     showFundamentals: false,
     watchlistSort: { key: null, dir: "desc" },
-    thresholds: loadJSON("chip_thresholds_v2", { "2330": { major: 1000, minor: 10 } }),
+    thresholds: auth.user?.preferences?.thresholds || loadJSON(thrKeyFor(), { "2330": { major: 1000, minor: 10 } }),
     kline: { interval: "1d", minutePick: "60m", adjusted: false },
     majorChart: { fixedScale: false, days: 240 },
     brokerDaily: { days: 1 },
@@ -201,7 +230,8 @@
   };
   const setThr = (sid, patch) => {
     state.thresholds[sid] = { ...getThr(sid), ...patch };
-    saveJSON("chip_thresholds_v2", state.thresholds);
+    saveJSON(thrKeyFor(), state.thresholds);
+    syncPreferencesToCloud();
   };
 
   let toastTimer = null;
@@ -210,7 +240,7 @@
     el.textContent = msg;
     el.classList.remove("hidden");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.add("hidden"), 2200);
+    toastTimer = setTimeout(() => el.classList.add("hidden"), 2400);
   }
 
   async function apiFetch(path, options = {}) {
@@ -231,8 +261,27 @@
     return data;
   }
 
+  function syncPreferencesToCloud() {
+    saveJSON(thrKeyFor(), state.thresholds);
+    saveJSON(themeKeyFor(), state.theme);
+    if (!auth.token) return;
+    fetch(`${API}/auth/preferences`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${auth.token}` },
+      body: JSON.stringify({
+        preferences: {
+          thresholds: state.thresholds,
+          theme: state.theme,
+          major_days: state.majorChart.days,
+          kline_interval: state.kline.interval
+        }
+      })
+    }).catch(() => { });
+  }
+
   function syncWatchlistToCloud() {
-    saveJSON("chip_groups_v1", state.groups);
+    if (!canEditWatchlist()) return;
+    saveJSON(groupsKeyFor(), state.groups);
     if (!auth.token) return;
     fetch(`${API}/auth/watchlist`, {
       method: "PUT",
@@ -241,8 +290,42 @@
     }).catch(() => { });
   }
 
+  function loadUserScopedState(user) {
+    // 嚴格依目前登入帳號重置並載入專屬資料，徹底杜絕多帳號互相殘留自選股、到價通知、分點或門檻設定
+    clearPersonalSwrCache();
+    state.settings.alerts = [];
+    state.settings.brokers = [];
+    state.selectedGroupIdx = 0;
+    state.watchlistSort = { key: null, dir: "desc" };
+    state.isVIP = Boolean(user?.is_vip || user?.is_super_admin);
+
+    const scope = user?.id ? `u_${user.id}` : "guest";
+    if (!canEditWatchlist()) {
+      // 訪客與免費會員一律固定呈現 5 檔台股著名權值股（唯讀不可編修）
+      state.groups = FREE_BLUECHIP_GROUPS();
+    } else if (Array.isArray(user?.watchlist_groups) && user.watchlist_groups.length) {
+      state.groups = normalizeGroups(user.watchlist_groups);
+      saveJSON(groupsKeyFor(scope), state.groups);
+    } else {
+      // 全新 VIP／總管帳號尚未有雲端自選：僅讀自己專屬命名空間，絕不沿用前一位登入者的群組
+      state.groups = normalizeGroups(loadJSON(groupsKeyFor(scope), FREE_BLUECHIP_GROUPS()));
+    }
+
+    const prefs = (user && typeof user.preferences === "object" && user.preferences) ? user.preferences : {};
+    state.thresholds = (prefs.thresholds && typeof prefs.thresholds === "object")
+      ? { ...prefs.thresholds }
+      : loadJSON(thrKeyFor(scope), { "2330": { major: 1000, minor: 10 } });
+    state.theme = (prefs.theme === "light" || prefs.theme === "dark")
+      ? prefs.theme
+      : loadJSON(themeKeyFor(scope), "dark");
+    if (typeof prefs.major_days === "number") state.majorChart.days = prefs.major_days;
+    if (typeof prefs.kline_interval === "string" && prefs.kline_interval) state.kline.interval = prefs.kline_interval;
+
+    pushConfig = { ...defaultPushConfig(), ...loadJSON(pushKeyFor(scope), {}) };
+  }
+
   function updateAuthUI() {
-    state.isVIP = Boolean(auth.user?.is_vip);
+    state.isVIP = Boolean(auth.user?.is_vip || auth.user?.is_super_admin);
     applyThemeAndVIP();
     const btn = $("#btn-auth-account");
     if (!btn) return;
@@ -251,7 +334,7 @@
       btn.textContent = ch;
       btn.style.color = "var(--gold)";
       btn.style.fontWeight = "800";
-      btn.title = `${auth.user.display_name}（${auth.user.plan === "vip" ? "VIP" : "免費版"}）`;
+      btn.title = `${auth.user.display_name}（${auth.user.is_super_admin ? "超級總管" : (auth.user.is_vip ? "VIP" : "免費版")}）`;
     } else {
       btn.textContent = "👤";
       btn.style.color = "";
@@ -265,16 +348,17 @@
     auth.user = user || null;
     saveJSON(AUTH_TOKEN_KEY, auth.token);
     saveJSON(AUTH_USER_KEY, auth.user);
-    if (Array.isArray(user?.watchlist_groups) && user.watchlist_groups.length) {
-      state.groups = normalizeGroups(user.watchlist_groups);
-      saveJSON("chip_groups_v1", state.groups);
-    }
+    loadUserScopedState(auth.user);
     updateAuthUI();
+    if (auth.token) {
+      apiFetch("/alerts").then((a) => { state.settings.alerts = Array.isArray(a) ? a : []; }).catch(() => { });
+      apiFetch("/tracked-brokers").then((b) => { state.settings.brokers = Array.isArray(b) ? b : []; }).catch(() => { });
+    }
   }
 
   function logoutUser() {
     setAuthSession("", null);
-    showToast("已登出帳號");
+    showToast("已登出帳號，已清除個人暫存資料");
     switchTab(state.tab);
   }
 
@@ -332,7 +416,7 @@
             <button class="seg-btn ${mode === "register" ? "active" : ""}" data-auth-m="register">第一次註冊</button>
           </div>
           <div style="background:rgba(245,181,46,0.1);border:1px solid rgba(245,181,46,0.3);border-radius:10px;padding:8px 10px;font-size:11px;line-height:1.45">
-            🎁 註冊後立即免費啟用：自選 2 組雲端同步、即時分時／K 線、16 項挖寶排行與基礎策略。<span class="sub">（VIP 商用功能待上架後開放）</span>
+            🎁 免費註冊即享：5 檔台股權值股看盤、個人專屬到價通知、即時分時／K 線與 16 項挖寶排行。<span class="sub">（自建自選股與進階策略為 VIP 專屬功能）</span>
           </div>
 
           <div id="auth-disclaimer-box" style="background:var(--bg-elevated);border:1px solid var(--border);border-radius:10px;padding:10px;max-height:140px;overflow-y:auto;-webkit-overflow-scrolling:touch">
@@ -724,7 +808,36 @@
     return true;
   }
 
+  function promptWatchlistUpgrade() {
+    if (!auth.user) {
+      showToast("免費訪客僅提供 5 檔權值股瀏覽，請先登入或升級 VIP 解鎖自建自選股");
+      openAuthModal("register");
+      return;
+    }
+    openModal("🔒 自建與編輯自選股（VIP 專屬功能）", `
+      <div style="display:grid;gap:12px;font-size:13px;line-height:1.6">
+        <div class="card" style="background:rgba(245,181,46,0.1);border-color:rgba(245,181,46,0.4)">
+          <div class="gold" style="font-weight:700;margin-bottom:4px">免費版自選股使用說明</div>
+          <div>免費會員預設可查看 <strong>台股五大權值股</strong>（2330 台積電、2317 鴻海、2454 聯發科、2308 台達電、2881 富邦金）即時走勢與籌碼分析，<strong>不支援新增、刪除或自建自選分類</strong>。</div>
+        </div>
+        <div>升級 <strong>VIP 會員</strong>（或由管理員審批核准）後即可解鎖：</div>
+        <ul style="margin:0;padding-left:18px;display:grid;gap:4px;color:var(--text-sub)">
+          <li>無限組自訂自選分類（依庫存／波段／產業自由分群）</li>
+          <li>各頁點擊星星自由加入指定分類、拖曳排序與跨裝置雲端同步</li>
+          <li>完整 VIP 多因子策略模型與無廣告介面</li>
+        </ul>
+        <button id="btn-wl-upg-ok" type="button" class="btn-primary">我知道了</button>
+      </div>
+    `);
+    const okBtn = $("#btn-wl-upg-ok");
+    if (okBtn) okBtn.onclick = closeModal;
+  }
+
   function openWatchlistPickerModal(sid, name = "", onChange = null) {
+    if (!canEditWatchlist()) {
+      promptWatchlistUpgrade();
+      return;
+    }
     state.groups = normalizeGroups(state.groups);
     const titleLabel = name ? `${name} (${sid})` : sid;
     const drawPicker = () => {
@@ -1074,9 +1187,15 @@
   async function renderWatchlist(mySeq = tabRenderSeq) {
     $("#nav-title").textContent = "自選股";
     const main = $("#main-content");
-    state.groups = normalizeGroups(state.groups);
-    if (state.selectedGroupIdx < 0 || state.selectedGroupIdx >= state.groups.length) {
+    const editable = canEditWatchlist();
+    if (!editable) {
+      state.groups = FREE_BLUECHIP_GROUPS();
       state.selectedGroupIdx = 0;
+    } else {
+      state.groups = normalizeGroups(state.groups);
+      if (state.selectedGroupIdx < 0 || state.selectedGroupIdx >= state.groups.length) {
+        state.selectedGroupIdx = 0;
+      }
     }
     const grp = state.groups[state.selectedGroupIdx];
     const renderView = () => {
@@ -1123,7 +1242,7 @@
             <div class="wl-swipe-row" data-swipe-sid="${s.stock_id}">
               <div class="swipe-actions">
                 <button class="swipe-act-btn swipe-act-alert" data-sw-alert="${s.stock_id}" data-stock-name="${esc(s.name)}" data-cur-price="${dispPrice}"><span>🔔</span><span>通知</span></button>
-                <button class="swipe-act-btn swipe-act-del" data-sw-del="${s.stock_id}" data-stock-name="${esc(s.name)}"><span>✕</span><span>移除</span></button>
+                ${editable ? `<button class="swipe-act-btn swipe-act-del" data-sw-del="${s.stock_id}" data-stock-name="${esc(s.name)}"><span>✕</span><span>移除</span></button>` : ""}
               </div>
               <div class="wl-row-inner" style="display:block" data-open-stock="${s.stock_id}">
                 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
@@ -1153,7 +1272,7 @@
           <div class="wl-swipe-row" data-swipe-sid="${s.stock_id}">
             <div class="swipe-actions">
               <button class="swipe-act-btn swipe-act-alert" data-sw-alert="${s.stock_id}" data-stock-name="${esc(s.name)}" data-cur-price="${dispPrice}"><span>🔔</span><span>通知</span></button>
-              <button class="swipe-act-btn swipe-act-del" data-sw-del="${s.stock_id}" data-stock-name="${esc(s.name)}"><span>✕</span><span>移除</span></button>
+              ${editable ? `<button class="swipe-act-btn swipe-act-del" data-sw-del="${s.stock_id}" data-stock-name="${esc(s.name)}"><span>✕</span><span>移除</span></button>` : ""}
             </div>
             <div class="wl-row-inner" data-open-stock="${s.stock_id}">
               <div class="wl-col-stock">
@@ -1181,10 +1300,19 @@
         <div class="section-pad" style="padding-bottom:6px">
           <div class="h-scroll">
             ${groupPills}
-            <button id="btn-wl-search-add" class="pill" style="border-color:rgba(245,181,46,0.45);color:var(--gold)">+ 搜股加入</button>
-            <button id="btn-add-group" class="pill">+ 新增群組</button>
-            <button id="btn-edit-group" class="pill">✎ 編輯清單</button>
+            ${editable ? `
+              <button id="btn-wl-search-add" class="pill" style="border-color:rgba(245,181,46,0.45);color:var(--gold)">+ 搜股加入</button>
+              <button id="btn-add-group" class="pill">+ 新增群組</button>
+              <button id="btn-edit-group" class="pill">✎ 編輯清單</button>
+            ` : `
+              <button id="btn-wl-locked-tip" class="pill" style="border-color:rgba(245,181,46,0.45);color:var(--gold)">🔒 自建自選（VIP）</button>
+            `}
           </div>
+          ${!editable ? `
+            <div id="wl-readonly-banner" style="margin-top:8px;padding:8px 10px;border-radius:10px;background:rgba(245,181,46,0.1);border:1px solid rgba(245,181,46,0.35);font-size:11.5px;line-height:1.45;cursor:pointer">
+              🔒 <strong class="gold">免費版唯讀模式</strong>：預設提供台股五大權值股即時看盤，不提供編修或自建自選分類。<span class="gold" style="text-decoration:underline">了解 VIP 解鎖方式</span>
+            </div>
+          ` : ""}
         </div>
         <div class="wl-table-header">
           <button class="wl-sort-btn ${state.watchlistSort.key === "stock" ? "active" : ""}" data-wl-sort="stock">股票 <span style="font-size:10px">${sortArrow("stock")}</span></button>
@@ -1303,9 +1431,15 @@
             });
           };
         });
+        const btnWlLocked = $("#btn-wl-locked-tip");
+        if (btnWlLocked) btnWlLocked.onclick = promptWatchlistUpgrade;
+        const wlBanner = $("#wl-readonly-banner");
+        if (wlBanner) wlBanner.onclick = promptWatchlistUpgrade;
         const btnWlSearchAdd = $("#btn-wl-search-add");
         if (btnWlSearchAdd) btnWlSearchAdd.onclick = () => openSearchModal();
-        $("#btn-add-group").onclick = () => {
+        const btnAddGroup = $("#btn-add-group");
+        if (btnAddGroup) btnAddGroup.onclick = () => {
+          if (!canEditWatchlist()) { promptWatchlistUpgrade(); return; }
           const freeMax = Number(auth.permissions.free_watchlist_max_groups || 2);
           const limit = state.isVIP ? 99 : freeMax;
           if (state.groups.length >= limit) { showToast(`免費版上限 ${freeMax} 組群組（升級 VIP 可解鎖無限組）`); return; }
@@ -1326,7 +1460,9 @@
             renderWatchlist(mySeq);
           };
         };
-        $("#btn-edit-group").onclick = () => {
+        const btnEditGroup = $("#btn-edit-group");
+        if (btnEditGroup) btnEditGroup.onclick = () => {
+          if (!canEditWatchlist()) { promptWatchlistUpgrade(); return; }
           if (!grp) return;
           let editTab = "stocks"; // "stocks" | "groups"
           let confirmDelGroupId = null;
@@ -3086,7 +3222,7 @@
     if (btnOpenLogin) btnOpenLogin.onclick = () => openAuthModal("login");
     const btnOpenReg = $("#btn-open-reg");
     if (btnOpenReg) btnOpenReg.onclick = () => openAuthModal("register");
-    $("#chk-dark").onchange = (e) => { state.theme = e.target.checked ? "dark" : "light"; saveJSON("chip_theme", state.theme); applyThemeAndVIP(); };
+    $("#chk-dark").onchange = (e) => { state.theme = e.target.checked ? "dark" : "light"; syncPreferencesToCloud(); applyThemeAndVIP(); };
     const btnForceUpdate = $("#btn-force-update");
     if (btnForceUpdate) {
       btnForceUpdate.onclick = async () => {
@@ -3124,7 +3260,7 @@
         }
         const perm = await Notification.requestPermission();
         pushConfig.web_push_enabled = perm === "granted";
-        saveJSON("chip_push_cfg_v1", pushConfig);
+        saveJSON(pushKeyFor(), pushConfig);
         if (perm === "granted") {
           try { new Notification("《籌碼追追追》通知已開啟", { body: "盤中觸及您設定的到價門檻時將立即提醒！", icon: "/app/icons/icon-192.png" }); } catch { }
           showToast("已開啟系統通知！");
@@ -3138,7 +3274,7 @@
     if (btnSavePush) {
       btnSavePush.onclick = () => {
         pushConfig = collectPushInputs();
-        saveJSON("chip_push_cfg_v1", pushConfig);
+        saveJSON(pushKeyFor(), pushConfig);
         showToast("已儲存推播通道設定！");
       };
     }
@@ -3155,7 +3291,7 @@
           return;
         }
         pushConfig = collectPushInputs();
-        saveJSON("chip_push_cfg_v1", pushConfig);
+        saveJSON(pushKeyFor(), pushConfig);
         try {
           const res = await apiFetch("/alerts/test-push", { method: "POST", body: JSON.stringify(pushConfig) });
           if (!res.configured_channels?.length) {
@@ -3225,17 +3361,22 @@
   // ==================== 全域個股搜尋（防抖 + AbortController + 一鍵加入指定自選清單） ====================
 
   async function openSearchModal() {
-    state.groups = normalizeGroups(state.groups);
+    const editable = canEditWatchlist();
+    state.groups = editable ? normalizeGroups(state.groups) : FREE_BLUECHIP_GROUPS();
     let targetGroupIdx = Math.min(Math.max(0, state.selectedGroupIdx), state.groups.length - 1);
 
     openModal("搜尋台股標的", `
       <input id="global-q" class="input" placeholder="輸入代號、名稱或產業（如 2330、台積電、6191）" style="margin-bottom:8px" />
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;font-size:12px">
-        <span class="sub" style="white-space:nowrap">一鍵加入清單：</span>
-        <select id="search-target-grp" class="select" style="padding:6px 10px;font-size:12px">
-          ${state.groups.map((g, idx) => `<option value="${idx}" ${idx === targetGroupIdx ? "selected" : ""}>${esc(g.name)} (${g.stockIds.length}檔)</option>`).join("")}
-        </select>
-      </div>
+      ${editable ? `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;font-size:12px">
+          <span class="sub" style="white-space:nowrap">一鍵加入清單：</span>
+          <select id="search-target-grp" class="select" style="padding:6px 10px;font-size:12px">
+            ${state.groups.map((g, idx) => `<option value="${idx}" ${idx === targetGroupIdx ? "selected" : ""}>${esc(g.name)} (${g.stockIds.length}檔)</option>`).join("")}
+          </select>
+        </div>
+      ` : `
+        <div class="sub" style="font-size:11.5px;margin-bottom:10px">🔒 免費版可搜尋並查看所有台股完整分析（自建自選股為 VIP 專屬）</div>
+      `}
       <div id="global-q-list" style="display:grid;gap:6px"></div>
     `);
 
@@ -3250,7 +3391,7 @@
       const tgtGrp = state.groups[targetGroupIdx] || state.groups[0];
       const ids = lastList.map((x) => x.stock_id);
       box.innerHTML = lastList.map((s) => {
-        const inTarget = tgtGrp ? tgtGrp.stockIds.includes(s.stock_id) : false;
+        const inTarget = editable && tgtGrp ? tgtGrp.stockIds.includes(s.stock_id) : false;
         return `
           <div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:10px;cursor:pointer" data-pick-sid="${s.stock_id}">
             <div style="min-width:0;flex:1">
@@ -3262,7 +3403,7 @@
               <div class="mono ${colorCls(s.change)}" style="font-size:11px">${fmtSigned(s.change_pct, 2, "%")}</div>
             </div>
             <button class="btn-ghost" data-search-watch="${s.stock_id}" data-stock-name="${esc(s.name)}" style="flex-shrink:0;padding:6px 10px;font-size:12px;font-weight:700;${inTarget ? "border-color:var(--gold);color:var(--gold);background:rgba(245,181,46,0.16)" : ""}">
-              ${inTarget ? "★ 已加入" : "+ 自選"}
+              ${editable ? (inTarget ? "★ 已加入" : "+ 自選") : "🔒 自選"}
             </button>
           </div>
         `;
@@ -3274,6 +3415,10 @@
       box.querySelectorAll("[data-search-watch]").forEach((btn) => {
         btn.onclick = (e) => {
           e.stopPropagation();
+          if (!canEditWatchlist()) {
+            promptWatchlistUpgrade();
+            return;
+          }
           const sid = btn.dataset.searchWatch;
           const sname = btn.dataset.stockName;
           const grpObj = state.groups[targetGroupIdx];
@@ -3394,13 +3539,19 @@
     if (auth.token) {
       try {
         const me = await apiFetch("/auth/me");
-        if (me?.user) setAuthSession(auth.token, me.user);
+        if (me?.user) {
+          setAuthSession(auth.token, me.user);
+          if (state.tab === "watchlist" || state.tab === "settings") switchTab(state.tab);
+        }
       } catch {
         setAuthSession("", null);
       }
-    } else if (!sessionStorage.getItem("chip_guest_ok")) {
-      // 首次開啟引導註冊／登入（亦可點「先以免費訪客身分體驗」）
-      setTimeout(() => { if (!auth.user) openAuthModal("register"); }, 450);
+    } else {
+      loadUserScopedState(null);
+      if (!sessionStorage.getItem("chip_guest_ok")) {
+        // 首次開啟引導註冊／登入（亦可點「先以免費訪客身分體驗」）
+        setTimeout(() => { if (!auth.user) openAuthModal("register"); }, 450);
+      }
     }
   }
 

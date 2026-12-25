@@ -56,6 +56,7 @@ def init_db() -> None:
         ("users", "vip_approved_by", "VARCHAR(255) DEFAULT ''"),
         ("users", "vip_approved_at", "TIMESTAMP"),
         ("users", "admin_note", "VARCHAR(255) DEFAULT ''"),
+        ("users", "preferences_json", "TEXT DEFAULT ''"),
         ("alert_rules", "user_id", "INTEGER"),
         ("tracked_brokers", "user_id", "INTEGER"),
     ]
