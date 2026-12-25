@@ -212,7 +212,12 @@ def get_auth_config(db: Session = Depends(get_db)):
         "google_enabled": bool(settings.google_client_id),
         "google_client_id": settings.google_client_id,
         "email_verification_required": bool(settings.email_verification_required),
-        "email_delivery_configured": bool(settings.resend_api_key or (settings.smtp_host and settings.smtp_user and settings.smtp_password)),
+        "email_delivery_configured": bool(
+            settings.brevo_api_key
+            or settings.email_webhook_url
+            or settings.resend_api_key
+            or (settings.smtp_host and settings.smtp_user and settings.smtp_password)
+        ),
         "default_plan": "free",
         "vip_commerce_enabled": False,
         "free_permissions": get_free_permissions(db),

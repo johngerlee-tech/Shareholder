@@ -50,8 +50,11 @@ class Settings(BaseSettings):
     google_client_id: str = ""
     super_admin_emails: str = "johngerlee@gmail.com"
 
-    # 信箱驗證碼（OTP）與寄信服務設定（支援 Resend HTTPS API 或 Gmail/一般 SMTP；Google 登入自動免收驗證碼）
+    # 信箱驗證碼（OTP）與寄信服務設定（優先 HTTPS 443 通道：Brevo / Google Apps Script Webhook / Resend，其次 SMTP；Google 登入自動免收驗證碼）
     email_verification_required: bool = True
+    brevo_api_key: str = ""
+    email_webhook_url: str = ""
+    email_webhook_secret: str = ""
     resend_api_key: str = ""
     smtp_host: str = ""
     smtp_port: int = 465

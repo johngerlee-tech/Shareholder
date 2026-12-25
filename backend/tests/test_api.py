@@ -2222,6 +2222,45 @@ def test_email_otp_verification_and_strict_validation(client: TestClient, monkey
         assert client.post("/api/v1/auth/login", json={"email": target_email, "password": "Password123"}).status_code == 401
         admin_html = client.get("/admin").text
         assert 'data-act="delete"' in admin_html and "刪除" in admin_html
+
+        # 10. 驗證 Render-proof HTTPS 443 寄信通道（Brevo API 與 Google Apps Script Webhook）
+        captured_posts: list[tuple[str, dict, dict]] = []
+
+        class _FakeMailResp:
+            status_code = 201
+            text = '{"ok": true}'
+
+        orig_client_post = auth_svc.httpx.Client.post
+
+        def _selective_post(self, url, *a, **kw):
+            u = str(url)
+            if "brevo.com" in u or "script.google.com" in u:
+                captured_posts.append((u, kw.get("headers") or {}, kw.get("json") or {}))
+                return _FakeMailResp()
+            return orig_client_post(self, url, *a, **kw)
+
+        monkeypatch.undo()
+        monkeypatch.setattr(auth_svc.httpx.Client, "post", _selective_post)
+        # 10a. Brevo HTTPS API
+        monkeypatch.setenv("CHIP_BREVO_API_KEY", "xkeysib-test-brevo-key")
+        monkeypatch.setenv("CHIP_EMAIL_FROM", "籌碼追追追 <johngerlee@gmail.com>")
+        cfg_mod.get_settings.cache_clear()
+        assert auth_svc.send_verification_email("friend@gmail.com", "654321", "好友") == "brevo"
+        assert captured_posts[-1][0] == auth_svc.BREVO_API_URL
+        assert captured_posts[-1][1]["api-key"] == "xkeysib-test-brevo-key"
+        assert captured_posts[-1][2]["sender"]["email"] == "johngerlee@gmail.com"
+        assert "654321" in captured_posts[-1][2]["subject"]
+
+        # 10b. Google Apps Script HTTPS Webhook
+        monkeypatch.setenv("CHIP_BREVO_API_KEY", "")
+        monkeypatch.setenv("CHIP_EMAIL_WEBHOOK_URL", "https://script.google.com/macros/s/TEST_DEPLOY_ID/exec")
+        monkeypatch.setenv("CHIP_EMAIL_WEBHOOK_SECRET", "my-gas-secret")
+        cfg_mod.get_settings.cache_clear()
+        assert auth_svc.send_verification_email("friend2@gmail.com", "112233", "好友2") == "webhook"
+        assert "script.google.com" in captured_posts[-1][0]
+        assert captured_posts[-1][2]["secret"] == "my-gas-secret"
+        assert captured_posts[-1][2]["to"] == "friend2@gmail.com"
+        assert "112233" in captured_posts[-1][2]["subject"]
     finally:
         monkeypatch.setenv("CHIP_EMAIL_VERIFICATION_REQUIRED", "false")
         cfg_mod.get_settings.cache_clear()

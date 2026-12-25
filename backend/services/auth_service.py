@@ -63,6 +63,7 @@ OTP_RESEND_COOLDOWN_SECONDS = 60  # 重寄冷卻 60 秒
 OTP_MAX_ATTEMPTS = 5              # 單組驗證碼最多試錯 5 次
 GOOGLE_TOKENINFO_URL = "https://oauth2.googleapis.com/tokeninfo"
 RESEND_API_URL = "https://api.resend.com/emails"
+BREVO_API_URL = "https://api.brevo.com/v3/smtp/email"
 
 
 def validate_registration_email(email: str, *, check_dns: bool = False) -> str:
@@ -98,8 +99,20 @@ def _hash_otp(email: str, code: str) -> str:
     return hmac.new(_jwt_secret(), msg, hashlib.sha256).hexdigest()
 
 
+def _parse_sender_identity(raw_from: str, fallback_email: str = "") -> tuple[str, str]:
+    """解析 '顯示名稱 <email@domain>' 或純 email，回傳 (name, email)。"""
+    raw = (raw_from or "").strip()
+    m = re.match(r"^(.*?)\s*<([^<>@\s]+@[^<>@\s]+)>$", raw)
+    if m:
+        name = m.group(1).strip().strip('"').strip("'") or "籌碼追追追"
+        return name, m.group(2).strip()
+    if "@" in raw:
+        return "籌碼追追追", raw
+    return "籌碼追追追", (fallback_email or "").strip()
+
+
 def send_verification_email(to_email: str, code: str, display_name: str = "") -> str:
-    """發送 6 位數信箱驗證碼（優先 Resend HTTPS API，其次 Gmail／一般 SMTP）"""
+    """發送 6 位數信箱驗證碼（優先走 HTTPS 443：Brevo → Google Apps Script Webhook → Resend，其次 SMTP）"""
     settings = get_settings()
     subject = f"《籌碼追追追》會員註冊驗證碼：{code}"
     greeting = f"{display_name} 您好，" if display_name else "您好，"
@@ -119,7 +132,70 @@ def send_verification_email(to_email: str, code: str, display_name: str = "") ->
     </div>
     """
 
-    # 1. Resend HTTPS API（最適合雲端 Render，443 埠永不被擋，免費額度 3,000 封/月）
+    # 1. Brevo HTTPS API（最推薦給 Render 免費主機：HTTPS 443 永不被擋、免費 300 封/天、免買網域即可寄給任意朋友）
+    if settings.brevo_api_key:
+        sender_name, sender_email = _parse_sender_identity(
+            settings.email_from, fallback_email=settings.smtp_user or "johngerlee@gmail.com"
+        )
+        try:
+            with httpx.Client(timeout=12.0) as client:
+                r = client.post(
+                    BREVO_API_URL,
+                    headers={
+                        "api-key": settings.brevo_api_key.strip(),
+                        "Content-Type": "application/json",
+                        "Accept": "application/json",
+                    },
+                    json={
+                        "sender": {"name": sender_name, "email": sender_email},
+                        "to": [{"email": to_email}],
+                        "subject": subject,
+                        "textContent": text_body,
+                        "htmlContent": html_body,
+                    },
+                )
+                if r.status_code in (200, 201, 202):
+                    return "brevo"
+                logger.warning("Brevo email API returned %s: %s", r.status_code, r.text[:240])
+                raise HTTPException(status_code=502, detail="驗證信發送失敗（Brevo 寄信服務回應異常），請稍後重試或改用 Google 帳號登入")
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.exception("Brevo email send error: %s", exc)
+            raise HTTPException(status_code=502, detail="無法連線至 Brevo 寄信服務，請稍後重試或改用 Google 帳號登入") from exc
+
+    # 2. Google Apps Script / 自訂 HTTPS Webhook（免註冊第三方、直接用本人 Gmail 透過 HTTPS 443 寄信，Render 絕不擋埠）
+    if settings.email_webhook_url:
+        sender_name, _ = _parse_sender_identity(settings.email_from, fallback_email=settings.smtp_user)
+        try:
+            with httpx.Client(timeout=15.0, follow_redirects=True) as client:
+                r = client.post(
+                    settings.email_webhook_url.strip(),
+                    headers={"Content-Type": "application/json"},
+                    json={
+                        "secret": settings.email_webhook_secret.strip(),
+                        "to": to_email,
+                        "subject": subject,
+                        "text": text_body,
+                        "html": html_body,
+                        "sender_name": sender_name,
+                    },
+                )
+                if r.status_code in (200, 201, 202):
+                    body_txt = (r.text or "").strip()
+                    if '"ok":false' in body_txt.replace(" ", "").lower() or '"error"' in body_txt.lower():
+                        logger.warning("Email webhook returned error payload: %s", body_txt[:240])
+                        raise HTTPException(status_code=502, detail="驗證信發送失敗（Gmail 橋接服務回應錯誤），請確認設定或改用 Google 登入")
+                    return "webhook"
+                logger.warning("Email webhook returned %s: %s", r.status_code, r.text[:240])
+                raise HTTPException(status_code=502, detail="驗證信發送失敗（HTTPS 寄信通道回應異常），請稍後重試或改用 Google 帳號登入")
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.exception("Email webhook send error: %s", exc)
+            raise HTTPException(status_code=502, detail="無法連線至 HTTPS 寄信通道，請稍後重試或改用 Google 帳號登入") from exc
+
+    # 3. Resend HTTPS API（適合已綁定自有網域者，HTTPS 443 永不被擋，免費額度 3,000 封/月）
     if settings.resend_api_key:
         from_addr = (settings.email_from or "籌碼追追追 <onboarding@resend.dev>").strip()
         try:
@@ -141,16 +217,17 @@ def send_verification_email(to_email: str, code: str, display_name: str = "") ->
                 if r.status_code in (200, 201):
                     return "resend"
                 logger.warning("Resend email API returned %s: %s", r.status_code, r.text[:240])
-                raise HTTPException(status_code=502, detail="驗證信發送失敗（寄信服務回應異常），請稍後重試或改用 Google 帳號登入")
+                raise HTTPException(status_code=502, detail="驗證信發送失敗（Resend 寄信服務回應異常），請稍後重試或改用 Google 帳號登入")
         except HTTPException:
             raise
         except Exception as exc:
             logger.exception("Resend email send error: %s", exc)
             raise HTTPException(status_code=502, detail="無法連線至寄信服務，請稍後重試或改用 Google 帳號登入") from exc
 
-    # 2. 標準 SMTP（支援 Gmail 應用程式密碼 smtp.gmail.com:465 SSL 或 587 STARTTLS）
+    # 4. 標準 SMTP（本機或付費主機適用；Render 免費方案會封鎖對外 25/465/587 埠）
     if settings.smtp_host and settings.smtp_user and settings.smtp_password:
         from_addr = (settings.email_from or settings.smtp_user).strip()
+        smtp_pass = re.sub(r"\s+", "", settings.smtp_password)
         msg = EmailMessage()
         msg["Subject"] = subject
         msg["From"] = from_addr
@@ -162,20 +239,20 @@ def send_verification_email(to_email: str, code: str, display_name: str = "") ->
                 with smtplib.SMTP(settings.smtp_host.strip(), int(settings.smtp_port), timeout=12) as srv:
                     srv.ehlo()
                     srv.starttls()
-                    srv.login(settings.smtp_user.strip(), settings.smtp_password.strip())
+                    srv.login(settings.smtp_user.strip(), smtp_pass)
                     srv.send_message(msg)
             else:
                 with smtplib.SMTP_SSL(settings.smtp_host.strip(), int(settings.smtp_port), timeout=12) as srv:
-                    srv.login(settings.smtp_user.strip(), settings.smtp_password.strip())
+                    srv.login(settings.smtp_user.strip(), smtp_pass)
                     srv.send_message(msg)
             return "smtp"
         except Exception as exc:
             logger.exception("SMTP email send error: %s", exc)
-            raise HTTPException(status_code=502, detail="驗證信寄送失敗（SMTP 連線異常），請確認信箱或改用 Google 帳號登入") from exc
+            raise HTTPException(status_code=502, detail="驗證信寄送失敗（主機封鎖 SMTP 埠或認證異常），請改用 HTTPS 寄信通道或 Google 帳號登入") from exc
 
     raise HTTPException(
         status_code=503,
-        detail="系統尚未設定信箱寄信服務（需設定 CHIP_RESEND_API_KEY 或 Gmail SMTP），請先使用上方「Google 帳號快速登入」",
+        detail="系統尚未設定信箱寄信服務（需設定 CHIP_BREVO_API_KEY / CHIP_EMAIL_WEBHOOK_URL / CHIP_RESEND_API_KEY），請先使用上方「Google 帳號快速登入」",
     )
 
 
